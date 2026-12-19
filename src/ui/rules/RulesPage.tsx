@@ -333,6 +333,10 @@ export const RulesPage: React.FC = () => {
   };
 
   const toggleRule = async (rule: Rule) => {
+    if (!isWritable) {
+      pushToast("Vault is read-only — cannot modify rules");
+      return;
+    }
     const prevEnabled = rule.is_enabled;
     const nextEnabled = !prevEnabled;
     bumpDomainEpoch("rules");
@@ -355,6 +359,10 @@ export const RulesPage: React.FC = () => {
   };
 
   const moveRule = async (idx: number, delta: -1 | 1) => {
+    if (!isWritable) {
+      pushToast("Vault is read-only — cannot reorder rules");
+      return;
+    }
     const targetIdx = idx + delta;
     if (targetIdx < 0 || targetIdx >= rules.length) return;
     const prevRules = rules;
@@ -758,7 +766,7 @@ export const RulesPage: React.FC = () => {
                           type="button"
                           className="btn btn-ghost btn-sm"
                           style={{ padding: "1px 5px" }}
-                          disabled={idx === 0 || reordering}
+                          disabled={!isWritable || idx === 0 || reordering}
                           onClick={() => void moveRule(idx, -1)}
                           aria-label={`Move ${r.name} up`}
                           title="Increase priority"
@@ -769,7 +777,7 @@ export const RulesPage: React.FC = () => {
                           type="button"
                           className="btn btn-ghost btn-sm"
                           style={{ padding: "1px 5px" }}
-                          disabled={idx === rules.length - 1 || reordering}
+                          disabled={!isWritable || idx === rules.length - 1 || reordering}
                           onClick={() => void moveRule(idx, 1)}
                           aria-label={`Move ${r.name} down`}
                           title="Decrease priority"
@@ -801,7 +809,8 @@ export const RulesPage: React.FC = () => {
                       <button
                         type="button"
                         className={`badge ${r.is_enabled ? "badge-local" : "chip-shared"}`}
-                        style={{ border: "none", cursor: "pointer" }}
+                        style={{ border: "none", cursor: isWritable ? "pointer" : "not-allowed" }}
+                        disabled={!isWritable}
                         onClick={() => void toggleRule(r)}
                       >
                         {r.is_enabled ? "Enabled" : "Paused"}

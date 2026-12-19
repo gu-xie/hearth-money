@@ -163,6 +163,7 @@ export const NewTransactionModal: React.FC = () => {
       role="dialog"
       aria-modal="true"
       aria-label="New Transaction"
+      data-submitting={submitting ? "true" : undefined}
       onClick={closeModal}
     >
       <div

@@ -2868,7 +2868,8 @@ export const demoApi = {
       const outflow = txs.filter((t) => t.amount_cents < 0).reduce((s, t) => s + Math.abs(t.amount_cents), 0);
       const net = inflow - outflow;
       const rate = inflow > 0 ? Math.round((net / inflow) * 100) : 0;
-      const fmt = (c: number) => `$${(c / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+      const fmt = (c: number) =>
+        `${c < 0 ? "-" : ""}$${(Math.abs(c) / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
       return {
         answer: `In December 2026 (MTD), your household saved ${fmt(net)} (${rate}% savings rate) from ${fmt(inflow)} income and ${fmt(outflow)} spending.`,
         query_spec: {

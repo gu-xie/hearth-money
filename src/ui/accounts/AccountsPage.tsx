@@ -82,6 +82,7 @@ export const AccountsPage: React.FC = () => {
     privacyBlur,
     accountBucketFilter,
     setAccountBucketFilter,
+    isWritable,
   } = useApp();
 
   const [accounts, setAccounts] = useState<Account[]>(
@@ -796,6 +797,7 @@ export const AccountsPage: React.FC = () => {
           <button
             type="button"
             className="btn btn-primary btn-sm"
+            disabled={!isWritable}
             onClick={() => setManualAccountModalOpen(true)}
           >
             <Icon name="plus" size={12} /> Add Manual Account
@@ -912,6 +914,7 @@ export const AccountsPage: React.FC = () => {
             <button
               type="button"
               className="btn btn-primary btn-sm"
+              disabled={!isWritable}
               onClick={() => {
                 setReplaceSimpleFinConn(null);
                 setConnModalInitialStep("picker");
@@ -936,6 +939,7 @@ export const AccountsPage: React.FC = () => {
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
+                disabled={!isWritable}
                 onClick={() => {
                   setConnModalInitialStep("picker");
                   setConnectionModalOpen(true);

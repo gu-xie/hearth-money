@@ -238,10 +238,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
-  const [newTxModalOpen, setNewTxModalOpen] = useState(false);
+  const [newTxModalOpen, setNewTxModalOpenState] = useState(false);
   const [askHearthOpen, setAskHearthOpen] = useState(false);
-  const [manualAccountModalOpen, setManualAccountModalOpen] = useState(false);
-  const [connectionModalOpen, setConnectionModalOpen] = useState(false);
+  const [manualAccountModalOpen, setManualAccountModalOpenState] = useState(false);
+  const [connectionModalOpen, setConnectionModalOpenState] = useState(false);
   const [sandboxStatus, setSandboxStatus] = useState<SandboxStatus | null>(null);
   const [sandboxBusy, setSandboxBusy] = useState(false);
   const [transactionSearchSeed, setTransactionSearchSeed] = useState<TransactionSearchSeed | null>(null);
@@ -432,15 +432,56 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     setTransactionSearchSeed(null);
   }, []);
 
+  const setNewTxModalOpen = useCallback(
+    (open: boolean) => {
+      if (open && !isWritable) {
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return;
+      }
+      setNewTxModalOpenState(open);
+    },
+    [isWritable, pushToast],
+  );
+
+  const setManualAccountModalOpen = useCallback(
+    (open: boolean) => {
+      if (open && !isWritable) {
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return;
+      }
+      setManualAccountModalOpenState(open);
+    },
+    [isWritable, pushToast],
+  );
+
+  const setConnectionModalOpen = useCallback(
+    (open: boolean) => {
+      if (open && !isWritable) {
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return;
+      }
+      setConnectionModalOpenState(open);
+    },
+    [isWritable, pushToast],
+  );
+
   const openManualAccountModal = useCallback(() => {
-    setManualAccountModalOpen(true);
+    if (!isWritable) {
+      pushToast("Read-only mode: trial expired. Export stays unlocked.");
+      return;
+    }
+    setManualAccountModalOpenState(true);
     setRoute("accounts");
-  }, [setRoute]);
+  }, [isWritable, pushToast, setRoute]);
 
   const openConnectionModal = useCallback(() => {
-    setConnectionModalOpen(true);
+    if (!isWritable) {
+      pushToast("Read-only mode: trial expired. Export stays unlocked.");
+      return;
+    }
+    setConnectionModalOpenState(true);
     setRoute("accounts");
-  }, [setRoute]);
+  }, [isWritable, pushToast, setRoute]);
 
   // Effect 1: Auth, edition & initial vault status (runs only on mount or explicit auth transitions,
   // never on every transaction edit or data refresh).
@@ -1021,17 +1062,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setCommandPaletteOpen((wasOpen) => {
-          const next = !wasOpen;
-          if (next) {
-            setShortcutsOpen(false);
-            setNewTxModalOpen(false);
-            setAskHearthOpen(false);
-            setManualAccountModalOpen(false);
-            setConnectionModalOpen(false);
-          }
-          return next;
-        });
+        const next = !commandPaletteOpen;
+        setCommandPaletteOpen(next);
+        if (next) {
+          setShortcutsOpen(false);
+          setNewTxModalOpenState(false);
+          setAskHearthOpen(false);
+          setManualAccountModalOpen(false);
+          setConnectionModalOpen(false);
+        }
         return;
       }
 
@@ -1055,7 +1094,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
         }
         if (newTxModalOpen) {
           e.stopImmediatePropagation();
-          setNewTxModalOpen(false);
+          const submittingDialog = document.querySelector(
+            '[role="dialog"][aria-label="New Transaction"][data-submitting="true"]',
+          );
+          if (!submittingDialog) {
+            setNewTxModalOpenState(false);
+          }
           return;
         }
         if (manualAccountModalOpen) {

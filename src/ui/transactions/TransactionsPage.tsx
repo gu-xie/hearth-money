@@ -81,6 +81,7 @@ export const TransactionsPage: React.FC = () => {
     transactionSearchSeed,
     consumeTransactionSearchSeed,
     setTransactionsMode,
+    isWritable,
   } = useApp();
 
   const initialMode: "triage" | "all" = transactionSearchSeed ? transactionSearchSeed.mode : "triage";
@@ -385,6 +386,10 @@ export const TransactionsPage: React.FC = () => {
 
   const markReviewed = useCallback(
     async (tx: Transaction) => {
+      if (!isWritable) {
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return;
+      }
       if (inFlightReviewIdsRef.current.has(tx.id)) return;
       inFlightReviewIdsRef.current.add(tx.id);
 
@@ -455,11 +460,15 @@ export const TransactionsPage: React.FC = () => {
         inFlightReviewIdsRef.current.delete(tx.id);
       }
     },
-    [adjustUnreviewedCount, filterMode, mutateVisibleList, pushToast, reinsertTransactionSorted],
+    [adjustUnreviewedCount, filterMode, isWritable, mutateVisibleList, pushToast, reinsertTransactionSorted],
   );
 
   const assignCategory = useCallback(
     async (tx: Transaction, categoryId: string | null) => {
+      if (!isWritable) {
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return;
+      }
       const name = categoryId ? catById.get(categoryId)?.name ?? "Category" : "Uncategorized";
       const viewKey = activeViewKeyRef.current;
 
@@ -513,11 +522,15 @@ export const TransactionsPage: React.FC = () => {
         pushToast(err instanceof Error ? err.message : "Failed to update category");
       }
     },
-    [catById, mutateVisibleList, probeSimilarTransactions, pushToast],
+    [catById, isWritable, mutateVisibleList, probeSimilarTransactions, pushToast],
   );
 
   const toggleTag = useCallback(
     async (tx: Transaction, tagId: string) => {
+      if (!isWritable) {
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return;
+      }
       const has = tx.tag_ids.includes(tagId);
       const next = has ? tx.tag_ids.filter((id) => id !== tagId) : [...tx.tag_ids, tagId];
       const viewKey = activeViewKeyRef.current;
@@ -538,7 +551,7 @@ export const TransactionsPage: React.FC = () => {
         pushToast(err instanceof Error ? err.message : "Failed to update tags");
       }
     },
-    [mutateVisibleList, pushToast],
+    [isWritable, mutateVisibleList, pushToast],
   );
 
   const commitInlineMerchant = useCallback(
@@ -546,6 +559,11 @@ export const TransactionsPage: React.FC = () => {
       if (cancelMerchantEditRef.current) {
         cancelMerchantEditRef.current = false;
         setEditMerchant(tx.merchant_name);
+        return;
+      }
+      if (!isWritable) {
+        setEditMerchant(tx.merchant_name);
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
         return;
       }
       const trimmed = editMerchant.trim();
@@ -580,7 +598,7 @@ export const TransactionsPage: React.FC = () => {
         pushToast(err instanceof Error ? err.message : "Failed to update merchant name");
       }
     },
-    [editMerchant, mutateVisibleList, probeSimilarTransactions, pushToast],
+    [editMerchant, isWritable, mutateVisibleList, probeSimilarTransactions, pushToast],
   );
 
   const commitInlineNotes = useCallback(
@@ -588,6 +606,11 @@ export const TransactionsPage: React.FC = () => {
       if (cancelNotesEditRef.current) {
         cancelNotesEditRef.current = false;
         setEditNotes(tx.notes);
+        return;
+      }
+      if (!isWritable) {
+        setEditNotes(tx.notes);
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
         return;
       }
       if (editNotes === tx.notes) return;
@@ -610,11 +633,15 @@ export const TransactionsPage: React.FC = () => {
         pushToast(err instanceof Error ? err.message : "Failed to save notes");
       }
     },
-    [editNotes, mutateVisibleList, pushToast],
+    [editNotes, isWritable, mutateVisibleList, pushToast],
   );
 
   const handleDeleteTx = useCallback(
     async (tx: Transaction) => {
+      if (!isWritable) {
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return;
+      }
       const unreviewedDelta = tx.is_reviewed ? 0 : -1;
       const viewKey = activeViewKeyRef.current;
 
@@ -633,11 +660,15 @@ export const TransactionsPage: React.FC = () => {
         pushToast(err instanceof Error ? err.message : "Failed to delete transaction");
       }
     },
-    [adjustUnreviewedCount, mutateVisibleList, pushToast, reinsertTransactionSorted],
+    [adjustUnreviewedCount, isWritable, mutateVisibleList, pushToast, reinsertTransactionSorted],
   );
 
   const openSplitFor = useCallback(
     (tx: Transaction) => {
+      if (!isWritable) {
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return;
+      }
       const absCents = Math.abs(tx.amount_cents);
       const half = Math.round(absCents / 2);
       const rem = absCents - half;
@@ -664,7 +695,7 @@ export const TransactionsPage: React.FC = () => {
       ]);
       setSplitModalOpen(true);
     },
-    [categories],
+    [categories, isWritable, pushToast],
   );
 
   const splitSign = splitTargetTx && splitTargetTx.amount_cents < 0 ? -1 : 1;
@@ -720,6 +751,10 @@ export const TransactionsPage: React.FC = () => {
   };
 
   const handleCreateTagInline = async (tx: Transaction) => {
+    if (!isWritable) {
+      pushToast("Read-only mode: trial expired. Export stays unlocked.");
+      return;
+    }
     const trimmed = newTagName.trim();
     if (!trimmed || creatingTag) return;
     setCreatingTag(true);
@@ -746,6 +781,10 @@ export const TransactionsPage: React.FC = () => {
   const needsCategoryCount = transactions.length - autoCategorizedIds.length;
 
   const handleBulkCategorize = async (categoryId: string | null) => {
+    if (!isWritable) {
+      pushToast("Read-only mode: trial expired. Export stays unlocked.");
+      return;
+    }
     if (selectedIds.size === 0) return;
     const ids = Array.from(selectedIds);
     const idSet = new Set(ids);
@@ -772,6 +811,10 @@ export const TransactionsPage: React.FC = () => {
   };
 
   const handleBulkReview = async () => {
+    if (!isWritable) {
+      pushToast("Read-only mode: trial expired. Export stays unlocked.");
+      return;
+    }
     if (selectedIds.size === 0) return;
     const ids = Array.from(selectedIds);
     const idSet = new Set(ids);
@@ -799,6 +842,10 @@ export const TransactionsPage: React.FC = () => {
   };
 
   const handleApproveCategorized = async () => {
+    if (!isWritable) {
+      pushToast("Read-only mode: trial expired. Export stays unlocked.");
+      return;
+    }
     if (autoCategorizedIds.length === 0) return;
     const ids = [...autoCategorizedIds];
     const idSet = new Set(ids);
@@ -970,6 +1017,10 @@ export const TransactionsPage: React.FC = () => {
   };
 
   const createRuleFor = async (tx: Transaction) => {
+    if (!isWritable) {
+      pushToast("Read-only mode: trial expired. Export stays unlocked.");
+      return;
+    }
     if (creatingRuleId) return;
     const catId = tx.category_id ?? tx.ai_suggested_category_id;
     if (!catId) {
@@ -1193,7 +1244,12 @@ export const TransactionsPage: React.FC = () => {
             return (
               <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                 {hasUnreviewed && (
-                  <button type="button" className="btn btn-primary btn-sm" onClick={() => void handleBulkReview()}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={!isWritable}
+                    onClick={() => void handleBulkReview()}
+                  >
                     <Icon name="check" size={12} /> Review {selectedIds.size} selected ·{" "}
                     <MoneyCell cents={selectedTotalCents} />
                   </button>
@@ -1202,6 +1258,7 @@ export const TransactionsPage: React.FC = () => {
                   className="select"
                   style={{ height: 30, fontSize: 12, padding: "2px 8px" }}
                   aria-label="Bulk assign category"
+                  disabled={!isWritable}
                   value=""
                   onChange={(e) => {
                     if (e.target.value) {
@@ -1764,7 +1821,12 @@ export const TransactionsPage: React.FC = () => {
                         {sandboxBusy ? "Seeding..." : "Load 12-Month Sample Data"}
                       </button>
                     )}
-                    <button type="button" className="btn btn-sm" onClick={() => setNewTxModalOpen(true)}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={!isWritable}
+                      onClick={() => setNewTxModalOpen(true)}
+                    >
                       <Icon name="plus" size={12} /> Add Transaction
                     </button>
                     <button type="button" className="btn btn-sm btn-ghost" onClick={() => setRoute("import")}>
@@ -1803,7 +1865,12 @@ export const TransactionsPage: React.FC = () => {
                     Add a manual transaction or import a bank statement to populate your ledger.
                   </div>
                   <div className="empty-state-actions">
-                    <button type="button" className="btn btn-primary btn-sm" onClick={() => setNewTxModalOpen(true)}>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={!isWritable}
+                      onClick={() => setNewTxModalOpen(true)}
+                    >
                       <Icon name="plus" size={12} /> Add Transaction
                     </button>
                     <button type="button" className="btn btn-sm btn-ghost" onClick={() => setRoute("import")}>

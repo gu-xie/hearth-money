@@ -159,9 +159,10 @@ fn parse_search_query(raw: &str) -> ParsedSearch {
                 _ => {}
             }
         } else {
-            // Split on punctuation (apostrophes, ampersands, slashes, dots) instead of
-            // concatenating around them so FTS5 matches "Trader Joe's", "AT&T", "PG&E", etc.
-            for piece in token.split(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_')) {
+            // Split on non-alphanumeric punctuation (apostrophes, ampersands, hyphens, slashes,
+            // dots) so FTS5 unicode61 matches "Trader Joe's", "AT&T", "PG&E", "7-Eleven", etc.,
+            // and never emits punctuation-only tokens that return zero rows.
+            for piece in token.split(|c: char| !c.is_alphanumeric()) {
                 let trimmed = piece.trim();
                 if !trimmed.is_empty() {
                     parsed.fts_terms.push(trimmed.to_string());
@@ -430,8 +431,19 @@ async fn create_transaction(
     Ok(Json(tx))
 }
 
+/// Distinguishes an omitted JSON field (`None`) from an explicit `null` (`Some(None)`)
+/// and a present value (`Some(Some(v))`).
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 struct UpdateTransactionRequest {
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     category_id: Option<Option<String>>,
     merchant_name: Option<String>,
     notes: Option<String>,
@@ -662,6 +674,7 @@ async fn split_transaction(
 struct BulkUpdateRequest {
     ids: Vec<String>,
     is_reviewed: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     category_id: Option<Option<String>>,
     merchant_name: Option<String>,
     tag_ids: Option<Vec<String>>,
@@ -1021,4 +1034,40 @@ fn insert_transaction_row(conn: &Connection, tx: &Transaction) -> ApiResult<()> 
     )?;
     replace_transaction_tags(conn, &tx.id, &tx.tag_ids)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn double_option_deserializes_omitted_null_and_value() {
+        let omitted: BulkUpdateRequest = serde_json::from_str(r#"{"ids":["tx-1"]}"#).unwrap();
+        assert_eq!(omitted.category_id, None);
+
+        let explicit_null: BulkUpdateRequest =
+            serde_json::from_str(r#"{"ids":["tx-1"],"category_id":null}"#).unwrap();
+        assert_eq!(explicit_null.category_id, Some(None));
+
+        let present: BulkUpdateRequest =
+            serde_json::from_str(r#"{"ids":["tx-1"],"category_id":"cat-dining"}"#).unwrap();
+        assert_eq!(present.category_id, Some(Some("cat-dining".to_string())));
+
+        let patch_null: UpdateTransactionRequest =
+            serde_json::from_str(r#"{"category_id":null}"#).unwrap();
+        assert_eq!(patch_null.category_id, Some(None));
+    }
+
+    #[test]
+    fn parse_search_query_splits_punctuation_and_skips_bare_symbols() {
+        let parsed = parse_search_query("Trader Joe's AT&T --- _ 7-Eleven");
+        assert_eq!(
+            parsed.fts_terms,
+            vec!["Trader", "Joe", "s", "AT", "T", "7", "Eleven"]
+        );
+
+        let bare = parse_search_query("category:dining - --- __");
+        assert_eq!(bare.category_filter.as_deref(), Some("dining"));
+        assert!(bare.fts_terms.is_empty());
+    }
 }

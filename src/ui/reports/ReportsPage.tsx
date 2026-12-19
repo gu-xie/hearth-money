@@ -125,8 +125,8 @@ function niceBoundsCents(
 }
 
 function quoteQueryValue(value: string): string {
-  const escaped = value.replace(/"/g, '\\"');
-  return /[\s"]/.test(value) ? `"${escaped}"` : value;
+  const cleaned = value.replace(/"/g, "");
+  return /\s/.test(cleaned) ? `"${cleaned}"` : cleaned;
 }
 
 function monthDiffInclusive(startYm: string, endYm: string): number {

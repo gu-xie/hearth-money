@@ -52,6 +52,7 @@ export const DashboardPage: React.FC = () => {
     vaultConnectionPhase,
     connectingVaultName,
     beginVaultConnectionWatch,
+    isWritable,
   } = useApp();
 
   const currentMonth = getCurrentYearMonth();
@@ -303,7 +304,12 @@ export const DashboardPage: React.FC = () => {
             Connect SimpleFIN, Teller, or Plaid to sync balances automatically.
           </div>
           <div className="empty-state-actions">
-            <button type="button" className="btn btn-sm btn-primary" onClick={openConnectionModal}>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={!isWritable}
+              onClick={openConnectionModal}
+            >
               <Icon name="plus" size={12} /> Add Connection
             </button>
           </div>
@@ -786,8 +792,8 @@ export const DashboardPage: React.FC = () => {
           (cashFlow?.income_sources?.length ?? 0) +
           (cashFlow && (cashFlow.income_cents > 0 || cashFlow.expenses_cents > 0) ? 1 : 0)
         }
-        addLabel="Log transaction"
-        onAdd={() => setNewTxModalOpen(true)}
+        addLabel={isWritable ? "Log transaction" : undefined}
+        onAdd={isWritable ? () => setNewTxModalOpen(true) : undefined}
         emptyText="No income recorded this month."
       >
         {cashFlow && (cashFlow.income_cents > 0 || cashFlow.expenses_cents > 0) && (
@@ -1086,7 +1092,12 @@ export const DashboardPage: React.FC = () => {
           </div>
 
           <div className="onboarding-grid onboarding-grid-3">
-            <button type="button" className="onboarding-tile featured" onClick={openConnectionModal}>
+            <button
+              type="button"
+              className="onboarding-tile featured"
+              disabled={!isWritable}
+              onClick={openConnectionModal}
+            >
               <span className="empty-state-icon" style={{ background: "var(--green-soft)", color: "var(--green)" }}>
                 <Icon name="accounts" size={16} />
               </span>
@@ -1114,7 +1125,12 @@ export const DashboardPage: React.FC = () => {
               </div>
             </button>
 
-            <button type="button" className="onboarding-tile" onClick={openManualAccountModal}>
+            <button
+              type="button"
+              className="onboarding-tile"
+              disabled={!isWritable}
+              onClick={openManualAccountModal}
+            >
               <span className="empty-state-icon">
                 <Icon name="plus" size={16} />
               </span>
