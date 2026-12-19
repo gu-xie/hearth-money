@@ -155,14 +155,19 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
   const [showPrivacyInfo, setShowPrivacyInfo] = useState(false);
   const importFileInputRef = useRef<HTMLInputElement | null>(null);
   const importRequestSeqRef = useRef(0);
+  const [activeReplaceId, setActiveReplaceId] = useState<string | null>(replaceConnectionId ?? null);
   const initialLabelRef = useRef(initialLabel);
   initialLabelRef.current = initialLabel;
+  const replaceIdRef = useRef(replaceConnectionId ?? null);
+  replaceIdRef.current = replaceConnectionId ?? null;
 
   const plaidHandlerRef = useRef<PlaidLinkHandler | null>(null);
 
   const resetForm = useCallback(
-    (targetStep: ModalStep = "picker") => {
+    (targetStep: ModalStep = "picker", preserveReplace = false) => {
       importRequestSeqRef.current += 1;
+      const nextReplace = preserveReplace ? replaceIdRef.current : null;
+      setActiveReplaceId(nextReplace);
       setStep(targetStep);
       setSearchQuery("");
       setSelectedInstitution(null);
@@ -170,7 +175,11 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
       setStatusMessage("Connecting...");
       setSuccess(null);
       setSfinToken("");
-      setSfinName(initialLabelRef.current?.trim() || "SimpleFIN Bridge");
+      setSfinName(
+        preserveReplace && initialLabelRef.current?.trim()
+          ? initialLabelRef.current.trim()
+          : "SimpleFIN Bridge",
+      );
       setByoClientId("");
       setByoSecret("");
       setByoNeedsReload(false);
@@ -194,13 +203,13 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
       // Ignore cleanup errors
     }
     plaidHandlerRef.current = null;
-    resetForm("picker");
+    resetForm("picker", false);
     onClose();
   }, [onClose, resetForm]);
 
   useEffect(() => {
     if (!open) return;
-    resetForm(initialStep);
+    resetForm(initialStep, Boolean(replaceIdRef.current));
     let cancelled = false;
     setLoadingProviders(true);
     Promise.all([
@@ -436,7 +445,7 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
         setup_token: token,
         display_name: sfinName.trim() || "SimpleFIN Bridge",
         sync_now: true,
-        ...(replaceConnectionId ? { replace_connection_id: replaceConnectionId } : {}),
+        ...(activeReplaceId ? { replace_connection_id: activeReplaceId } : {}),
       });
       setSuccess({
         institutionName: res.connection.display_name,
@@ -651,7 +660,7 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
               <h2 className="card-title">
                 {step === "picker" && (showDirectPicker ? "Connect a Bank" : "Add Your Accounts")}
                 {step === "choose_method" && `Connect ${targetBankLabel}`}
-                {step === "simplefin" && (replaceConnectionId ? "Reconnect SimpleFIN Bridge" : "Connect with SimpleFIN Bridge")}
+                {step === "simplefin" && (activeReplaceId ? "Reconnect SimpleFIN Bridge" : "Connect with SimpleFIN Bridge")}
                 {step === "import_inline" && "Import Statements"}
                 {step === "plaid_byo_setup" && "Configure Plaid API Keys"}
                 {step === "advanced" && "Add Read-Only Bank Connection"}
@@ -672,16 +681,14 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
               </div>
             </div>
           </div>
-          {step !== "linking" && (
-            <button
-              type="button"
-              className="btn btn-ghost btn-icon"
-              onClick={handleClose}
-              aria-label="Close modal"
-            >
-              <Icon name="x" size={14} />
-            </button>
-          )}
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon"
+            onClick={handleClose}
+            aria-label="Close modal"
+          >
+            <Icon name="x" size={14} />
+          </button>
         </div>
 
         {showPrivacyInfo && (
@@ -950,21 +957,27 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
             <input
               ref={importFileInputRef}
               type="file"
-              accept=".csv,.ofx,.qfx"
+              accept=".csv,.ofx,.qfx,.qif"
               style={{ display: "none" }}
               onChange={(e) => {
                 const file = e.target.files?.[0];
+                e.currentTarget.value = "";
                 if (file) void handleInlineImportFile(file);
               }}
             />
             <div
               data-testid="modal-import-dropzone"
+              aria-label="Drop a CSV, OFX, QFX, QIF, or Monarch export file"
               className={`import-dropzone-inline ${importDragActive ? "drag-active" : ""}`}
               onDragOver={(e) => {
                 e.preventDefault();
                 setImportDragActive(true);
               }}
-              onDragLeave={() => setImportDragActive(false)}
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                  setImportDragActive(false);
+                }
+              }}
               onDrop={(e) => {
                 e.preventDefault();
                 setImportDragActive(false);
@@ -1038,10 +1051,16 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={!importPreview || importBusy}
+                  disabled={!importPreview || importPreview.new_rows === 0 || importBusy}
                   onClick={() => void handleCommitInlineImport()}
                 >
-                  {importBusy ? "Importing..." : `Import ${importPreview?.new_rows ?? ""} Transactions`}
+                  {importBusy
+                    ? "Importing..."
+                    : importPreview
+                      ? importPreview.new_rows === 0
+                        ? "All Rows Already Imported"
+                        : `Import ${importPreview.new_rows} Transactions`
+                      : "Import Transactions"}
                 </button>
               </div>
             </div>
@@ -1376,6 +1395,21 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
             <div style={{ fontSize: 11, color: "var(--text-muted)", maxWidth: 360 }}>
               Credentials never leave your Privacy Vault in plaintext. Your bank sign-in stays strictly read-only.
             </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{ marginTop: 6 }}
+              onClick={() => {
+                try {
+                  plaidHandlerRef.current?.exit?.({ force: true });
+                } catch {
+                  // ignore
+                }
+                resetForm("picker", false);
+              }}
+            >
+              Cancel
+            </button>
           </div>
         )}
 
@@ -1390,12 +1424,16 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
             </div>
             <div>
               <div style={{ fontSize: 15, fontWeight: 600 }}>
-                {success.institutionName} is connected
+                {success.providerLabel === "Local File Import"
+                  ? `${success.institutionName} imported`
+                  : `${success.institutionName} is connected`}
               </div>
               <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
                 {success.providerLabel}
                 {success.sync
-                  ? ` · ${success.sync.updated_accounts} ${success.sync.updated_accounts === 1 ? "account" : "accounts"} · +${success.sync.added} new ${success.sync.added === 1 ? "transaction" : "transactions"}`
+                  ? success.providerLabel === "Local File Import"
+                    ? ` · +${success.sync.added} new ${success.sync.added === 1 ? "transaction" : "transactions"}`
+                    : ` · ${success.sync.updated_accounts} ${success.sync.updated_accounts === 1 ? "account" : "accounts"} · +${success.sync.added} new ${success.sync.added === 1 ? "transaction" : "transactions"}`
                   : ""}
               </div>
             </div>
@@ -1418,7 +1456,7 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
               <button
                 type="button"
                 className="btn"
-                onClick={() => resetForm("picker")}
+                onClick={() => resetForm("picker", false)}
               >
                 <Icon name="plus" size={12} /> Add Another Bank
               </button>

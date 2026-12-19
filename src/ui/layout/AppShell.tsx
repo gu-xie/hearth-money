@@ -48,7 +48,7 @@ const ROUTE_TITLES: Record<RouteId, { title: string; subtitle: string; flush?: b
   recurring: { title: "Recurring Bills", subtitle: "Predicted schedule & price-hike alerts" },
   import: { title: "Import & Monarch Migration", subtitle: "CSV, OFX/QFX & Monarch Money with deduplication" },
   settings: { title: "Settings", subtitle: "Privacy, AI, Vault & Household" },
-  vault: { title: "Settings", subtitle: "Privacy, AI, Vault & Household" },
+  vault: { title: "Privacy Vault", subtitle: "Local encrypted SQLCipher sync & pairing" },
   admin: { title: "Superadmin Console", subtitle: "Invite-only allowlist, waitlist approvals & household trials" },
 };
 
@@ -80,8 +80,14 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     sandboxBusy,
     loadSampleData,
     clearSampleData,
+    transactionsMode,
     navigateToTransactions,
+    accountBucketFilter,
+    navigateToAccounts,
+    isWritable,
     setNewTxModalOpen,
+    askHearthOpen,
+    setAskHearthOpen,
     openManualAccountModal,
     openConnectionModal,
     logout,
@@ -113,13 +119,23 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       // ignore storage errors in private browsing
     }
   }, [sidebarCollapsed]);
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMobileMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mobileMenuOpen]);
   const toggleSidebarCollapsed = () => setSidebarCollapsed((prev) => !prev);
+  const closeAskHearth = useCallback(() => setAskHearthOpen(false), [setAskHearthOpen]);
   const [cmdQuery, setCmdQuery] = useState("");
   const [cmdActiveIndex, setCmdActiveIndex] = useState(0);
   const [paletteAccounts, setPaletteAccounts] = useState<Account[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [flaking, setFlaking] = useState(false);
-  const [askHearthOpen, setAskHearthOpen] = useState(false);
   const [dismissedVaultVersion, setDismissedVaultVersion] = useState<string | null>(null);
 
   const primaryVault = useMemo(
@@ -186,7 +202,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   };
 
   const cmdActions = useMemo<CommandItem[]>(() => {
-    const navCmds: CommandItem[] = NAV_ITEMS.map((item) => ({
+    const navCmds: CommandItem[] = visibleNavItems.map((item) => ({
       id: `nav-${item.id}`,
       group: "Views",
       label: `Go to ${item.label}`,
@@ -205,34 +221,49 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         hint: "AI",
         run: () => setAskHearthOpen(true),
       },
-      {
-        id: "act-new-tx",
-        group: "Quick Actions",
-        label: "New Transaction",
-        sublabel: "Log manual outflow or inflow",
-        icon: "plus",
-        hint: "N",
-        run: () => setNewTxModalOpen(true),
-      },
-      {
-        id: "act-add-account",
-        group: "Quick Actions",
-        label: "Add Manual Account",
-        sublabel: "Cash, investment, property, or loan",
-        icon: "accounts",
-        hint: "Account",
-        run: () => openManualAccountModal(),
-      },
-      {
-        id: "act-sync",
-        group: "Quick Actions",
-        label: "Sync All Connections",
-        sublabel: "Read-only bank refresh",
-        icon: "refresh",
-        hint: "Sync",
-        run: () => void handleSync(),
-      },
-      ...(!demoMode && currentUser?.role === "admin"
+      ...(isWritable
+        ? [
+            {
+              id: "act-new-tx",
+              group: "Quick Actions" as const,
+              label: "New Transaction",
+              sublabel: "Log manual outflow or inflow",
+              icon: "plus" as const,
+              hint: "N",
+              run: () => setNewTxModalOpen(true),
+            },
+            {
+              id: "act-connect-bank",
+              group: "Quick Actions" as const,
+              label: "Connect Bank",
+              sublabel: "SimpleFIN, Plaid, Teller, or file import",
+              icon: "accounts" as const,
+              hint: "Bank",
+              run: () => openConnectionModal(),
+            },
+            {
+              id: "act-add-account",
+              group: "Quick Actions" as const,
+              label: "Add Manual Account",
+              sublabel: "Cash, investment, property, or loan",
+              icon: "accounts" as const,
+              hint: "Account",
+              run: () => openManualAccountModal(),
+            },
+            {
+              id: "act-sync",
+              group: "Quick Actions" as const,
+              label: "Sync All Connections",
+              sublabel: "Read-only bank refresh",
+              icon: "refresh" as const,
+              hint: "Sync",
+              run: () => {
+                if (!syncing) void handleSync();
+              },
+            },
+          ]
+        : []),
+      ...(!demoMode && isWritable && currentUser?.role === "admin"
         ? [
             sandboxStatus?.has_sample_data
               ? {
@@ -242,7 +273,9 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                   sublabel: "Remove reversible sandbox records",
                   icon: "trash" as const,
                   hint: "Sandbox",
-                  run: () => void clearSampleData(),
+                  run: () => {
+                    if (!sandboxBusy) void clearSampleData();
+                  },
                 }
               : {
                   id: "act-load-sample",
@@ -251,15 +284,17 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                   sublabel: "Populate reversible household dataset",
                   icon: "database" as const,
                   hint: "Sandbox",
-                  run: () => void loadSampleData(),
+                  run: () => {
+                    if (!sandboxBusy) void loadSampleData();
+                  },
                 },
           ]
         : []),
       {
         id: "act-privacy",
         group: "Quick Actions",
-        label: privacyBlur ? "Disable Privacy Blur" : "Toggle Privacy Blur",
-        icon: privacyBlur ? "eye" : "eye-off",
+        label: privacyBlur ? "Disable Privacy Blur" : "Enable Privacy Blur",
+        icon: privacyBlur ? "eye-off" : "eye",
         hint: "P",
         run: () => togglePrivacyBlur(),
       },
@@ -284,14 +319,18 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
             },
           ]
         : []),
-      {
-        id: "act-undo",
-        group: "Quick Actions",
-        label: "Undo Last Action",
-        icon: "undo",
-        hint: "Z",
-        run: () => void performUndo(),
-      },
+      ...(isWritable
+        ? [
+            {
+              id: "act-undo",
+              group: "Quick Actions" as const,
+              label: "Undo Last Action",
+              icon: "undo" as const,
+              hint: "Z",
+              run: () => void performUndo(),
+            },
+          ]
+        : []),
       {
         id: "act-shortcuts",
         group: "Quick Actions",
@@ -300,10 +339,24 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         hint: "?",
         run: () => setShortcutsOpen(true),
       },
+      ...(!demoMode && currentUser
+        ? [
+            {
+              id: "act-sign-out",
+              group: "Quick Actions" as const,
+              label: "Sign Out",
+              sublabel: currentUser.display_name,
+              icon: "log-out" as const,
+              hint: "Auth",
+              run: () => void logout(),
+            },
+          ]
+        : []),
     ];
 
     const acctCmds: CommandItem[] = paletteAccounts.map((a) => {
-      const q = a.name.includes(" ") ? `account:"${a.name}"` : `account:${a.name}`;
+      const cleanName = a.name.replace(/"/g, "");
+      const q = cleanName.includes(" ") ? `account:"${cleanName}"` : `account:${cleanName}`;
       return {
         id: `acct-${a.id}`,
         group: "Accounts",
@@ -325,17 +378,23 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         a.group.toLowerCase().includes(q),
     );
   }, [
+    visibleNavItems,
     cmdQuery,
     privacyBlur,
     theme,
     themePreference,
     setThemePreference,
     demoMode,
-    currentUser?.role,
+    isWritable,
+    syncing,
+    sandboxBusy,
+    currentUser,
     sandboxStatus?.has_sample_data,
     paletteAccounts,
     setRoute,
+    setAskHearthOpen,
     setNewTxModalOpen,
+    openConnectionModal,
     openManualAccountModal,
     handleSync,
     clearSampleData,
@@ -344,8 +403,11 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     toggleTheme,
     performUndo,
     setShortcutsOpen,
+    logout,
     navigateToTransactions,
   ]);
+
+  const safeActiveIndex = cmdActions.length > 0 ? Math.min(cmdActiveIndex, cmdActions.length - 1) : 0;
 
   useEffect(() => {
     setCmdActiveIndex(0);
@@ -374,7 +436,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       setCmdActiveIndex((idx) => (idx - 1 + cmdActions.length) % cmdActions.length);
     } else if (e.key === "Enter") {
       e.preventDefault();
-      const target = cmdActions[cmdActiveIndex];
+      const target = cmdActions[safeActiveIndex];
       if (target) executeCommand(target);
     }
   };
@@ -440,6 +502,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               <button
                 key={u.id}
                 type="button"
+                aria-pressed={currentUser?.id === u.id}
                 className={`btn btn-sm ${currentUser?.id === u.id ? "btn-primary" : ""}`}
                 onClick={() => void switchUser(u.id)}
               >
@@ -531,7 +594,11 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                         className={`nav-item ${isActive ? "active" : ""}`}
                         title={sidebarCollapsed ? item.label : undefined}
                         onClick={() => {
-                          setRoute(item.id);
+                          if (item.id === "accounts") {
+                            navigateToAccounts("all");
+                          } else {
+                            setRoute(item.id);
+                          }
                           setMobileMenuOpen(false);
                         }}
                       >
@@ -548,7 +615,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                         <div className="nav-tree" role="group" aria-label="Transaction views">
                           <button
                             type="button"
-                            className="nav-subitem"
+                            className={`nav-subitem ${route === "transactions" && transactionsMode === "triage" ? "active" : ""}`}
+                            aria-current={route === "transactions" && transactionsMode === "triage" ? "page" : undefined}
                             onClick={() => {
                               navigateToTransactions("", "triage");
                               setMobileMenuOpen(false);
@@ -561,7 +629,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                           </button>
                           <button
                             type="button"
-                            className="nav-subitem"
+                            className={`nav-subitem ${route === "transactions" && transactionsMode === "all" ? "active" : ""}`}
+                            aria-current={route === "transactions" && transactionsMode === "all" ? "page" : undefined}
                             onClick={() => {
                               navigateToTransactions("", "all");
                               setMobileMenuOpen(false);
@@ -576,10 +645,11 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                         <div className="nav-acct-quick" role="group" aria-label="Account categories">
                           <button
                             type="button"
-                            className="nav-acct-row"
-                            title="View checking and credit card accounts"
+                            className={`nav-acct-row ${route === "accounts" && accountBucketFilter === "banking" ? "active" : ""}`}
+                            aria-pressed={route === "accounts" && accountBucketFilter === "banking"}
+                            title="Filter Accounts to checking, credit cards, and cash"
                             onClick={() => {
-                              setRoute("accounts");
+                              navigateToAccounts("banking");
                               setMobileMenuOpen(false);
                             }}
                           >
@@ -590,10 +660,11 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                           </button>
                           <button
                             type="button"
-                            className="nav-acct-row"
-                            title="View savings accounts"
+                            className={`nav-acct-row ${route === "accounts" && accountBucketFilter === "savings" ? "active" : ""}`}
+                            aria-pressed={route === "accounts" && accountBucketFilter === "savings"}
+                            title="Filter Accounts to savings accounts"
                             onClick={() => {
-                              setRoute("accounts");
+                              navigateToAccounts("savings");
                               setMobileMenuOpen(false);
                             }}
                           >
@@ -604,10 +675,11 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                           </button>
                           <button
                             type="button"
-                            className="nav-acct-row"
-                            title="View investment accounts"
+                            className={`nav-acct-row ${route === "accounts" && accountBucketFilter === "investments" ? "active" : ""}`}
+                            aria-pressed={route === "accounts" && accountBucketFilter === "investments"}
+                            title="Filter Accounts to investment accounts"
                             onClick={() => {
-                              setRoute("accounts");
+                              navigateToAccounts("investments");
                               setMobileMenuOpen(false);
                             }}
                           >
@@ -799,9 +871,10 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
+                  disabled={!isWritable}
                   onClick={() => setNewTxModalOpen(true)}
                   aria-label="Add Transaction"
-                  title="Add Manual Transaction (N)"
+                  title={isWritable ? "Add Manual Transaction (N)" : "Read-only mode: trial expired"}
                 >
                   <Icon name="plus" size={14} />
                   <span>Add transaction</span>
@@ -812,8 +885,10 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
+                  disabled={!isWritable}
                   onClick={openConnectionModal}
                   aria-label="Connect Bank"
+                  title={isWritable ? "Connect a bank feed" : "Read-only mode: trial expired"}
                 >
                   <Icon name="plus" size={14} />
                   <span>Connect bank</span>
@@ -935,6 +1010,10 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           <div className="glass-panel" onClick={(e) => e.stopPropagation()}>
             <input
               type="text"
+              role="combobox"
+              aria-expanded={true}
+              aria-controls="cmd-palette-listbox"
+              aria-activedescendant={cmdActions[safeActiveIndex] ? `cmd-opt-${cmdActions[safeActiveIndex].id}` : undefined}
               className="cmd-input"
               placeholder="Jump to view, account, or run quick action..."
               value={cmdQuery}
@@ -943,24 +1022,28 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               autoFocus
               aria-label="Command Palette Search"
             />
-            <div className="cmd-list" role="listbox" aria-label="Commands">
+            <div id="cmd-palette-listbox" className="cmd-list" role="listbox" aria-label="Commands">
               {groupedCmds.map(({ group, items }) => (
                 <div key={group}>
                   <div className="cmd-group-label">{group}</div>
                   {items.map(({ item, flatIndex }) => {
-                    const isActive = flatIndex === cmdActiveIndex;
+                    const isActive = flatIndex === safeActiveIndex;
                     return (
                       <button
                         key={item.id}
+                        id={`cmd-opt-${item.id}`}
                         ref={(el) => {
                           if (el) cmdItemRefs.current.set(flatIndex, el);
                           else cmdItemRefs.current.delete(flatIndex);
                         }}
                         type="button"
+                        tabIndex={-1}
                         role="option"
                         aria-selected={isActive}
                         className={`cmd-item ${isActive ? "active" : ""}`}
-                        onMouseEnter={() => setCmdActiveIndex(flatIndex)}
+                        onMouseMove={() => {
+                          if (cmdActiveIndex !== flatIndex) setCmdActiveIndex(flatIndex);
+                        }}
                         onClick={() => executeCommand(item)}
                       >
                         <span style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
@@ -1014,7 +1097,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       <NewTransactionModal />
 
       {/* Ask Hearth AI Dialog */}
-      <AskHearthModal open={askHearthOpen} onClose={() => setAskHearthOpen(false)} />
+      <AskHearthModal open={askHearthOpen} onClose={closeAskHearth} />
 
       {/* Keyboard Shortcuts HUD (?) */}
       {shortcutsOpen && (
@@ -1025,7 +1108,11 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           aria-label="Keyboard Shortcuts"
           onClick={() => setShortcutsOpen(false)}
         >
-          <div className="glass-panel" style={{ padding: 18 }} onClick={(e) => e.stopPropagation()}>
+          <div
+            className="glass-panel"
+            style={{ padding: 18, maxHeight: "82vh", overflowY: "auto" }}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="card-header" style={{ marginBottom: 14 }}>
               <h2 className="card-title">Keyboard Shortcuts</h2>
               <button
@@ -1033,25 +1120,50 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 className="btn btn-ghost btn-icon"
                 onClick={() => setShortcutsOpen(false)}
                 aria-label="Close shortcuts"
+                autoFocus
               >
                 <Icon name="x" size={14} />
               </button>
             </div>
-            <div className="grid-2" style={{ gap: 10 }}>
+            <div className="section-label" style={{ marginBottom: 8 }}>Global</div>
+            <div className="grid-2" style={{ gap: 8, marginBottom: 14 }}>
               {[
                 ["⌘K", "Command Palette"],
                 ["N", "New Manual Transaction"],
-                ["/", "Focus Ledger Search"],
+                ["/", "Search Ledger / Jump"],
+                ["Z", "Undo Last Action"],
+                ["P", "Toggle Privacy Blur"],
+                ["L", "Toggle Light / Dark"],
+                ["?", "Shortcuts HUD"],
+                ["Esc", "Close Dialog / Clear"],
+              ].map(([keys, desc]) => (
+                <div
+                  key={keys}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    padding: "6px 8px",
+                    borderRadius: "var(--radius-sm)",
+                    background: "var(--bg-surface)",
+                    border: "1px solid var(--border-hairline)",
+                  }}
+                >
+                  <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>{desc}</span>
+                  <KeyboardHint keys={keys} />
+                </div>
+              ))}
+            </div>
+            <div className="section-label" style={{ marginBottom: 8 }}>Triage &amp; Ledger</div>
+            <div className="grid-2" style={{ gap: 8 }}>
+              {[
                 ["J / K", "Next / Previous Row"],
+                ["Enter", "Expand / Collapse Row"],
                 ["V", "Review & Lock Category"],
                 ["C", "Inline Category Picker"],
                 ["T", "Add / Toggle Tag"],
                 ["S", "Split Transaction"],
                 ["X", "Toggle Multi-Select"],
-                ["Z", "Undo Last Action"],
-                ["P", "Toggle Privacy Blur"],
-                ["L", "Toggle Light / Dark"],
-                ["?", "Shortcuts HUD"],
               ].map(([keys, desc]) => (
                 <div
                   key={keys}
@@ -1074,14 +1186,16 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         </div>
       )}
 
-      {/* Toast Stack with Z Undo */}
-      {toasts.length > 0 && (
-        <div className="toast-stack" role="status" aria-live="polite">
-          {toasts.map((t) => (
+      {/* Permanently mounted live region for Toast Stack with Z Undo */}
+      <div className="toast-stack" role="status" aria-live="polite">
+        {toasts.map((t, idx) => {
+          const isLatestUndoable =
+            t.canUndo && toasts.slice(idx + 1).every((later) => !later.canUndo);
+          return (
             <div key={t.id} className="toast">
               <span>{t.message}</span>
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                {t.canUndo && (
+                {isLatestUndoable && (
                   <button
                     type="button"
                     className="btn btn-sm"
@@ -1104,9 +1218,9 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 </button>
               </div>
             </div>
-          ))}
-        </div>
-      )}
+          );
+        })}
+      </div>
     </div>
   );
 };

@@ -11,6 +11,9 @@ beforeEach(() => {
     if (typeof window.localStorage?.removeItem === "function") {
       window.localStorage.removeItem("hearth_theme");
     }
+    if (typeof window.sessionStorage?.clear === "function") {
+      window.sessionStorage.clear();
+    }
   } catch {
     // Ignore restricted storage in test environment
   }

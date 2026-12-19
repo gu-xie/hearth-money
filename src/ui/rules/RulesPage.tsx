@@ -47,8 +47,13 @@ function parseOptionalDollarsToCents(val: string): number | null {
   return Math.round(num * 100);
 }
 
+function formatOptionalCentsToDollars(cents: number | null | undefined): string {
+  if (cents == null || !Number.isFinite(cents)) return "";
+  return (cents / 100).toFixed(2);
+}
+
 export const RulesPage: React.FC = () => {
-  const { refreshTick, triggerRefresh, pushToast } = useApp();
+  const { refreshTick, triggerRefresh, pushToast, isWritable } = useApp();
   const cachedRules = getCached<Rule[]>(CACHE_KEYS.rules);
   const cachedCategories = getCached<Category[]>(CACHE_KEYS.categories);
   const cachedAiStatus = getCached<AiStatus>(CACHE_KEYS.aiStatus);
@@ -59,6 +64,7 @@ export const RulesPage: React.FC = () => {
   const [exampleMerchants, setExampleMerchants] = useState<string[]>([]);
 
   // Full deterministic rule builder state (clean empty default — P1-4)
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
   const [ruleName, setRuleName] = useState("");
   const [merchantContains, setMerchantContains] = useState("");
   const [rawNameContains, setRawNameContains] = useState("");
@@ -69,8 +75,13 @@ export const RulesPage: React.FC = () => {
   const [categoryId, setCategoryId] = useState(() => cachedCategories?.[0]?.id ?? "");
   const [markReviewed, setMarkReviewed] = useState(true);
   const [dryRun, setDryRun] = useState<RuleDryRunResult | null>(null);
+  const [dryRunLoading, setDryRunLoading] = useState(false);
+  const [dryRunError, setDryRunError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const [applyingAll, setApplyingAll] = useState(false);
   const [reordering, setReordering] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   // Plain-English AI Rule Drafter
   const [aiPrompt, setAiPrompt] = useState("");
@@ -143,13 +154,34 @@ export const RulesPage: React.FC = () => {
       currentConditions.amount_max_cents != null,
   );
 
+  const amountRangeInvalid =
+    currentConditions.amount_min_cents != null &&
+    currentConditions.amount_max_cents != null &&
+    currentConditions.amount_min_cents > currentConditions.amount_max_cents;
+
+  const hasAction = Boolean(categoryId || renameMerchant.trim() || markReviewed);
+  const hasBuilderInput = Boolean(
+    editingRuleId ||
+      ruleName.trim() ||
+      merchantContains.trim() ||
+      rawNameContains.trim() ||
+      amountMinStr.trim() ||
+      amountMaxStr.trim() ||
+      renameMerchant.trim(),
+  );
+  const enabledRuleCount = useMemo(() => rules.filter((r) => r.is_enabled).length, [rules]);
+
   // Debounced live dry-run preview whenever builder fields change
   useEffect(() => {
     let cancelled = false;
-    if (!hasMatchCriteria) {
+    if (!hasMatchCriteria || amountRangeInvalid) {
       setDryRun({ matched_count: 0, previews: [] });
+      setDryRunLoading(false);
+      setDryRunError(null);
       return;
     }
+    setDryRunLoading(true);
+    setDryRunError(null);
     const timer = window.setTimeout(() => {
       void (async () => {
         try {
@@ -161,9 +193,17 @@ export const RulesPage: React.FC = () => {
               mark_reviewed: markReviewed,
             },
           });
-          if (!cancelled) setDryRun(res);
-        } catch {
-          if (!cancelled) setDryRun(null);
+          if (!cancelled) {
+            setDryRun(res);
+            setDryRunError(null);
+          }
+        } catch (err) {
+          if (!cancelled) {
+            setDryRun(null);
+            setDryRunError(err instanceof Error ? err.message : "Failed to run dry-run preview");
+          }
+        } finally {
+          if (!cancelled) setDryRunLoading(false);
         }
       })();
     }, 150);
@@ -171,9 +211,38 @@ export const RulesPage: React.FC = () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [hasMatchCriteria, currentConditions, categoryId, renameMerchant, markReviewed, refreshTick]);
+  }, [hasMatchCriteria, amountRangeInvalid, currentConditions, categoryId, renameMerchant, markReviewed, refreshTick]);
 
   const catById = useMemo(() => new Map(categories.map((c) => [c.id, c])), [categories]);
+
+  const resetBuilder = () => {
+    setEditingRuleId(null);
+    setRuleName("");
+    setMerchantContains("");
+    setRawNameContains("");
+    setAmountMinStr("");
+    setAmountMaxStr("");
+    setDirection("outflow");
+    setRenameMerchant("");
+    setCategoryId(categories[0]?.id ?? "");
+    setMarkReviewed(true);
+    setDraftResult(null);
+  };
+
+  const startEditingRule = (rule: Rule) => {
+    setEditingRuleId(rule.id);
+    setDraftResult(null);
+    setRuleName(rule.name);
+    setMerchantContains(rule.conditions.merchant_contains ?? "");
+    setRawNameContains(rule.conditions.raw_name_contains ?? "");
+    setAmountMinStr(formatOptionalCentsToDollars(rule.conditions.amount_min_cents));
+    setAmountMaxStr(formatOptionalCentsToDollars(rule.conditions.amount_max_cents));
+    setDirection(rule.conditions.direction ?? "any");
+    setCategoryId(rule.actions.set_category_id ?? "");
+    setRenameMerchant(rule.actions.rename_merchant ?? "");
+    setMarkReviewed(Boolean(rule.actions.mark_reviewed));
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
 
   const applyExampleChip = (merchant: string) => {
     setMerchantContains(merchant);
@@ -183,36 +252,59 @@ export const RulesPage: React.FC = () => {
 
   const handleSaveRule = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isWritable) {
+      pushToast("Vault is read-only — cannot save rules");
+      return;
+    }
     if (!hasMatchCriteria) {
       pushToast("Enter at least one match condition (merchant, raw statement, or amount range)");
+      return;
+    }
+    if (amountRangeInvalid) {
+      pushToast("Minimum amount cannot exceed maximum amount");
+      return;
+    }
+    if (!hasAction) {
+      pushToast("Choose at least one action (category, merchant rename, or auto-review)");
       return;
     }
     const finalName =
       ruleName.trim() ||
       `${merchantContains.trim() || rawNameContains.trim() || "Rule"} -> ${catById.get(categoryId)?.name ?? "Action"}`;
+    const actionsPayload = {
+      set_category_id: categoryId || null,
+      rename_merchant: renameMerchant.trim() || null,
+      mark_reviewed: markReviewed,
+    };
+    setSaving(true);
     try {
-      await api.createRule({
-        name: finalName,
-        priority: (rules.length + 1) * 10,
-        is_enabled: true,
-        conditions: currentConditions,
-        actions: {
-          set_category_id: categoryId || null,
-          rename_merchant: renameMerchant.trim() || null,
-          mark_reviewed: markReviewed,
-        },
-        stop_processing: true,
-      });
-      setRuleName("");
-      setMerchantContains("");
-      setRawNameContains("");
-      setAmountMinStr("");
-      setAmountMaxStr("");
-      setRenameMerchant("");
-      triggerRefresh();
-      pushToast(`Saved deterministic rule "${finalName}"`);
+      if (editingRuleId) {
+        await api.updateRule(editingRuleId, {
+          name: finalName,
+          conditions: currentConditions,
+          actions: actionsPayload,
+        });
+        resetBuilder();
+        triggerRefresh();
+        pushToast(`Updated rule "${finalName}"`);
+      } else {
+        const nextPriority = rules.reduce((max, r) => Math.max(max, r.priority), 0) + 10;
+        await api.createRule({
+          name: finalName,
+          priority: nextPriority,
+          is_enabled: true,
+          conditions: currentConditions,
+          actions: actionsPayload,
+          stop_processing: true,
+        });
+        resetBuilder();
+        triggerRefresh();
+        pushToast(`Saved deterministic rule "${finalName}"`);
+      }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to save rule");
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -222,13 +314,16 @@ export const RulesPage: React.FC = () => {
     setDrafting(true);
     try {
       const res = await api.draftRule(aiPrompt.trim());
+      setEditingRuleId(null);
       setDraftResult(res);
       setRuleName(res.rule.name);
       setMerchantContains(res.rule.conditions.merchant_contains ?? "");
       setRawNameContains(res.rule.conditions.raw_name_contains ?? "");
+      setAmountMinStr(formatOptionalCentsToDollars(res.rule.conditions.amount_min_cents));
+      setAmountMaxStr(formatOptionalCentsToDollars(res.rule.conditions.amount_max_cents));
       setDirection(res.rule.conditions.direction ?? "outflow");
       setRenameMerchant(res.rule.actions.rename_merchant ?? "");
-      if (res.rule.actions.set_category_id) setCategoryId(res.rule.actions.set_category_id);
+      setCategoryId(res.rule.actions.set_category_id ?? "");
       setMarkReviewed(Boolean(res.rule.actions.mark_reviewed));
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to draft rule");
@@ -262,16 +357,24 @@ export const RulesPage: React.FC = () => {
   const moveRule = async (idx: number, delta: -1 | 1) => {
     const targetIdx = idx + delta;
     if (targetIdx < 0 || targetIdx >= rules.length) return;
+    const prevRules = rules;
     const next = [...rules];
     const [moved] = next.splice(idx, 1);
     next.splice(targetIdx, 0, moved);
+    bumpDomainEpoch("rules");
+    setRules(next);
+    setCached(CACHE_KEYS.rules, next);
     setReordering(true);
     try {
       const updated = await api.reorderRules(next.map((r) => r.id));
+      bumpDomainEpoch("rules");
       setRules(updated);
-      triggerRefresh();
+      setCached(CACHE_KEYS.rules, updated);
       pushToast(`Updated rule priority for "${moved.name}"`);
     } catch (err) {
+      bumpDomainEpoch("rules");
+      setRules(prevRules);
+      setCached(CACHE_KEYS.rules, prevRules);
       pushToast(err instanceof Error ? err.message : "Failed to reorder rules");
     } finally {
       setReordering(false);
@@ -297,12 +400,17 @@ export const RulesPage: React.FC = () => {
   };
 
   const deleteRule = async (id: string) => {
+    setDeletingId(id);
     try {
       await api.deleteRule(id);
+      if (editingRuleId === id) resetBuilder();
+      setConfirmDeleteId(null);
       triggerRefresh();
       pushToast("Deleted rule");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to delete rule");
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -324,7 +432,7 @@ export const RulesPage: React.FC = () => {
             scope={draftResult?.privacy_scope ?? aiStatus?.insights_profile.privacy_scope ?? "on_this_host"}
             host={draftResult?.host ?? aiStatus?.insights_profile.host}
           />
-          <button type="submit" className="btn btn-primary" disabled={drafting}>
+          <button type="submit" className="btn btn-primary" disabled={drafting || !aiPrompt.trim()}>
             {drafting ? "Drafting..." : "Draft Rule"}
           </button>
         </form>
@@ -341,8 +449,12 @@ export const RulesPage: React.FC = () => {
       <div className="grid-2">
         <div className="card">
           <div className="card-header">
-            <h2 className="card-title">Deterministic Rule Builder</h2>
-            <span className="badge badge-local">Runs before AI</span>
+            <h2 className="card-title">
+              {editingRuleId ? "Edit Deterministic Rule" : "Deterministic Rule Builder"}
+            </h2>
+            <span className={`badge ${editingRuleId ? "badge-cloud" : "badge-local"}`}>
+              {editingRuleId ? "Editing existing rule" : "Runs before AI"}
+            </span>
           </div>
 
           {exampleMerchants.length > 0 && (
@@ -473,10 +585,36 @@ export const RulesPage: React.FC = () => {
               <span>Auto-mark matched transactions as reviewed</span>
             </label>
 
-            <div style={{ marginTop: 4 }}>
-              <button type="submit" className="btn btn-primary" disabled={!hasMatchCriteria}>
-                Save Rule
+            {amountRangeInvalid && (
+              <div style={{ fontSize: 12, color: "var(--red)" }} role="alert">
+                Min amount cannot be greater than max amount.
+              </div>
+            )}
+
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 4 }}>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={!isWritable || saving || !hasMatchCriteria || amountRangeInvalid || !hasAction}
+              >
+                {saving
+                  ? editingRuleId
+                    ? "Updating..."
+                    : "Saving..."
+                  : editingRuleId
+                    ? "Update Rule"
+                    : "Save Rule"}
               </button>
+              {hasBuilderInput && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={resetBuilder}
+                  disabled={saving}
+                >
+                  {editingRuleId ? "Cancel Edit" : "Clear"}
+                </button>
+              )}
             </div>
           </form>
         </div>
@@ -485,7 +623,7 @@ export const RulesPage: React.FC = () => {
           <div className="card-header">
             <h2 className="card-title">Live Dry-Run Preview</h2>
             <span className="badge chip-shared tabular-nums">
-              {dryRun?.matched_count ?? 0} matches
+              {dryRunLoading ? "Previewing..." : `${dryRun?.matched_count ?? 0} matches`}
             </span>
           </div>
           {!hasMatchCriteria ? (
@@ -498,6 +636,10 @@ export const RulesPage: React.FC = () => {
                 Pick a quick example chip or type a merchant, raw statement text, or amount range to see matching transactions live.
               </div>
             </div>
+          ) : dryRunError ? (
+            <div style={{ padding: "16px 4px", fontSize: 12, color: "var(--red)" }} role="alert">
+              {dryRunError}
+            </div>
           ) : (
             <div style={{ maxHeight: 280, overflowY: "auto" }}>
               <table className="data-table">
@@ -505,37 +647,59 @@ export const RulesPage: React.FC = () => {
                   <tr>
                     <th>Date</th>
                     <th>Merchant</th>
+                    <th>Category</th>
                     <th className="num">Amount</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {(dryRun?.previews ?? []).map((p) => (
-                    <tr key={p.transaction_id}>
-                      <td className="tabular-nums" style={{ color: "var(--text-muted)", fontSize: 12 }}>
-                        {p.posted_date}
-                      </td>
-                      <td>
-                        {p.after_merchant}
-                        {p.after_merchant !== p.before_merchant && (
-                          <span style={{ fontSize: 10, color: "var(--text-muted)", marginLeft: 5 }}>
-                            (was {p.before_merchant})
-                          </span>
-                        )}
-                      </td>
-                      <td className="num">
-                        <MoneyCell cents={p.amount_cents} />
-                      </td>
-                    </tr>
-                  ))}
-                  {(dryRun?.previews.length ?? 0) === 0 && (
+                  {(dryRun?.previews ?? []).map((p) => {
+                    const beforeCat = p.before_category_id ? catById.get(p.before_category_id)?.name ?? p.before_category_id : "Uncategorized";
+                    const afterCat = p.after_category_id ? catById.get(p.after_category_id)?.name ?? p.after_category_id : "Uncategorized";
+                    const catChanged = p.before_category_id !== p.after_category_id;
+                    return (
+                      <tr key={p.transaction_id}>
+                        <td className="tabular-nums" style={{ color: "var(--text-muted)", fontSize: 12 }}>
+                          {p.posted_date}
+                        </td>
+                        <td>
+                          {p.after_merchant}
+                          {p.after_merchant !== p.before_merchant && (
+                            <span style={{ fontSize: 10, color: "var(--text-muted)", marginLeft: 5 }}>
+                              (was {p.before_merchant})
+                            </span>
+                          )}
+                        </td>
+                        <td style={{ fontSize: 11 }}>
+                          {catChanged ? (
+                            <span>
+                              <span style={{ color: "var(--text-muted)" }}>{beforeCat}</span>
+                              <span style={{ margin: "0 4px", color: "var(--text-muted)" }}>→</span>
+                              <span style={{ fontWeight: 600, color: "var(--accent)" }}>{afterCat}</span>
+                            </span>
+                          ) : (
+                            <span style={{ color: "var(--text-muted)" }}>{afterCat}</span>
+                          )}
+                        </td>
+                        <td className="num">
+                          <MoneyCell cents={p.amount_cents} />
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {!dryRunLoading && (dryRun?.previews.length ?? 0) === 0 && (
                     <tr>
-                      <td colSpan={3} style={{ color: "var(--text-muted)", fontSize: 12 }}>
+                      <td colSpan={4} style={{ color: "var(--text-muted)", fontSize: 12 }}>
                         No transactions match this condition yet.
                       </td>
                     </tr>
                   )}
                 </tbody>
               </table>
+              {dryRun && dryRun.matched_count > dryRun.previews.length && (
+                <div style={{ padding: "8px 10px 2px", fontSize: 11, color: "var(--text-muted)" }}>
+                  Showing {dryRun.previews.length} of {dryRun.matched_count} matching transactions
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -554,7 +718,8 @@ export const RulesPage: React.FC = () => {
             type="button"
             className="btn btn-sm btn-primary"
             onClick={() => void handleApplyRetroactively()}
-            disabled={applyingAll || rules.length === 0}
+            disabled={!isWritable || applyingAll || enabledRuleCount === 0}
+            title={enabledRuleCount === 0 ? "Enable at least one rule to apply retroactively" : undefined}
           >
             <Icon name="check" size={12} />
             {applyingAll ? "Applying..." : "Apply Rules Retroactively"}
@@ -642,10 +807,46 @@ export const RulesPage: React.FC = () => {
                         {r.is_enabled ? "Enabled" : "Paused"}
                       </button>
                     </td>
-                    <td className="num">
-                      <button type="button" className="btn btn-sm btn-ghost" onClick={() => void deleteRule(r.id)}>
-                        Delete
-                      </button>
+                    <td className="num" style={{ whiteSpace: "nowrap" }}>
+                      {confirmDeleteId === r.id ? (
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            disabled={!isWritable || deletingId === r.id}
+                            onClick={() => void deleteRule(r.id)}
+                          >
+                            {deletingId === r.id ? "Deleting..." : "Confirm Delete"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            disabled={deletingId === r.id}
+                            onClick={() => setConfirmDeleteId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            disabled={!isWritable}
+                            onClick={() => startEditingRule(r)}
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            disabled={!isWritable}
+                            onClick={() => setConfirmDeleteId(r.id)}
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                 ))}

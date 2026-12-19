@@ -125,7 +125,8 @@ function niceBoundsCents(
 }
 
 function quoteQueryValue(value: string): string {
-  return value.includes(" ") ? `"${value}"` : value;
+  const escaped = value.replace(/"/g, '\\"');
+  return /[\s"]/.test(value) ? `"${escaped}"` : value;
 }
 
 function monthDiffInclusive(startYm: string, endYm: string): number {
@@ -149,7 +150,7 @@ function formatRangeSpan(startYm: string, endYm: string): string {
 }
 
 export const ReportsPage: React.FC = () => {
-  const { refreshTick, triggerRefresh, pushToast, navigateToTransactions } = useApp();
+  const { refreshTick, triggerRefresh, pushToast, navigateToTransactions, isWritable } = useApp();
   const blurred = usePrivacyBlurOptional();
   const nwLayout = useChartLayout();
   const ieLayout = useChartLayout();
@@ -168,6 +169,9 @@ export const ReportsPage: React.FC = () => {
   const [hoveredNwIdx, setHoveredNwIdx] = useState<number | null>(null);
   const [hoveredIeIdx, setHoveredIeIdx] = useState<number | null>(null);
   const [activeSavedId, setActiveSavedId] = useState<string | null>(null);
+  const [savingReport, setSavingReport] = useState(false);
+  const [confirmDeleteReportId, setConfirmDeleteReportId] = useState<string | null>(null);
+  const [deletingReportId, setDeletingReportId] = useState<string | null>(null);
 
   const [transactions, setTransactions] = useState<Transaction[]>(
     () => getCached<Transaction[]>(CACHE_KEYS.transactions("all", "")) ?? [],
@@ -719,17 +723,20 @@ export const ReportsPage: React.FC = () => {
       setHoveredLabel(null);
       setShowAllNodes(false);
     } else {
-      // Leaf merchant -> open ledger
-      navigateToTransactions(label, "all");
+      // Leaf merchant -> open ledger scoped to active date range
+      navigateToTransactions(
+        `${buildDateRangePrefix()}-is:transfer ${quoteQueryValue(label)}`,
+        "all",
+      );
     }
   };
 
   const handleInspectRow = (label: string) => {
+    const datePrefix = buildDateRangePrefix();
     if (sankeyModel.isMerchantLevel) {
-      navigateToTransactions(label, "all");
+      navigateToTransactions(`${datePrefix}-is:transfer ${quoteQueryValue(label)}`, "all");
     } else {
       const lower = label.trim().toLowerCase();
-      const datePrefix = buildDateRangePrefix();
       const catFilter =
         lower === "other income" || lower === "uncategorized"
           ? "is:uncategorized"
@@ -740,7 +747,7 @@ export const ReportsPage: React.FC = () => {
 
   const handleSaveReport = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newReportName.trim()) return;
+    if (!isWritable || !newReportName.trim() || savingReport) return;
     const query: SavedReportQuery = {
       tab: activeTab,
       preset: rangePreset,
@@ -752,6 +759,7 @@ export const ReportsPage: React.FC = () => {
       drillGroup: drill?.group ?? null,
       drillCategory: drill?.category ?? null,
     };
+    setSavingReport(true);
     try {
       await api.createSavedReport({
         name: newReportName.trim(),
@@ -763,6 +771,8 @@ export const ReportsPage: React.FC = () => {
       pushToast("Saved custom report");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to save report");
+    } finally {
+      setSavingReport(false);
     }
   };
 
@@ -800,20 +810,25 @@ export const ReportsPage: React.FC = () => {
         setDrill(null);
       }
       setActiveSavedId(rep.id);
+      setConfirmDeleteReportId(null);
       pushToast(`Loaded saved view: ${rep.name}`);
     } catch {
-      pushToast(`Opened report: ${rep.name}`);
+      pushToast(`Could not load saved report "${rep.name}" — saved configuration is invalid`);
     }
   };
 
   const handleDeleteSavedReport = async (rep: SavedReport) => {
+    setDeletingReportId(rep.id);
     try {
       await api.deleteSavedReport(rep.id);
       if (activeSavedId === rep.id) setActiveSavedId(null);
+      setConfirmDeleteReportId(null);
       triggerRefresh();
       pushToast(`Deleted saved report "${rep.name}"`);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to delete report");
+    } finally {
+      setDeletingReportId(null);
     }
   };
 
@@ -898,8 +913,8 @@ export const ReportsPage: React.FC = () => {
 
           {visibleTrends.map((m, i) => {
             const centerX = padLeft + (i + 0.5) * slotW;
-            const incH = Math.max(2, (m.income_cents / yMax) * plotH);
-            const expH = Math.max(2, (m.expense_cents / yMax) * plotH);
+            const incH = m.income_cents > 0 ? Math.max(2, (m.income_cents / yMax) * plotH) : 0;
+            const expH = m.expense_cents > 0 ? Math.max(2, (m.expense_cents / yMax) * plotH) : 0;
             const incX = centerX - barW - pairGap / 2;
             const expX = centerX + pairGap / 2;
             const isHovered = hoveredIeIdx === i;
@@ -912,11 +927,19 @@ export const ReportsPage: React.FC = () => {
                 style={{ cursor: "pointer" }}
                 onMouseEnter={() => setHoveredIeIdx(i)}
                 onClick={() => {
+                  setActiveSavedId(null);
                   setSelectedMonth(m.month);
                   setRangePreset("1M");
                   setActiveTab("cash-flow");
                 }}
               >
+                <rect
+                  x={padLeft + i * slotW}
+                  y={padTop}
+                  width={Math.max(slotW, 8)}
+                  height={plotH}
+                  fill="transparent"
+                />
                 {(isHovered || (rangePreset === "1M" && inRange)) && (
                   <rect
                     x={padLeft + i * slotW + 2}
@@ -927,24 +950,28 @@ export const ReportsPage: React.FC = () => {
                     fill={inRange ? "var(--green-soft)" : "var(--accent-soft)"}
                   />
                 )}
-                <rect
-                  x={incX}
-                  y={plotBottom - incH}
-                  width={barW}
-                  height={incH}
-                  rx="2.5"
-                  fill="var(--chart-income)"
-                  fillOpacity={isHovered ? 1 : inRange ? 0.86 : 0.4}
-                />
-                <rect
-                  x={expX}
-                  y={plotBottom - expH}
-                  width={barW}
-                  height={expH}
-                  rx="2.5"
-                  fill="var(--chart-expense-1)"
-                  fillOpacity={isHovered ? 0.98 : inRange ? 0.68 : 0.3}
-                />
+                {incH > 0 && (
+                  <rect
+                    x={incX}
+                    y={plotBottom - incH}
+                    width={barW}
+                    height={incH}
+                    rx="2.5"
+                    fill="var(--chart-income)"
+                    fillOpacity={isHovered ? 1 : inRange ? 0.86 : 0.4}
+                  />
+                )}
+                {expH > 0 && (
+                  <rect
+                    x={expX}
+                    y={plotBottom - expH}
+                    width={barW}
+                    height={expH}
+                    rx="2.5"
+                    fill="var(--chart-expense-1)"
+                    fillOpacity={isHovered ? 0.98 : inRange ? 0.68 : 0.3}
+                  />
+                )}
                 <text
                   x={centerX}
                   y={svgH - 7}
@@ -1295,15 +1322,35 @@ export const ReportsPage: React.FC = () => {
       {/* Unified Toolbar: Report Tabs + Single Time-Range Selector + Save View */}
       <div className="card card-compact reports-toolbar">
         <div className="reports-toolbar-main">
-          <div className="segmented reports-tabs" role="tablist" aria-label="Report views">
+          <div
+            className="segmented reports-tabs"
+            role="tablist"
+            aria-label="Report views"
+            onKeyDown={(e) => {
+              const idx = REPORT_TABS.findIndex((t) => t.id === activeTab);
+              if (e.key === "ArrowRight") {
+                e.preventDefault();
+                setActiveSavedId(null);
+                setActiveTab(REPORT_TABS[(idx + 1) % REPORT_TABS.length].id);
+              } else if (e.key === "ArrowLeft") {
+                e.preventDefault();
+                setActiveSavedId(null);
+                setActiveTab(REPORT_TABS[(idx - 1 + REPORT_TABS.length) % REPORT_TABS.length].id);
+              }
+            }}
+          >
             {REPORT_TABS.map((tab) => (
               <button
                 key={tab.id}
                 type="button"
                 role="tab"
                 aria-selected={activeTab === tab.id}
+                tabIndex={activeTab === tab.id ? 0 : -1}
                 className={`segmented-btn ${activeTab === tab.id ? "active" : ""}`}
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => {
+                  setActiveSavedId(null);
+                  setActiveTab(tab.id);
+                }}
               >
                 {tab.label}
               </button>
@@ -1330,7 +1377,10 @@ export const ReportsPage: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-sm btn-icon"
-                  onClick={() => setSelectedMonth((m) => shiftYearMonth(m, -1))}
+                  onClick={() => {
+                    setActiveSavedId(null);
+                    setSelectedMonth((m) => shiftYearMonth(m, -1));
+                  }}
                   aria-label="Previous report month"
                 >
                   ‹
@@ -1341,7 +1391,10 @@ export const ReportsPage: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-sm btn-icon"
-                  onClick={() => setSelectedMonth((m) => shiftYearMonth(m, 1))}
+                  onClick={() => {
+                    setActiveSavedId(null);
+                    setSelectedMonth((m) => shiftYearMonth(m, 1));
+                  }}
                   aria-label="Next report month"
                 >
                   ›
@@ -1356,7 +1409,14 @@ export const ReportsPage: React.FC = () => {
                   className="input reports-month-input"
                   aria-label="Start month"
                   value={customStart}
-                  onChange={(e) => setCustomStart(e.target.value)}
+                  onChange={(e) => {
+                    const nextStart = e.target.value;
+                    setActiveSavedId(null);
+                    setCustomStart(nextStart);
+                    if (isYearMonth(nextStart) && isYearMonth(customEnd) && nextStart > customEnd) {
+                      setCustomEnd(nextStart);
+                    }
+                  }}
                 />
                 <span className="reports-range-sep">–</span>
                 <input
@@ -1364,7 +1424,14 @@ export const ReportsPage: React.FC = () => {
                   className="input reports-month-input"
                   aria-label="End month"
                   value={customEnd}
-                  onChange={(e) => setCustomEnd(e.target.value)}
+                  onChange={(e) => {
+                    const nextEnd = e.target.value;
+                    setActiveSavedId(null);
+                    setCustomEnd(nextEnd);
+                    if (isYearMonth(nextEnd) && isYearMonth(customStart) && nextEnd < customStart) {
+                      setCustomStart(nextEnd);
+                    }
+                  }}
                 />
               </div>
             )}
@@ -1388,8 +1455,12 @@ export const ReportsPage: React.FC = () => {
                 value={newReportName}
                 onChange={(e) => setNewReportName(e.target.value)}
               />
-              <button type="submit" className="btn btn-primary btn-sm">
-                Save View
+              <button
+                type="submit"
+                className="btn btn-primary btn-sm"
+                disabled={!isWritable || !newReportName.trim() || savingReport}
+              >
+                {savingReport ? "Saving..." : "Save View"}
               </button>
             </form>
           </div>
@@ -1412,15 +1483,41 @@ export const ReportsPage: React.FC = () => {
                 >
                   {r.name}
                 </button>
-                <button
-                  type="button"
-                  className="reports-chip-del"
-                  onClick={() => void handleDeleteSavedReport(r)}
-                  aria-label={`Delete saved report ${r.name}`}
-                  title="Delete saved report"
-                >
-                  <Icon name="x" size={11} />
-                </button>
+                {confirmDeleteReportId === r.id ? (
+                  <>
+                    <button
+                      type="button"
+                      className="reports-chip-del"
+                      style={{ color: "var(--red)", fontWeight: 600, fontSize: 10, padding: "0 4px" }}
+                      disabled={deletingReportId === r.id}
+                      onClick={() => void handleDeleteSavedReport(r)}
+                      aria-label={`Confirm delete saved report ${r.name}`}
+                    >
+                      {deletingReportId === r.id ? "..." : "Delete"}
+                    </button>
+                    <button
+                      type="button"
+                      className="reports-chip-del"
+                      style={{ fontSize: 10, padding: "0 3px" }}
+                      disabled={deletingReportId === r.id}
+                      onClick={() => setConfirmDeleteReportId(null)}
+                      aria-label={`Cancel delete saved report ${r.name}`}
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="reports-chip-del"
+                    disabled={!isWritable}
+                    onClick={() => setConfirmDeleteReportId(r.id)}
+                    aria-label={`Delete saved report ${r.name}`}
+                    title="Delete saved report"
+                  >
+                    <Icon name="x" size={11} />
+                  </button>
+                )}
               </span>
             ))}
           </div>
@@ -1584,7 +1681,7 @@ export const ReportsPage: React.FC = () => {
                       className="btn btn-sm"
                       onClick={() =>
                         navigateToTransactions(
-                          `category:${quoteQueryValue(drill.category ?? drill.group)}`,
+                          `${buildDateRangePrefix()}-is:transfer category:${quoteQueryValue(drill.category ?? drill.group)}`,
                           "all",
                         )
                       }
@@ -1690,7 +1787,11 @@ export const ReportsPage: React.FC = () => {
                           isEdge ? "is-edge" : ""
                         }`}
                         onClick={(e) => handleScrubberClick(m.month, e)}
-                        title={`${formatYearMonth(m.month, "long")}: ${formatCents(m.expense_cents)} spent · ${formatCents(m.net_savings_cents, { showSign: true })} net`}
+                        title={
+                          blurred
+                            ? formatYearMonth(m.month, "long")
+                            : `${formatYearMonth(m.month, "long")}: ${formatCents(m.expense_cents)} spent · ${formatCents(m.net_savings_cents, { showSign: true })} net`
+                        }
                         aria-label={`Select ${formatYearMonth(m.month, "long")}`}
                       >
                         <span className="reports-scrubber-track">
@@ -1914,7 +2015,12 @@ export const ReportsPage: React.FC = () => {
                     key={m.name}
                     type="button"
                     className="reports-merchant-row"
-                    onClick={() => navigateToTransactions(m.name, "all")}
+                    onClick={() =>
+                      navigateToTransactions(
+                        `${buildDateRangePrefix()}-is:transfer ${quoteQueryValue(m.name)}`,
+                        "all",
+                      )
+                    }
                     title={`Inspect ${m.name} transactions`}
                   >
                     <div className="reports-merchant-meta">
@@ -1999,7 +2105,12 @@ export const ReportsPage: React.FC = () => {
                       key={tx.id}
                       type="button"
                       className="reports-merchant-row"
-                      onClick={() => navigateToTransactions(tx.merchant_name, "all")}
+                      onClick={() =>
+                        navigateToTransactions(
+                          `${buildDateRangePrefix()}-is:transfer ${quoteQueryValue(tx.merchant_name)}`,
+                          "all",
+                        )
+                      }
                     >
                       <div className="reports-merchant-meta">
                         <span className="reports-merchant-name">{tx.merchant_name}</span>

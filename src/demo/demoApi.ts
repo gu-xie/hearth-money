@@ -1772,7 +1772,12 @@ export const demoApi = {
     const next: Transaction = {
       ...prev,
       ...patch,
-      user_locked_category: patch.category_id !== undefined ? true : prev.user_locked_category,
+      user_locked_category:
+        patch.user_locked_category !== undefined
+          ? patch.user_locked_category
+          : patch.category_id !== undefined
+            ? Boolean(patch.category_id)
+            : prev.user_locked_category,
       updated_at: new Date().toISOString(),
     };
     state.transactions[idx] = next;
@@ -1800,9 +1805,21 @@ export const demoApi = {
   },
 
   async splitTransaction(id: string, splits: TransactionSplitInput[]): Promise<Transaction[]> {
+    if (splits.length < 2) {
+      throw new Error("At least 2 split rows are required");
+    }
     const idx = state.transactions.findIndex((t) => t.id === id);
     if (idx === -1) throw new Error("Transaction not found");
     const parent = { ...state.transactions[idx], tag_ids: [...state.transactions[idx].tag_ids] };
+    for (const sp of splits) {
+      if (!Number.isFinite(sp.amount_cents) || sp.amount_cents === 0) {
+        throw new Error("Every split row must have a valid non-zero amount");
+      }
+    }
+    const total = splits.reduce((sum, sp) => sum + sp.amount_cents, 0);
+    if (total !== parent.amount_cents) {
+      throw new Error("Split amounts must sum exactly to the parent transaction amount");
+    }
     const children: Transaction[] = splits.map((sp, i) => ({
       ...parent,
       id: `${parent.id}-split-${i + 1}`,
@@ -2846,7 +2863,40 @@ export const demoApi = {
     let matched = txs.filter((t) => t.amount_cents < 0);
     let categoryNames: string[] = [];
 
-    if (q.includes("dining") || q.includes("restaurant") || q.includes("doordash")) {
+    if (q.includes("save") || q.includes("saving")) {
+      const inflow = txs.filter((t) => t.amount_cents > 0).reduce((s, t) => s + t.amount_cents, 0);
+      const outflow = txs.filter((t) => t.amount_cents < 0).reduce((s, t) => s + Math.abs(t.amount_cents), 0);
+      const net = inflow - outflow;
+      const rate = inflow > 0 ? Math.round((net / inflow) * 100) : 0;
+      const fmt = (c: number) => `$${(c / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+      return {
+        answer: `In December 2026 (MTD), your household saved ${fmt(net)} (${rate}% savings rate) from ${fmt(inflow)} income and ${fmt(outflow)} spending.`,
+        query_spec: {
+          metric: "income_vs_expense",
+          start_date: "2026-12-01",
+          end_date: "2026-12-31",
+          category_names: [],
+          merchant_contains: null,
+          include_transfers: false,
+          limit: 10,
+        },
+        citations: txs
+          .filter((t) => t.amount_cents > 0)
+          .slice(0, 3)
+          .map((t) => ({
+            transaction_id: t.id,
+            posted_date: t.posted_date,
+            merchant_name: t.merchant_name,
+            amount_cents: t.amount_cents,
+          })),
+        provider_id: "lan-ollama",
+        privacy_scope: "on_your_network",
+        latency_ms: 214,
+      };
+    }
+    if (q.includes("largest") || q.includes("biggest") || q.includes("top")) {
+      matched = [...matched].sort((a, b) => Math.abs(b.amount_cents) - Math.abs(a.amount_cents));
+    } else if (q.includes("dining") || q.includes("restaurant") || q.includes("doordash")) {
       categoryNames = ["Dining"];
       matched = matched.filter((t) => (t.category_id ?? t.ai_suggested_category_id) === "cat-dining");
     } else if (q.includes("grocer")) {
@@ -2937,13 +2987,42 @@ export const demoApi = {
     const existingCats = new Set(state.categories.map((c) => c.name.toLowerCase()));
     const missingCats = new Set<string>();
 
+    const parseCsvLine = (line: string): string[] => {
+      const cells: string[] = [];
+      let cur = "";
+      let inQuotes = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (inQuotes) {
+          if (ch === '"' && line[i + 1] === '"') {
+            cur += '"';
+            i++;
+          } else if (ch === '"') {
+            inQuotes = false;
+          } else {
+            cur += ch;
+          }
+        } else if (ch === '"') {
+          inQuotes = true;
+        } else if (ch === ",") {
+          cells.push(cur.trim());
+          cur = "";
+        } else {
+          cur += ch;
+        }
+      }
+      cells.push(cur.trim());
+      return cells;
+    };
+
     const rows: ImportPreviewRow[] = dataLines.map((line, i) => {
-      const cols = line.split(",").map((s) => s.trim());
+      const cols = parseCsvLine(line);
       const posted_date = cols[0] || "2026-12-10";
       const merchant_name = cols[1] || "Imported Merchant";
       const category_name = cols[2] || "Shopping";
       const account_name = cols[3] || "Household Sapphire Reserve";
-      const amountFloat = Number(cols[6] ?? cols[2] ?? "-10.00");
+      const amountRaw = (cols[6] ?? cols[2] ?? "-10.00").replace(/[$,\s]/g, "");
+      const amountFloat = Number(amountRaw);
       const amount_cents = Number.isNaN(amountFloat) ? -1000 : Math.round(amountFloat * 100);
       const tags = cols[7] ? cols[7].split(";").map((t) => t.trim()).filter(Boolean) : [];
 

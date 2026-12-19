@@ -19,52 +19,81 @@ const SUGGESTED_QUESTIONS = [
 ];
 
 export const AskHearthModal: React.FC<AskHearthModalProps> = ({ open, onClose }) => {
-  const { pushToast, navigateToTransactions } = useApp();
+  const { navigateToTransactions, setRoute, currentUser, privacyBlur } = useApp();
   const [question, setQuestion] = useState("");
   const [asking, setAsking] = useState(false);
   const [answer, setAnswer] = useState<InsightsAnswer | null>(null);
+  const [askError, setAskError] = useState<string | null>(null);
   const [lastPrompt, setLastPrompt] = useState<string | null>(null);
   const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
+  const [statusFailed, setStatusFailed] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const reqSeqRef = useRef(0);
+  const openRef = useRef(open);
+  openRef.current = open;
 
+  // Reset conversation state when switching household users so private answers never leak across profiles.
   useEffect(() => {
-    if (!open) return;
+    reqSeqRef.current += 1;
+    setQuestion("");
+    setAnswer(null);
+    setAskError(null);
+    setLastPrompt(null);
+    setAsking(false);
+  }, [currentUser?.id]);
+
+  // Fetch AI privacy scope & focus input strictly when opening (never on parent re-renders).
+  useEffect(() => {
+    if (!open) {
+      reqSeqRef.current += 1;
+      setAsking(false);
+      return;
+    }
     let cancelled = false;
+    setStatusFailed(false);
     api
       .getAiStatus()
       .then((status) => {
-        if (!cancelled) setAiStatus(status);
+        if (!cancelled) {
+          setAiStatus(status);
+          setStatusFailed(false);
+        }
       })
       .catch(() => {
-        // Keep modal usable even if status lookup fails
+        if (!cancelled) {
+          setStatusFailed(true);
+        }
       });
     const timer = window.setTimeout(() => inputRef.current?.focus(), 40);
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
-      window.removeEventListener("keydown", onKeyDown);
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
   const submitQuestion = async (raw: string) => {
     const trimmed = raw.trim();
     if (!trimmed || asking) return;
+    const seq = ++reqSeqRef.current;
     setQuestion(trimmed);
     setLastPrompt(trimmed);
+    setAnswer(null);
+    setAskError(null);
     setAsking(true);
     try {
       const res = await api.askHearth(trimmed);
+      if (seq !== reqSeqRef.current || !openRef.current) return;
       setAnswer(res);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Failed to query Hearth");
+      if (seq !== reqSeqRef.current || !openRef.current) return;
+      setAskError(err instanceof Error ? err.message : "Failed to query Hearth");
     } finally {
-      setAsking(false);
+      if (seq === reqSeqRef.current && openRef.current) {
+        setAsking(false);
+        window.setTimeout(() => inputRef.current?.focus(), 20);
+      }
     }
   };
 
@@ -73,9 +102,12 @@ export const AskHearthModal: React.FC<AskHearthModalProps> = ({ open, onClose })
     void submitQuestion(question);
   };
 
-  const inspectMerchant = (merchantName: string) => {
+  const inspectCitation = (merchantName: string, postedDate: string) => {
     onClose();
-    navigateToTransactions(merchantName, "all");
+    const monthPrefix = postedDate.length >= 7 ? `month:${postedDate.slice(0, 7)} ` : "";
+    const cleanMerchant = merchantName.replace(/"/g, "").trim();
+    const merchantQuery = cleanMerchant.includes(" ") ? `"${cleanMerchant}"` : cleanMerchant;
+    navigateToTransactions(`${monthPrefix}${merchantQuery}`, "all");
   };
 
   return (
@@ -86,7 +118,11 @@ export const AskHearthModal: React.FC<AskHearthModalProps> = ({ open, onClose })
       aria-label="Ask Hearth AI"
       onClick={onClose}
     >
-      <div className="glass-panel ask-hearth-panel" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="glass-panel ask-hearth-panel"
+        style={{ maxHeight: "82vh", overflowY: "auto" }}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="ask-hearth-head">
           <div className="ask-hearth-brand">
             <span className="ask-hearth-orb" aria-hidden="true">
@@ -98,10 +134,16 @@ export const AskHearthModal: React.FC<AskHearthModalProps> = ({ open, onClose })
             </div>
           </div>
           <div className="ask-hearth-head-actions">
-            <PrivacyBadge
-              scope={aiStatus?.insights_profile.privacy_scope ?? "on_this_host"}
-              host={aiStatus?.insights_profile.host}
-            />
+            {aiStatus ? (
+              <PrivacyBadge
+                scope={aiStatus.insights_profile.privacy_scope}
+                host={aiStatus.insights_profile.host}
+              />
+            ) : statusFailed ? (
+              <span className="pill-badge tone-amber">Privacy status unavailable</span>
+            ) : (
+              <span className="pill-badge tone-neutral">Checking privacy…</span>
+            )}
             <button
               type="button"
               className="btn btn-icon btn-ghost"
@@ -118,6 +160,7 @@ export const AskHearthModal: React.FC<AskHearthModalProps> = ({ open, onClose })
             ref={inputRef}
             type="text"
             className="input ask-hearth-input"
+            aria-label="Ask Hearth about your finances"
             placeholder="Ask about spending, merchants, trends, or savings…"
             value={question}
             onChange={(e) => setQuestion(e.target.value)}
@@ -128,7 +171,7 @@ export const AskHearthModal: React.FC<AskHearthModalProps> = ({ open, onClose })
           </button>
         </form>
 
-        {!answer && !asking && (
+        {!answer && !askError && !asking && (
           <div className="ask-hearth-suggestions">
             <span className="section-label">Try asking</span>
             <div className="ask-hearth-chips">
@@ -158,10 +201,40 @@ export const AskHearthModal: React.FC<AskHearthModalProps> = ({ open, onClose })
           </div>
         )}
 
+        {askError && !asking && (
+          <div className="auth-alert" role="alert" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div>
+              <strong>Could not answer “{lastPrompt}”</strong>
+              <div style={{ marginTop: 4 }}>{askError}</div>
+            </div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              {lastPrompt && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => void submitQuestion(lastPrompt)}
+                >
+                  <Icon name="refresh" size={12} /> Retry
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  onClose();
+                  setRoute("settings");
+                }}
+              >
+                Open AI Settings
+              </button>
+            </div>
+          </div>
+        )}
+
         {answer && !asking && (
           <div className="ask-hearth-answer">
             {lastPrompt && <div className="ask-hearth-prompt">{lastPrompt}</div>}
-            <p className="ask-hearth-text">{answer.answer}</p>
+            <p className={`ask-hearth-text ${privacyBlur ? "privacy-blur" : ""}`}>{answer.answer}</p>
             {answer.citations.length > 0 && (
               <div className="ask-hearth-citations">
                 {answer.citations.map((cit) => (
@@ -169,10 +242,10 @@ export const AskHearthModal: React.FC<AskHearthModalProps> = ({ open, onClose })
                     key={cit.transaction_id}
                     type="button"
                     className="badge chip-shared tabular-nums ask-hearth-citation"
-                    onClick={() => inspectMerchant(cit.merchant_name)}
-                    title={`Inspect ${cit.merchant_name} transactions`}
+                    onClick={() => inspectCitation(cit.merchant_name, cit.posted_date)}
+                    title={`Inspect ${cit.merchant_name} (${cit.posted_date})`}
                   >
-                    {cit.posted_date.slice(5)} · {cit.merchant_name} (<MoneyCell cents={cit.amount_cents} />)
+                    {cit.posted_date} · {cit.merchant_name} (<MoneyCell cents={cit.amount_cents} />)
                   </button>
                 ))}
               </div>
@@ -186,6 +259,7 @@ export const AskHearthModal: React.FC<AskHearthModalProps> = ({ open, onClose })
                 className="btn btn-sm btn-ghost"
                 onClick={() => {
                   setAnswer(null);
+                  setAskError(null);
                   setLastPrompt(null);
                   setQuestion("");
                   inputRef.current?.focus();

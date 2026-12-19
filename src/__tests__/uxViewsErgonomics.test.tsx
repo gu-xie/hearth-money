@@ -86,11 +86,13 @@ describe("Issue #25 UX Polish: Triage, Spend Pulse, Rules, Recurring, Reports, I
       expect(screen.getByTestId("spend-pulse-month").textContent).not.toBe(initialMonth);
     });
 
-    // Click Variance Driver card to drill into Transactions
+    // Click Variance Driver card to drill into Transactions (scoped to month + category + merchant)
     fireEvent.click(screen.getByRole("button", { name: /DoorDash/i }));
     await screen.findByText("Triage Inbox & Ledger");
     const searchInput = screen.getByPlaceholderText(/Search or filter/i) as HTMLInputElement;
-    expect(searchInput.value).toBe("DoorDash");
+    expect(searchInput.value).toContain("DoorDash");
+    expect(searchInput.value).toContain("month:");
+    expect(searchInput.value).toContain("-is:transfer");
   });
 
   it("starts Rules builder clean, supports quick example chips, priority reorder, and retroactive apply", async () => {
@@ -161,6 +163,7 @@ describe("Issue #25 UX Polish: Triage, Spend Pulse, Rules, Recurring, Reports, I
     await screen.findByText("Q4 Cash Flow Check");
 
     fireEvent.click(screen.getByRole("button", { name: "Delete saved report Q4 Cash Flow Check" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm delete saved report Q4 Cash Flow Check" }));
     await waitFor(() => {
       expect(screen.queryByText("Q4 Cash Flow Check")).not.toBeInTheDocument();
     });

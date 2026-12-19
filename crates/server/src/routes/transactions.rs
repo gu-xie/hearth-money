@@ -159,12 +159,13 @@ fn parse_search_query(raw: &str) -> ParsedSearch {
                 _ => {}
             }
         } else {
-            let cleaned: String = token
-                .chars()
-                .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
-                .collect();
-            if !cleaned.trim().is_empty() {
-                parsed.fts_terms.push(cleaned);
+            // Split on punctuation (apostrophes, ampersands, slashes, dots) instead of
+            // concatenating around them so FTS5 matches "Trader Joe's", "AT&T", "PG&E", etc.
+            for piece in token.split(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_')) {
+                let trimmed = piece.trim();
+                if !trimmed.is_empty() {
+                    parsed.fts_terms.push(trimmed.to_string());
+                }
             }
         }
     }

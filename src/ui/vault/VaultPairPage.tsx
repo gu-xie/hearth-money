@@ -16,6 +16,14 @@ function detectPlatform(): VaultPlatform {
   return /windows|win32|win64/i.test(navigator.userAgent) ? "windows" : "macos";
 }
 
+function formatPairCode(raw: string): string {
+  const cleaned = raw.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8);
+  if (cleaned.length > 4) {
+    return `${cleaned.slice(0, 4)}-${cleaned.slice(4)}`;
+  }
+  return cleaned;
+}
+
 export const VaultPage: React.FC = () => {
   const {
     currentUser,
@@ -28,13 +36,14 @@ export const VaultPage: React.FC = () => {
     vaultOverview,
     vaultUpdateProgress,
     triggerVaultUpdate,
+    dismissVaultUpdateProgress,
   } = useApp();
   const isAdmin = currentUser?.role === "admin";
 
-  const initialCodeRef = useRef<string>(readPendingPairCode());
+  const [incomingCode, setIncomingCode] = useState<string>(() => readPendingPairCode());
   const autoPairedCodeRef = useRef<string | null>(null);
   const [platform, setPlatform] = useState<VaultPlatform>(() => detectPlatform());
-  const [code, setCode] = useState(() => initialCodeRef.current);
+  const [code, setCode] = useState(() => incomingCode);
   const [deviceName, setDeviceName] = useState("");
   const [pairing, setPairing] = useState(false);
   const [autoPairing, setAutoPairing] = useState(false);
@@ -47,6 +56,9 @@ export const VaultPage: React.FC = () => {
   const [loading, setLoading] = useState(!vaultOverview);
   const [checking, setChecking] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const [revokingVaultId, setRevokingVaultId] = useState<string | null>(null);
+  const hadInitialOverviewRef = useRef(Boolean(vaultOverview));
 
   const loadVaults = useCallback(
     async (silent = false, forceRefresh = false) => {
@@ -77,7 +89,7 @@ export const VaultPage: React.FC = () => {
   }, [vaultOverview]);
 
   useEffect(() => {
-    void loadVaults(false);
+    void loadVaults(hadInitialOverviewRef.current);
   }, [loadVaults]);
 
   // Refresh local vault card whenever the global AppContext poller reports online/offline.
@@ -132,7 +144,7 @@ export const VaultPage: React.FC = () => {
           device_name: optionalDeviceName?.trim() || undefined,
         });
         clearPendingPairCode();
-        initialCodeRef.current = "";
+        setIncomingCode("");
         if (typeof window !== "undefined" && window.location.hash.includes("code=")) {
           window.location.hash = "#/vault";
         }
@@ -155,11 +167,19 @@ export const VaultPage: React.FC = () => {
   // Streamlined one-click pairing: when launched from Hearth Vault with a code in the URL,
   // automatically confirm and establish the connection without requiring an extra click.
   useEffect(() => {
-    const incoming = initialCodeRef.current;
-    if (!isAdmin || !incoming || autoPairedCodeRef.current === incoming) return;
-    autoPairedCodeRef.current = incoming;
-    void confirmPairCode(incoming, undefined, true);
-  }, [isAdmin, confirmPairCode]);
+    if (!isAdmin || !incomingCode || autoPairedCodeRef.current === incomingCode) return;
+    autoPairedCodeRef.current = incomingCode;
+    void confirmPairCode(incomingCode, undefined, true);
+  }, [isAdmin, incomingCode, confirmPairCode]);
+
+  const handleDismissIncomingCode = () => {
+    clearPendingPairCode();
+    setIncomingCode("");
+    setPairError(null);
+    if (typeof window !== "undefined" && window.location.hash.includes("code=")) {
+      window.location.hash = "#/vault";
+    }
+  };
 
   const handleConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -167,14 +187,18 @@ export const VaultPage: React.FC = () => {
   };
 
   const handleRevoke = async (vaultId: string) => {
+    setRevokingVaultId(vaultId);
     try {
       await api.revokeVault(vaultId);
+      setConfirmRevokeId(null);
       clearDataCache();
       pushToast("Vault revoked and disconnected");
       await loadVaults(false);
       triggerRefresh();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to revoke vault");
+    } finally {
+      setRevokingVaultId(null);
     }
   };
 
@@ -185,7 +209,7 @@ export const VaultPage: React.FC = () => {
   const pairCommand = `hearth-vault pair --server ${serverOrigin}`;
   const runCommand = "hearth-vault run --auto-update";
 
-  const hasIncomingCode = Boolean(initialCodeRef.current);
+  const hasIncomingCode = Boolean(incomingCode);
 
   const pairForm = (
     <>
@@ -196,6 +220,7 @@ export const VaultPage: React.FC = () => {
       )}
       <form
         onSubmit={(e) => void handleConfirm(e)}
+        noValidate
         style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "flex-end" }}
       >
         <label style={{ display: "flex", flexDirection: "column", gap: 4, width: 180 }}>
@@ -205,7 +230,10 @@ export const VaultPage: React.FC = () => {
             className="input mono"
             placeholder="ABCD-2345"
             value={code}
-            onChange={(e) => setCode(e.target.value.toUpperCase())}
+            onChange={(e) => {
+              setCode(formatPairCode(e.target.value));
+              if (pairError) setPairError(null);
+            }}
             required
           />
         </label>
@@ -302,10 +330,26 @@ export const VaultPage: React.FC = () => {
                   Hearth Vault generates a one-time pairing code right away. Click{" "}
                   <strong>Connect in Browser</strong> and this page links automatically.
                 </p>
-                <p className="vault-step-hint">
-                  Running headless via CLI? Use <code>{pairCommand}</code> and{" "}
-                  <code>{runCommand}</code>.
-                </p>
+                <div className="vault-cmd" style={{ marginTop: 8 }}>
+                  <code>{pairCommand}</code>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void handleCopy("pair", pairCommand)}
+                  >
+                    {copiedCmd === "pair" ? "Copied" : "Copy"}
+                  </button>
+                </div>
+                <div className="vault-cmd" style={{ marginTop: 6 }}>
+                  <code>{runCommand}</code>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void handleCopy("run-cli", runCommand)}
+                  >
+                    {copiedCmd === "run-cli" ? "Copied" : "Copy"}
+                  </button>
+                </div>
               </>
             )}
           </div>
@@ -363,9 +407,18 @@ export const VaultPage: React.FC = () => {
             </>
           ) : (
             <>
-              <span className="badge badge-local" style={{ marginBottom: 8 }}>
-                <Icon name="shield" size={11} /> Pairing code detected
-              </span>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                <span className="badge badge-local">
+                  <Icon name="shield" size={11} /> Pairing code detected
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={handleDismissIncomingCode}
+                >
+                  Use setup guide instead
+                </button>
+              </div>
               <h2 className="card-title" style={{ fontSize: 18, marginTop: 4, marginBottom: 6 }}>
                 Confirm pairing for your computer
               </h2>
@@ -493,13 +546,35 @@ export const VaultPage: React.FC = () => {
                   </button>
                 )}
                 {isAdmin && (
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-ghost"
-                    onClick={() => void handleRevoke(activePrimary.id)}
-                  >
-                    Revoke Vault
-                  </button>
+                  confirmRevokeId === activePrimary.id ? (
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        disabled={revokingVaultId === activePrimary.id}
+                        onClick={() => void handleRevoke(activePrimary.id)}
+                      >
+                        {revokingVaultId === activePrimary.id ? "Revoking..." : "Confirm Revoke"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        disabled={revokingVaultId === activePrimary.id}
+                        onClick={() => setConfirmRevokeId(null)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      disabled={revokingVaultId !== null}
+                      onClick={() => setConfirmRevokeId(activePrimary.id)}
+                    >
+                      Revoke Vault
+                    </button>
+                  )
                 )}
               </div>
             </div>
@@ -561,9 +636,11 @@ export const VaultPage: React.FC = () => {
                     >
                       <div>
                         <div style={{ fontWeight: 600, fontSize: 13 }}>
-                          {latestRelease
-                            ? `Hearth Vault v${latestRelease.version} is available`
-                            : "A newer Hearth Vault version is available"}
+                          {!isOutdated && vaultUpdateProgress.phase === "error"
+                            ? "Vault update check failed"
+                            : latestRelease
+                              ? `Hearth Vault v${latestRelease.version} is available`
+                              : "A newer Hearth Vault version is available"}
                         </div>
                         <p
                           style={{
@@ -573,20 +650,34 @@ export const VaultPage: React.FC = () => {
                             lineHeight: 1.5,
                           }}
                         >
-                          Currently running{" "}
-                          <strong>
-                            {activePrimary.app_version
-                              ? `v${activePrimary.app_version}`
-                              : "an older version"}
-                          </strong>
-                          .
-                          {!connected
-                            ? " Bring your vault online to update it remotely, or download the latest release."
-                            : !activePrimary.supports_remote_update
-                              ? " This vault version doesn't support remote updates yet — update once from the Hearth Vault menu bar or download the latest release."
-                              : !isAdmin
-                                ? " Ask your household admin to trigger a remote update."
-                                : " Trigger a signed, verified update remotely — your vault will restart and reconnect automatically."}
+                          {!isOutdated && vaultUpdateProgress.phase === "error" ? (
+                            <>
+                              Your vault is running{" "}
+                              <strong>
+                                {activePrimary.app_version
+                                  ? `v${activePrimary.app_version}`
+                                  : "the current build"}
+                              </strong>
+                              . You can retry the check or download the latest release directly.
+                            </>
+                          ) : (
+                            <>
+                              Currently running{" "}
+                              <strong>
+                                {activePrimary.app_version
+                                  ? `v${activePrimary.app_version}`
+                                  : "an older version"}
+                              </strong>
+                              .
+                              {!connected
+                                ? " Bring your vault online to update it remotely, or download the latest release."
+                                : !activePrimary.supports_remote_update
+                                  ? " This vault version doesn't support remote updates yet — update once from the Hearth Vault menu bar or download the latest release."
+                                  : !isAdmin
+                                    ? " Ask your household admin to trigger a remote update."
+                                    : " Trigger a signed, verified update remotely — your vault will restart and reconnect automatically."}
+                            </>
+                          )}
                         </p>
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -598,7 +689,9 @@ export const VaultPage: React.FC = () => {
                             onClick={() => void triggerVaultUpdate(activePrimary.id)}
                           >
                             <Icon name="refresh" size={12} />
-                            Update Vault Now
+                            {!isOutdated && vaultUpdateProgress.phase === "error"
+                              ? "Retry Check"
+                              : "Update Vault Now"}
                           </button>
                         )}
                         <a
@@ -610,6 +703,15 @@ export const VaultPage: React.FC = () => {
                           {latestRelease ? `Download v${latestRelease.version}` : "Download Latest"}
                           <Icon name="arrow-up-right" size={12} />
                         </a>
+                        {vaultUpdateProgress.phase === "error" && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            onClick={dismissVaultUpdateProgress}
+                          >
+                            Dismiss
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -667,6 +769,28 @@ export const VaultPage: React.FC = () => {
                 </div>
               </div>
             ) : null}
+
+            <div
+              style={{
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 8,
+                padding: "10px 12px",
+                borderRadius: "var(--radius-md)",
+                background: "var(--surface-2)",
+                fontSize: 12,
+                color: "var(--text-secondary)",
+                lineHeight: 1.5,
+              }}
+            >
+              <Icon name="lock" size={13} />
+              <span>
+                <strong>Back up your Recovery Key:</strong> Hearth Vault stores your SQLCipher
+                encryption key on your computer. Save your Recovery Key from the Hearth Vault
+                window into your password manager so you can restore your ledger if you move to a
+                new device.
+              </span>
+            </div>
           </div>
         ) : (
           <div style={{ fontSize: 13, color: "var(--text-muted)", lineHeight: 1.6 }}>

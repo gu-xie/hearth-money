@@ -80,6 +80,8 @@ export const AccountsPage: React.FC = () => {
     connectionModalOpen,
     setConnectionModalOpen,
     privacyBlur,
+    accountBucketFilter,
+    setAccountBucketFilter,
   } = useApp();
 
   const [accounts, setAccounts] = useState<Account[]>(
@@ -222,13 +224,27 @@ export const AccountsPage: React.FC = () => {
 
   // Totals & main tables always reflect active (non-hidden) accounts
   const activeAccounts = useMemo(() => accounts.filter((a) => !a.is_hidden), [accounts]);
+  const bucketedActiveAccounts = useMemo(() => {
+    if (accountBucketFilter === "banking") {
+      return activeAccounts.filter((a) =>
+        a.account_type === "checking" || a.account_type === "credit" || a.account_type === "cash",
+      );
+    }
+    if (accountBucketFilter === "savings") {
+      return activeAccounts.filter((a) => a.account_type === "savings");
+    }
+    if (accountBucketFilter === "investments") {
+      return activeAccounts.filter((a) => a.account_type === "investment");
+    }
+    return activeAccounts;
+  }, [activeAccounts, accountBucketFilter]);
   const assets = useMemo(
-    () => activeAccounts.filter((a) => !LIABILITY_TYPES.has(a.account_type)),
-    [activeAccounts],
+    () => bucketedActiveAccounts.filter((a) => !LIABILITY_TYPES.has(a.account_type)),
+    [bucketedActiveAccounts],
   );
   const liabilities = useMemo(
-    () => activeAccounts.filter((a) => LIABILITY_TYPES.has(a.account_type)),
-    [activeAccounts],
+    () => bucketedActiveAccounts.filter((a) => LIABILITY_TYPES.has(a.account_type)),
+    [bucketedActiveAccounts],
   );
   const totalAssets = useMemo(
     () =>
@@ -245,9 +261,9 @@ export const AccountsPage: React.FC = () => {
     [activeAccounts],
   );
   const netWorthCents = totalAssets + totalLiabilities;
-  const grossScale = Math.max(Math.abs(totalAssets) + Math.abs(totalLiabilities), 1);
-  const assetsPct = Math.round((Math.max(0, totalAssets) / grossScale) * 100);
-  const liabilitiesPct = Math.max(0, 100 - assetsPct);
+  const totalGross = Math.max(0, totalAssets) + Math.abs(totalLiabilities);
+  const assetsPct = totalGross === 0 ? 0 : Math.round((Math.max(0, totalAssets) / totalGross) * 100);
+  const liabilitiesPct = totalGross === 0 ? 0 : Math.max(0, 100 - assetsPct);
 
   const toggleVisibility = async (acct: Account) => {
     const prevVis = acct.visibility;
@@ -308,18 +324,29 @@ export const AccountsPage: React.FC = () => {
   };
 
   const saveBalanceEdit = async (acct: Account) => {
-    const parsed = Number.parseFloat(editingBalanceVal.replace(/[$,\s]/g, ""));
+    if (savingBalance) return;
+    const raw = editingBalanceVal.replace(/[$,\s]/g, "");
+    const parsed = Number.parseFloat(raw);
     if (!Number.isFinite(parsed)) {
       pushToast("Enter a valid dollar balance");
       return;
     }
-    const nextCents = Math.round(parsed * 100);
+    // Keep liability sign consistent with Add Manual Account: positive entries on liabilities
+    // represent owed balances (negative net worth) unless explicitly prefixed with '+'.
+    const isLiability = LIABILITY_TYPES.has(acct.account_type);
+    const signed = isLiability && parsed > 0 && !raw.startsWith("+") ? -parsed : parsed;
+    const nextCents = Math.round(signed * 100);
     setSavingBalance(true);
     try {
       await api.updateAccount(acct.id, { current_balance_cents: nextCents });
+      invalidateCache(["net-worth:", "accounts"]);
       setEditingBalanceId(null);
       triggerRefresh();
-      pushToast(`Updated ${acct.name} balance to ${formatCents(nextCents)}`);
+      pushToast(
+        privacyBlur
+          ? `Updated ${acct.name} balance`
+          : `Updated ${acct.name} balance to ${formatCents(nextCents)}`,
+      );
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to update balance");
     } finally {
@@ -580,18 +607,10 @@ export const AccountsPage: React.FC = () => {
                           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                             <button
                               type="button"
-                              className="btn-ghost"
-                              style={{
-                                border: "none",
-                                padding: 0,
-                                background: "transparent",
-                                fontWeight: 550,
-                                cursor: "pointer",
-                                textAlign: "left",
-                                color: "var(--text-primary)",
-                              }}
+                              className="acct-name-link"
                               onClick={() => {
-                                const q = a.name.includes(" ") ? `account:"${a.name}"` : `account:${a.name}`;
+                                const clean = a.name.replace(/"/g, "");
+                                const q = clean.includes(" ") ? `account:"${clean}"` : `account:${clean}`;
                                 navigateToTransactions(q, "all");
                               }}
                               title="Filter ledger by this account"
@@ -639,14 +658,14 @@ export const AccountsPage: React.FC = () => {
                       {isEditing ? (
                         <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                           <input
-                            type="number"
-                            step="0.01"
+                            type="text"
+                            inputMode="decimal"
                             className="input tabular-nums"
                             style={{ width: 108, padding: "3px 6px", textAlign: "right", fontSize: 12 }}
                             value={editingBalanceVal}
                             onChange={(e) => setEditingBalanceVal(e.target.value)}
                             onKeyDown={(e) => {
-                              if (e.key === "Enter") void saveBalanceEdit(a);
+                              if (e.key === "Enter" && !savingBalance) void saveBalanceEdit(a);
                               if (e.key === "Escape") setEditingBalanceId(null);
                             }}
                             aria-label={`Balance for ${a.name}`}
@@ -746,7 +765,24 @@ export const AccountsPage: React.FC = () => {
             Net Worth across {activeAccounts.length} active {activeAccounts.length === 1 ? "account" : "accounts"}
           </p>
         </div>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          {accountBucketFilter !== "all" && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setAccountBucketFilter("all")}
+            >
+              <span>
+                Filter:{" "}
+                {accountBucketFilter === "banking"
+                  ? "Cards & Bank"
+                  : accountBucketFilter === "savings"
+                    ? "Savings"
+                    : "Investments"}
+              </span>
+              <Icon name="x" size={11} />
+            </button>
+          )}
           {hiddenCount > 0 && (
             <button
               type="button"
@@ -1095,9 +1131,18 @@ export const AccountsPage: React.FC = () => {
                             <AccountTypeTile accountType={a.account_type} size="md" />
                             <div style={{ minWidth: 0 }}>
                               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                                <span style={{ fontWeight: 550, color: "var(--text-primary)" }}>
+                                <button
+                                  type="button"
+                                  className="acct-name-link"
+                                  onClick={() => {
+                                    const clean = a.name.replace(/"/g, "");
+                                    const q = clean.includes(" ") ? `account:"${clean}"` : `account:${clean}`;
+                                    navigateToTransactions(q, "all");
+                                  }}
+                                  title="Inspect transactions for this hidden account"
+                                >
                                   {a.name}
-                                </span>
+                                </button>
                                 <span className="pill-badge tone-amber" style={{ fontSize: 10 }}>
                                   Hidden
                                 </span>

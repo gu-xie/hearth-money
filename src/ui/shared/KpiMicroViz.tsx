@@ -25,7 +25,7 @@ export const DotMatrixViz: React.FC<DotMatrixVizProps> = ({
 }) => {
   const privacyBlur = usePrivacyBlurOptional();
 
-  if (values.length === 0) {
+  if (values.length < 2 || values.every((v) => v === 0)) {
     return (
       <div className="kpi-micro-viz kpi-micro-empty" aria-label={label}>
         <span>Waiting for history</span>
@@ -118,7 +118,7 @@ export const HairlineSparkViz: React.FC<HairlineSparkVizProps> = ({
 }) => {
   const privacyBlur = usePrivacyBlurOptional();
 
-  if (values.length === 0) {
+  if (values.length === 0 || values.every((v) => v <= 0)) {
     return (
       <div className="kpi-micro-viz kpi-micro-empty" aria-label={label}>
         <span>No income data yet</span>

@@ -17,16 +17,16 @@ const sample = [98420, 102300, 101600, 108900, 110500, 108200, 114600, 116700, 1
     liabilities_cents: 1240000,
   }));
 
-function PortfolioPreview() {
+function PortfolioPreview({ onTryDemo }: { onTryDemo: () => void }) {
   const [range, setRange] = useState<NetWorthTimeframe>("1Y");
   const last = sample[sample.length - 1];
   return (
-    <ProductTour>
+    <ProductTour onTryDemo={onTryDemo}>
       <div className="portfolio-row">
         <span>Household net worth</span>
         <div className="segmented" role="group" aria-label="Sample chart period">
           {(["3M", "6M", "1Y"] as const).map(period => (
-            <button key={period} aria-pressed={range === period}
+            <button key={period} type="button" aria-pressed={range === period}
               className={`segmented-btn ${range === period ? "active" : ""}`}
               onClick={() => setRange(period)}>{period}</button>
           ))}
@@ -193,6 +193,15 @@ function describeAuthError(code: string | null, email: string): string | null {
       ? `${email} is not on the private beta allowlist yet. Join the waitlist below and we'll let you in.`
       : "That Google account is not on the private beta allowlist yet. Join the waitlist below.";
   }
+  if (code === "access_denied") {
+    return "Google sign-in was canceled. You can try again whenever you're ready.";
+  }
+  if (code === "no_household") {
+    return "Your account isn't attached to an active household yet. Ask your household admin for an invite or join the waitlist below.";
+  }
+  if (code === "oauth_failed") {
+    return "Google sign-in ran into a temporary issue. Please try Continue with Google again.";
+  }
   if (code === "email_unverified") {
     return "Your Google account email must be verified before signing in.";
   }
@@ -211,7 +220,17 @@ export const LandingPage: React.FC<{ onNavigateLegal: (page: "privacy" | "terms"
   const { theme, themePreference, toggleTheme, enterInteractiveDemo } = useApp();
   const initial = useMemo(() => readQueryParams(), []);
   const pendingPairCode = useMemo(() => readPendingPairCode(), []);
-  const authBanner = describeAuthError(initial.authError, initial.email);
+  const [authBanner, setAuthBanner] = useState<string | null>(() =>
+    describeAuthError(initial.authError, initial.email),
+  );
+
+  React.useEffect(() => {
+    if (typeof window === "undefined" || !initial.authError) return;
+    const url = new URL(window.location.href);
+    url.searchParams.delete("auth_error");
+    url.searchParams.delete("email");
+    window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+  }, [initial.authError]);
 
   const [email, setEmail] = useState(initial.email);
   const [name, setName] = useState("");
@@ -241,6 +260,9 @@ export const LandingPage: React.FC<{ onNavigateLegal: (page: "privacy" | "terms"
           ? `${res.email} is already on the waitlist (${res.status}).`
           : `You're on the waitlist! We'll whitelist ${res.email} when your spot opens.`,
       );
+      setEmail("");
+      setName("");
+      setNote("");
     } catch (err) {
       setFormError(err instanceof ApiError ? err.message : "Could not submit waitlist request.");
     } finally {
@@ -292,7 +314,22 @@ export const LandingPage: React.FC<{ onNavigateLegal: (page: "privacy" | "terms"
           </div>
         )}
         {authBanner && (
-          <div className="auth-alert" role="alert" data-testid="landing-auth-error">{authBanner}</div>
+          <div
+            className="auth-alert"
+            role="alert"
+            data-testid="landing-auth-error"
+            style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}
+          >
+            <span>{authBanner}</span>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={() => setAuthBanner(null)}
+              aria-label="Dismiss sign-in notice"
+            >
+              <Icon name="x" size={12} />
+            </button>
+          </div>
         )}
         <div className="landscape">
           <svg className="valley" viewBox="0 0 1440 280" preserveAspectRatio="none" aria-hidden="true">
@@ -329,7 +366,7 @@ export const LandingPage: React.FC<{ onNavigateLegal: (page: "privacy" | "terms"
                 <a href="#tour" className="btn btn-ghost">Explore the app ↓</a>
               </div>
             </div>
-            <PortfolioPreview />
+            <PortfolioPreview onTryDemo={enterInteractiveDemo} />
           </div>
         </div>
         <section id="features" className="benefits" aria-label="Features">
@@ -376,6 +413,7 @@ export const LandingPage: React.FC<{ onNavigateLegal: (page: "privacy" | "terms"
             )}
             <form
               onSubmit={(e) => void handleWaitlistSubmit(e)}
+              noValidate
               style={{ display: "flex", flexDirection: "column", gap: 10 }}
             >
               <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>

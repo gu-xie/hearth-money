@@ -10,7 +10,7 @@ import {
   shiftYearMonth,
 } from "../../utils/date";
 import { Icon } from "../shared/Icon";
-import { formatCents, MoneyCell } from "../shared/MoneyCell";
+import { MoneyCell } from "../shared/MoneyCell";
 import { SparklineBars } from "../shared/SparklineBars";
 import { VariancePill } from "../shared/VariancePill";
 
@@ -91,11 +91,18 @@ export const SpendPulsePage: React.FC = () => {
     navigateToTransactions(`month:${displayMonth} -is:transfer ${catTok}`, "all");
   };
 
-  const drillIntoMerchant = (merchantName: string) => {
+  const drillIntoMerchant = (merchantName: string, categoryName?: string) => {
     // Strip parenthetical suffix like "DoorDash (Delivery)" -> "DoorDash" for reliable search matching
-    const clean = merchantName.replace(/\s*\([^)]*\)\s*$/, "").trim();
-    navigateToTransactions(clean || merchantName, "all");
+    const clean = merchantName.replace(/\s*\([^)]*\)\s*$/, "").trim() || merchantName;
+    const catTok = categoryName
+      ? categoryName.includes(" ")
+        ? ` category:"${categoryName.replace(/"/g, "")}"`
+        : ` category:${categoryName}`
+      : "";
+    navigateToTransactions(`month:${displayMonth} -is:transfer${catTok} ${clean}`, "all");
   };
+
+  const isCurrentOrFutureMonth = selectedMonth >= getCurrentYearMonth();
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -129,9 +136,10 @@ export const SpendPulsePage: React.FC = () => {
             <button
               type="button"
               className="btn btn-sm btn-icon"
+              disabled={isCurrentOrFutureMonth}
               onClick={() => setSelectedMonth((m) => shiftYearMonth(m, 1))}
               aria-label="Next month"
-              title="Next month"
+              title={isCurrentOrFutureMonth ? "Already viewing current month" : "Next month"}
             >
               ›
             </button>
@@ -283,7 +291,14 @@ export const SpendPulsePage: React.FC = () => {
                       {rows.map((row) => (
                         <tr
                           key={row.category_id}
+                          tabIndex={0}
                           onClick={() => drillIntoCategory(row.category_name)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              drillIntoCategory(row.category_name);
+                            }
+                          }}
                           style={{ cursor: "pointer" }}
                           title={`Inspect ${row.category_name} transactions`}
                         >
@@ -373,10 +388,10 @@ export const SpendPulsePage: React.FC = () => {
                     : `${drv.current_visits} ${drv.current_visits === 1 ? "visit" : "visits"} this month`;
                 return (
                   <button
-                    key={drv.merchant_name}
+                    key={`${drv.category_id}:${drv.merchant_name}`}
                     type="button"
                     className="driver-card"
-                    onClick={() => drillIntoMerchant(drv.merchant_name)}
+                    onClick={() => drillIntoMerchant(drv.merchant_name, drv.category_name)}
                     title={`Filter ledger by ${drv.merchant_name}`}
                   >
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
@@ -398,7 +413,7 @@ export const SpendPulsePage: React.FC = () => {
                         </div>
                       </div>
                       <span className={`variance-pill ${pillTone}`}>
-                        {formatCents(drv.delta_cents, { showSign: true })} vs avg
+                        <MoneyCell cents={drv.delta_cents} showSign /> vs avg
                       </span>
                     </div>
                   </button>

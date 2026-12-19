@@ -10,6 +10,7 @@ export const AuthPage: React.FC = () => {
   const [displayName, setDisplayName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -119,7 +120,11 @@ export const AuthPage: React.FC = () => {
                 className="input"
                 placeholder="Jordan Lee"
                 value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
+                onChange={(e) => {
+                  setDisplayName(e.target.value);
+                  if (errorMsg) setErrorMsg(null);
+                }}
+                disabled={submitting}
                 autoComplete="name"
                 required
               />
@@ -134,26 +139,48 @@ export const AuthPage: React.FC = () => {
               className="input"
               placeholder="you@example.com"
               value={email}
-              onChange={(e) => setEmail(e.target.value)}
+              onChange={(e) => {
+                setEmail(e.target.value);
+                if (errorMsg) setErrorMsg(null);
+              }}
+              disabled={submitting}
               autoComplete="email"
               required
             />
           </label>
 
-          <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
-            <span className="section-label">Password</span>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <label htmlFor="auth-password" className="section-label">
+                Password
+              </label>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                style={{ padding: "1px 6px", fontSize: 11 }}
+                onClick={() => setShowPassword((prev) => !prev)}
+                disabled={submitting}
+                aria-label={showPassword ? "Hide password" : "Show password"}
+              >
+                {showPassword ? "Hide" : "Show"}
+              </button>
+            </div>
             <input
               id="auth-password"
-              type="password"
+              type={showPassword ? "text" : "password"}
               className="input"
               placeholder={setupRequired ? "Minimum 6 characters" : "Enter your password"}
               value={password}
-              onChange={(e) => setPassword(e.target.value)}
+              onChange={(e) => {
+                setPassword(e.target.value);
+                if (errorMsg) setErrorMsg(null);
+              }}
+              disabled={submitting}
               autoComplete={setupRequired ? "new-password" : "current-password"}
               minLength={setupRequired ? 6 : undefined}
               required
             />
-          </label>
+          </div>
 
           <button type="submit" className="btn btn-primary" disabled={submitting} style={{ marginTop: 4 }}>
             {submitting
