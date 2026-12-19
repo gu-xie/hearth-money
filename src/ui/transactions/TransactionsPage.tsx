@@ -103,6 +103,8 @@ export const TransactionsPage: React.FC = () => {
   const [loaded, setLoaded] = useState(() => initialCachedTxs !== undefined);
 
   const [focusedIndex, setFocusedIndex] = useState(0);
+  const focusedIndexRef = useRef(0);
+  focusedIndexRef.current = focusedIndex;
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [similarPrompt, setSimilarPrompt] = useState<SimilarPrompt | null>(null);
@@ -872,6 +874,10 @@ export const TransactionsPage: React.FC = () => {
   };
 
   const handleAutoCategorize = async () => {
+    if (!isWritable) {
+      pushToast("Read-only mode: trial expired. Export stays unlocked.");
+      return;
+    }
     if (categorizing) return;
     setCategorizing(true);
     try {
@@ -1139,44 +1145,47 @@ export const TransactionsPage: React.FC = () => {
       if (transactions.length === 0) return;
 
       const key = e.key.toLowerCase();
+      const activeFocusedTx = transactions[focusedIndexRef.current] ?? focusedTx;
       if (key === "j" || e.key === "ArrowDown") {
         e.preventDefault();
-        const nextIdx = Math.min(transactions.length - 1, focusedIndex + 1);
+        const nextIdx = Math.min(transactions.length - 1, focusedIndexRef.current + 1);
+        focusedIndexRef.current = nextIdx;
         setFocusedIndex(nextIdx);
         setExpandedId(transactions[nextIdx]?.id ?? null);
       } else if (key === "k" || e.key === "ArrowUp") {
         e.preventDefault();
-        const nextIdx = Math.max(0, focusedIndex - 1);
+        const nextIdx = Math.max(0, focusedIndexRef.current - 1);
+        focusedIndexRef.current = nextIdx;
         setFocusedIndex(nextIdx);
         setExpandedId(transactions[nextIdx]?.id ?? null);
-      } else if (e.key === "Enter" && focusedTx && !onInteractive) {
+      } else if (e.key === "Enter" && activeFocusedTx && !onInteractive) {
         e.preventDefault();
-        setExpandedId((cur) => (cur === focusedTx.id ? null : focusedTx.id));
-      } else if (key === "v" && focusedTx) {
+        setExpandedId((cur) => (cur === activeFocusedTx.id ? null : activeFocusedTx.id));
+      } else if (key === "v" && activeFocusedTx) {
         e.preventDefault();
-        void markReviewed(focusedTx);
-      } else if (key === "c" && focusedTx) {
+        void markReviewed(activeFocusedTx);
+      } else if (key === "c" && activeFocusedTx) {
         e.preventDefault();
-        setExpandedId(focusedTx.id);
+        setExpandedId(activeFocusedTx.id);
         window.setTimeout(() => categorySelectRef.current?.focus(), 0);
-      } else if (key === "t" && focusedTx) {
+      } else if (key === "t" && activeFocusedTx) {
         e.preventDefault();
-        if (expandedId !== focusedTx.id) {
+        if (expandedId !== activeFocusedTx.id) {
           pendingOpenTagsRef.current = true;
-          setExpandedId(focusedTx.id);
+          setExpandedId(activeFocusedTx.id);
           setTagPickerOpen(true);
         } else {
           setTagPickerOpen((o) => !o);
         }
-      } else if (key === "s" && focusedTx) {
+      } else if (key === "s" && activeFocusedTx) {
         e.preventDefault();
-        openSplitFor(focusedTx);
-      } else if (key === "x" && focusedTx) {
+        openSplitFor(activeFocusedTx);
+      } else if (key === "x" && activeFocusedTx) {
         e.preventDefault();
         setSelectedIds((prev) => {
           const next = new Set(prev);
-          if (next.has(focusedTx.id)) next.delete(focusedTx.id);
-          else next.add(focusedTx.id);
+          if (next.has(activeFocusedTx.id)) next.delete(activeFocusedTx.id);
+          else next.add(activeFocusedTx.id);
           return next;
         });
       }

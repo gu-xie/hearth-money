@@ -519,6 +519,9 @@ describe("10x UX: Optimistic Triage, SWR Cache, Bulk Merchant Apply & Live Demo"
 
     // 3. Move to Gamma Grill, press V (in-flight), then immediately press Z -> undo must wait for PATCH C
     fireEvent.keyDown(window, { key: "j" });
+    await waitFor(() => {
+      expect(screen.getByTestId("tx-row-1")).toHaveAttribute("data-focused", "true");
+    });
     fireEvent.keyDown(window, { key: "v" });
     await waitFor(() => {
       expect(resolvePatchC).not.toBeNull();

@@ -575,6 +575,7 @@ export const AccountsPage: React.FC = () => {
               <button
                 type="button"
                 className="btn btn-sm"
+                disabled={!isWritable}
                 onClick={() => setManualAccountModalOpen(true)}
               >
                 <Icon name="plus" size={12} /> Create Manual Account
