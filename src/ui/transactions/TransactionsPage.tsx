@@ -15,6 +15,12 @@ import { Icon } from "../shared/Icon";
 import { KeyboardHint } from "../shared/KeyboardHint";
 import { MoneyCell } from "../shared/MoneyCell";
 import { PrivacyBadge } from "../shared/PrivacyBadge";
+import { LedgerFilterBar } from "./LedgerFilterBar";
+import {
+  sortTransactions,
+  type FilterFacetId,
+  type LedgerSortOrder,
+} from "./filterQuery";
 
 function formatTxDateGroup(isoDate: string): string {
   const parts = isoDate.split("-");
@@ -58,13 +64,6 @@ type SimilarPrompt =
 
 const ANALYTICS_CACHE_PREFIXES = ["cash-flow:", "spend-pulse:", "net-worth:", "recurring"];
 
-const QUICK_FILTER_CHIPS = [
-  { token: "is:unreviewed", label: "is:unreviewed" },
-  { token: "is:pending", label: "is:pending" },
-  { token: "amount:>100", label: "amount:>100" },
-  { token: "is:transfer", label: "is:transfer" },
-] as const;
-
 export const TransactionsPage: React.FC = () => {
   const {
     refreshTick,
@@ -91,6 +90,8 @@ export const TransactionsPage: React.FC = () => {
   const [filterMode, setFilterMode] = useState<"triage" | "all">(initialMode);
   const [search, setSearch] = useState(initialQuery);
   const [effectiveSearch, setEffectiveSearch] = useState(initialQuery);
+  const [sortOrder, setSortOrder] = useState<LedgerSortOrder>("date_desc");
+  const [openFilterPopover, setOpenFilterPopover] = useState<FilterFacetId | null>(null);
 
   const [transactions, setTransactions] = useState<Transaction[]>(() => initialCachedTxs ?? []);
   const [categories, setCategories] = useState<Category[]>(
@@ -256,7 +257,13 @@ export const TransactionsPage: React.FC = () => {
   const acctById = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
   const tagById = useMemo(() => new Map(tags.map((t) => [t.id, t])), [tags]);
 
-  const focusedTx = transactions[focusedIndex] ?? null;
+  const displayedTransactions = useMemo(
+    () => sortTransactions(transactions, sortOrder),
+    [transactions, sortOrder],
+  );
+  const showDateGroups = sortOrder === "date_desc" || sortOrder === "date_asc";
+
+  const focusedTx = displayedTransactions[focusedIndex] ?? null;
 
   // Sync inline accordion buffers when expanded transaction changes
   const expandedTx = useMemo(
@@ -1066,29 +1073,24 @@ export const TransactionsPage: React.FC = () => {
     }
   };
 
-  const toggleQuickFilter = (token: string) => {
-    const lowerTok = token.toLowerCase();
-    const parts = search.trim().split(/\s+/).filter(Boolean);
-    const has = parts.some((p) => p.toLowerCase() === lowerTok);
-    let nextQuery: string;
-    if (has) {
-      nextQuery = parts.filter((p) => p.toLowerCase() !== lowerTok).join(" ");
-    } else {
-      // Strip mutually exclusive tokens (e.g. -is:transfer vs is:transfer, is:reviewed vs is:unreviewed)
-      const conflicts = new Set<string>();
-      if (lowerTok === "is:transfer") conflicts.add("-is:transfer");
-      if (lowerTok === "-is:transfer") conflicts.add("is:transfer");
-      if (lowerTok === "is:unreviewed") conflicts.add("is:reviewed");
-      if (lowerTok === "is:reviewed") conflicts.add("is:unreviewed");
-      const filtered = parts.filter((p) => !conflicts.has(p.toLowerCase()));
-      if ((lowerTok === "is:transfer" || lowerTok === "is:pending") && filterMode === "triage") {
-        setFilterMode("all");
+  const handleSearchChange = useCallback(
+    (next: string, immediate?: boolean) => {
+      setSearch(next);
+      if (immediate) {
+        setEffectiveSearch(next);
+        if (
+          filterMode === "triage" &&
+          (/\bis:transfer\b/i.test(next) ||
+            /\bis:pending\b/i.test(next) ||
+            /\bis:reviewed\b/i.test(next) ||
+            /\bis:hidden\b/i.test(next))
+        ) {
+          setFilterMode("all");
+        }
       }
-      nextQuery = [...filtered, token].join(" ");
-    }
-    setSearch(nextQuery);
-    setEffectiveSearch(nextQuery);
-  };
+    },
+    [filterMode],
+  );
 
   // Keyboard-first triage shortcuts: J/K, ↑/↓, V, A, C, T, S, X, /
   useEffect(() => {
@@ -1105,6 +1107,10 @@ export const TransactionsPage: React.FC = () => {
         Boolean(target.closest("button, a, [role='button'], [role='tab'], summary"));
 
       if (e.key === "Escape") {
+        if (openFilterPopover) {
+          setOpenFilterPopover(null);
+          return;
+        }
         if (inInput) {
           target?.blur();
           return;
@@ -1129,8 +1135,12 @@ export const TransactionsPage: React.FC = () => {
         return;
       }
 
-      // Never run ledger shortcuts while any dialog (Split, Command Palette, Ask Hearth, NewTx) is open.
-      if (splitModalOpen || document.querySelector('[role="dialog"][aria-modal="true"]')) {
+      // Never run ledger shortcuts while any popover or dialog is open.
+      if (
+        openFilterPopover ||
+        splitModalOpen ||
+        document.querySelector('[role="dialog"][aria-modal="true"]')
+      ) {
         return;
       }
 
@@ -1142,22 +1152,22 @@ export const TransactionsPage: React.FC = () => {
         return;
       }
 
-      if (transactions.length === 0) return;
+      if (displayedTransactions.length === 0) return;
 
       const key = e.key.toLowerCase();
-      const activeFocusedTx = transactions[focusedIndexRef.current] ?? focusedTx;
+      const activeFocusedTx = displayedTransactions[focusedIndexRef.current] ?? focusedTx;
       if (key === "j" || e.key === "ArrowDown") {
         e.preventDefault();
-        const nextIdx = Math.min(transactions.length - 1, focusedIndexRef.current + 1);
+        const nextIdx = Math.min(displayedTransactions.length - 1, focusedIndexRef.current + 1);
         focusedIndexRef.current = nextIdx;
         setFocusedIndex(nextIdx);
-        setExpandedId(transactions[nextIdx]?.id ?? null);
+        setExpandedId(displayedTransactions[nextIdx]?.id ?? null);
       } else if (key === "k" || e.key === "ArrowUp") {
         e.preventDefault();
         const nextIdx = Math.max(0, focusedIndexRef.current - 1);
         focusedIndexRef.current = nextIdx;
         setFocusedIndex(nextIdx);
-        setExpandedId(transactions[nextIdx]?.id ?? null);
+        setExpandedId(displayedTransactions[nextIdx]?.id ?? null);
       } else if (e.key === "Enter" && activeFocusedTx && !onInteractive) {
         e.preventDefault();
         setExpandedId((cur) => (cur === activeFocusedTx.id ? null : activeFocusedTx.id));
@@ -1194,12 +1204,13 @@ export const TransactionsPage: React.FC = () => {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
-    transactions,
+    displayedTransactions,
     focusedIndex,
     focusedTx,
     expandedId,
     tagPickerOpen,
     splitModalOpen,
+    openFilterPopover,
     selectedIds.size,
     markReviewed,
     openSplitFor,
@@ -1213,121 +1224,26 @@ export const TransactionsPage: React.FC = () => {
       <div className="triage-main">
         {/* Toolbar */}
         <div className="triage-toolbar">
-          <div className="segmented" role="tablist" aria-label="Ledger filter">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filterMode === "triage"}
-              className={`segmented-btn ${filterMode === "triage" ? "active" : ""}`}
-              onClick={() => setFilterMode("triage")}
-            >
-              Triage Inbox
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filterMode === "all"}
-              className={`segmented-btn ${filterMode === "all" ? "active" : ""}`}
-              onClick={() => setFilterMode("all")}
-            >
-              All Transactions
-            </button>
-          </div>
-
-          <div style={{ position: "relative", flex: 1, minWidth: 200 }}>
-            <input
-              ref={searchInputRef}
-              type="text"
-              className="input"
-              style={{ width: "100%", paddingLeft: 10 }}
-              placeholder="Search or filter: amount:>50 category:dining is:unreviewed"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-          </div>
-
-          {selectedIds.size > 0 && (() => {
-            const selectedTxs = transactions.filter((t) => selectedIds.has(t.id));
-            const selectedTotalCents = selectedTxs.reduce((sum, t) => sum + t.amount_cents, 0);
-            const hasUnreviewed = selectedTxs.some((t) => !t.is_reviewed);
-            return (
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                {hasUnreviewed && (
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    disabled={!isWritable}
-                    onClick={() => void handleBulkReview()}
-                  >
-                    <Icon name="check" size={12} /> Review {selectedIds.size} selected ·{" "}
-                    <MoneyCell cents={selectedTotalCents} />
-                  </button>
-                )}
-                <select
-                  className="select"
-                  style={{ height: 30, fontSize: 12, padding: "2px 8px" }}
-                  aria-label="Bulk assign category"
-                  disabled={!isWritable}
-                  value=""
-                  onChange={(e) => {
-                    if (e.target.value) {
-                      void handleBulkCategorize(e.target.value === "__clear__" ? null : e.target.value);
-                    }
-                  }}
-                >
-                  <option value="">Categorize ({selectedIds.size})…</option>
-                  <option value="__clear__">Uncategorized</option>
-                  {categories.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost"
-                  onClick={() => setSelectedIds(new Set())}
-                >
-                  Clear
-                </button>
-              </div>
-            );
-          })()}
-
-          {/* Quick Filter Chips */}
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", width: "100%" }}>
-            {QUICK_FILTER_CHIPS.map((chip) => {
-              const active = search
-                .trim()
-                .toLowerCase()
-                .split(/\s+/)
-                .includes(chip.token.toLowerCase());
-              return (
-                <button
-                  key={chip.token}
-                  type="button"
-                  className={`filter-chip ${active ? "active" : ""}`}
-                  aria-pressed={active}
-                  onClick={() => toggleQuickFilter(chip.token)}
-                >
-                  {chip.label}
-                </button>
-              );
-            })}
-            {search.trim() && (
-              <button
-                type="button"
-                className="btn btn-sm btn-ghost"
-                onClick={() => {
-                  setSearch("");
-                  setEffectiveSearch("");
-                }}
-                style={{ fontSize: 11, padding: "2px 7px" }}
-              >
-                Clear
-              </button>
-            )}
-          </div>
+          <LedgerFilterBar
+            filterMode={filterMode}
+            onFilterModeChange={setFilterMode}
+            search={search}
+            onSearchChange={handleSearchChange}
+            searchInputRef={searchInputRef}
+            sortOrder={sortOrder}
+            onSortOrderChange={setSortOrder}
+            accounts={accounts}
+            categories={categories}
+            tags={tags}
+            transactions={displayedTransactions}
+            selectedIds={selectedIds}
+            isWritable={isWritable}
+            onBulkReview={() => void handleBulkReview()}
+            onBulkCategorize={(catId) => void handleBulkCategorize(catId)}
+            onClearSelection={() => setSelectedIds(new Set())}
+            openPopover={openFilterPopover}
+            onOpenPopoverChange={setOpenFilterPopover}
+          />
 
           {similarPrompt && (
             <div className="triage-similar-bar" role="status" data-testid="similar-tx-banner">
@@ -1441,17 +1357,21 @@ export const TransactionsPage: React.FC = () => {
 
           {(() => {
             const dailyTotals = new Map<string, number>();
-            for (const item of transactions) {
-              if (!item.is_transfer) {
-                dailyTotals.set(
-                  item.posted_date,
-                  (dailyTotals.get(item.posted_date) ?? 0) + item.amount_cents,
-                );
+            if (showDateGroups) {
+              for (const item of displayedTransactions) {
+                if (!item.is_transfer) {
+                  dailyTotals.set(
+                    item.posted_date,
+                    (dailyTotals.get(item.posted_date) ?? 0) + item.amount_cents,
+                  );
+                }
               }
             }
-            return transactions.map((tx, idx) => {
-              const showDateHeader = idx === 0 || transactions[idx - 1].posted_date !== tx.posted_date;
-              const dayTotalCents = dailyTotals.get(tx.posted_date) ?? 0;
+            return displayedTransactions.map((tx, idx) => {
+              const showDateHeader =
+                showDateGroups &&
+                (idx === 0 || displayedTransactions[idx - 1].posted_date !== tx.posted_date);
+              const dayTotalCents = showDateGroups ? dailyTotals.get(tx.posted_date) ?? 0 : 0;
               const isFocused = idx === focusedIndex;
               const isChecked = selectedIds.has(tx.id);
               const isExpanded = expandedId === tx.id;
