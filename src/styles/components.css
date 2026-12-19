@@ -1877,14 +1877,19 @@ button.mobile-menu-btn,
 .cash-summary dd { margin: 4px 0 0; font-size: 21px; font-weight: 600; letter-spacing: -.035em; }
 @media (min-width: 761px) {
   .topbar { padding-inline: clamp(16px, 2.3vw, 36px); }
-  .topbar .btn-sm { padding-inline: 14px; font-size: 13px; }
+  .topbar .btn-sm:not(.btn-icon) { padding-inline: 14px; font-size: 13px; }
   .topbar-left { overflow: hidden; }
   .topbar-title { overflow: hidden; text-overflow: ellipsis; }
 }
 @media (max-width: 760px) {
-  .topbar-title { font-size: 17px; }
+  .topbar-title { font-size: 14.5px; }
   .topbar .btn { width: 34px; flex-shrink: 0; padding: 4px; }
+  .topbar-vault-pill span:not(.topbar-vault-dot) { display: none; }
+  .topbar-vault-pill { padding: 0 9px; }
   .dashboard .card-header { gap: 16px; }
+}
+@media (max-width: 600px) {
+  .toast-stack { left: 12px; right: 12px; max-width: none; }
 }
 .dashboard-panels {
   display: grid;

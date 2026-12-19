@@ -79,6 +79,26 @@ function parseHashRoute(hash: string): RouteId | null {
 
 export type ThemeMode = "dark" | "light";
 export type ThemePreference = "system" | ThemeMode;
+export type AccountBucketFilter = "all" | "banking" | "savings" | "investments";
+
+const PRIVACY_BLUR_STORAGE_KEY = "hearth_privacy_blur";
+const INTERACTIVE_DEMO_STORAGE_KEY = "hearth_interactive_demo";
+
+function readStoredPrivacyBlur(): boolean {
+  try {
+    return window.sessionStorage.getItem(PRIVACY_BLUR_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function readStoredInteractiveDemo(): boolean {
+  try {
+    return window.sessionStorage.getItem(INTERACTIVE_DEMO_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
 
 function readSystemTheme(): ThemeMode {
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
@@ -118,6 +138,8 @@ interface AppContextValue {
   enterInteractiveDemo: () => void;
   exitInteractiveDemo: () => void;
   authLoading: boolean;
+  authInitialized: boolean;
+  isWritable: boolean;
   setupRequired: boolean;
   authError: string | null;
   users: User[];
@@ -138,10 +160,17 @@ interface AppContextValue {
   loadSampleData: () => Promise<void>;
   clearSampleData: () => Promise<void>;
   transactionSearchSeed: TransactionSearchSeed | null;
+  transactionsMode: "triage" | "all";
+  setTransactionsMode: (mode: "triage" | "all") => void;
   navigateToTransactions: (query?: string, mode?: "triage" | "all") => void;
   consumeTransactionSearchSeed: () => void;
+  accountBucketFilter: AccountBucketFilter;
+  setAccountBucketFilter: (bucket: AccountBucketFilter) => void;
+  navigateToAccounts: (bucket?: AccountBucketFilter) => void;
   newTxModalOpen: boolean;
   setNewTxModalOpen: (open: boolean) => void;
+  askHearthOpen: boolean;
+  setAskHearthOpen: (open: boolean) => void;
   manualAccountModalOpen: boolean;
   setManualAccountModalOpen: (open: boolean) => void;
   openManualAccountModal: () => void;
@@ -162,6 +191,7 @@ interface AppContextValue {
   vaultOverview: VaultListResponse | null;
   refreshVaultOverview: () => Promise<VaultListResponse | null>;
   vaultUpdateProgress: VaultUpdateProgress;
+  dismissVaultUpdateProgress: () => void;
   triggerVaultUpdate: (vaultId: string) => Promise<void>;
 }
 
@@ -183,15 +213,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
   );
   const [systemTheme, setSystemTheme] = useState<ThemeMode>(() => readSystemTheme());
   const theme: ThemeMode = themePreference === "system" ? systemTheme : themePreference;
-  const [privacyBlur, setPrivacyBlur] = useState(false);
+  const [privacyBlur, setPrivacyBlur] = useState<boolean>(() => readStoredPrivacyBlur());
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [edition, setEdition] = useState<"self_hosted" | "saas">("self_hosted");
   const [authMode, setAuthMode] = useState<"password" | "google_oauth">("password");
   const [entitlement, setEntitlement] = useState<EntitlementSummary | null>(null);
   const [cloudHousehold, setCloudHousehold] = useState<CloudHouseholdSummary | null>(null);
-  const [demoMode, setDemoMode] = useState<boolean>(() => isUsingDemoAdapter());
-  const [interactiveDemo, setInteractiveDemo] = useState(false);
+  const [interactiveDemo, setInteractiveDemo] = useState<boolean>(() => {
+    const stored = readStoredInteractiveDemo();
+    if (stored) {
+      setDemoAdapterMode(true);
+    }
+    return stored;
+  });
+  const [demoMode, setDemoMode] = useState<boolean>(() => isUsingDemoAdapter() || readStoredInteractiveDemo());
   const [authLoading, setAuthLoading] = useState(true);
+  const [authInitialized, setAuthInitialized] = useState(false);
   const [setupRequired, setSetupRequired] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [users, setUsers] = useState<User[]>([]);
@@ -201,12 +238,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
-  const [newTxModalOpen, setNewTxModalOpen] = useState(false);
-  const [manualAccountModalOpen, setManualAccountModalOpen] = useState(false);
-  const [connectionModalOpen, setConnectionModalOpen] = useState(false);
+  const [newTxModalOpen, setNewTxModalOpenState] = useState(false);
+  const [askHearthOpen, setAskHearthOpen] = useState(false);
+  const [manualAccountModalOpen, setManualAccountModalOpenState] = useState(false);
+  const [connectionModalOpen, setConnectionModalOpenState] = useState(false);
   const [sandboxStatus, setSandboxStatus] = useState<SandboxStatus | null>(null);
   const [sandboxBusy, setSandboxBusy] = useState(false);
   const [transactionSearchSeed, setTransactionSearchSeed] = useState<TransactionSearchSeed | null>(null);
+  const [transactionsMode, setTransactionsMode] = useState<"triage" | "all">("triage");
+  const [accountBucketFilter, setAccountBucketFilter] = useState<AccountBucketFilter>("all");
   const [vaultConnectionPhase, setVaultConnectionPhase] = useState<VaultConnectionPhase>("idle");
   const [connectingVaultName, setConnectingVaultName] = useState<string | null>(null);
   const [vaultOverview, setVaultOverview] = useState<VaultListResponse | null>(null);
@@ -217,11 +257,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
   const vaultUpdateWatchSeqRef = useRef(0);
   const undoInFlightRef = useRef(false);
 
+  const lastHashRef = useRef<string>(
+    typeof window !== "undefined" ? window.location.hash : "",
+  );
+
   const setRoute = useCallback((next: RouteId) => {
     setRouteState(next);
     if (typeof window !== "undefined") {
       const targetHash = `#/${next}`;
       if (window.location.hash !== targetHash) {
+        lastHashRef.current = targetHash;
         window.location.hash = targetHash;
       }
     }
@@ -229,8 +274,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
 
   useEffect(() => {
     if (typeof window === "undefined") return;
+    lastHashRef.current = window.location.hash;
     const onHashChange = () => {
-      const parsed = parseHashRoute(window.location.hash);
+      const currentHash = window.location.hash;
+      if (currentHash === lastHashRef.current) return;
+      lastHashRef.current = currentHash;
+      const cleaned = currentHash.replace(/^#\/?/, "").split("?")[0]?.trim() ?? "";
+      if (!cleaned) {
+        setRouteState("dashboard");
+        return;
+      }
+      const parsed = parseHashRoute(currentHash);
       if (parsed) {
         setRouteState(parsed);
       }
@@ -238,6 +292,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
+
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem(PRIVACY_BLUR_STORAGE_KEY, privacyBlur ? "1" : "0");
+    } catch {
+      // Ignore storage write errors
+    }
+  }, [privacyBlur]);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
@@ -271,6 +333,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
   }, [theme, themePreference]);
 
   const isAuthenticated = demoMode || currentUser !== null;
+  const isWritable = demoMode || (entitlement?.is_writable ?? true);
+
+  const dismissVaultUpdateProgress = useCallback(() => {
+    setVaultUpdateProgress(IDLE_VAULT_UPDATE);
+  }, []);
 
   const triggerRefresh = useCallback(() => {
     setRefreshTick((t) => t + 1);
@@ -290,6 +357,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
   const enterInteractiveDemo = useCallback(() => {
     clearDataCache();
     demoApi.reset();
+    try {
+      window.sessionStorage.setItem(INTERACTIVE_DEMO_STORAGE_KEY, "1");
+    } catch {
+      // ignore storage errors
+    }
     setDemoAdapterMode(true);
     setInteractiveDemo(true);
     setDemoMode(true);
@@ -305,6 +377,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
 
   const exitInteractiveDemo = useCallback(() => {
     clearDataCache();
+    try {
+      window.sessionStorage.removeItem(INTERACTIVE_DEMO_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
     setDemoAdapterMode(false);
     setInteractiveDemo(false);
     setDemoMode(false);
@@ -336,8 +413,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
   const navigateToTransactions = useCallback(
     (query = "", mode: "triage" | "all" = "all") => {
       seedNonceRef.current += 1;
+      setTransactionsMode(mode);
       setTransactionSearchSeed({ query, mode, nonce: seedNonceRef.current });
       setRoute("transactions");
+    },
+    [setRoute],
+  );
+
+  const navigateToAccounts = useCallback(
+    (bucket: AccountBucketFilter = "all") => {
+      setAccountBucketFilter(bucket);
+      setRoute("accounts");
     },
     [setRoute],
   );
@@ -346,15 +432,56 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     setTransactionSearchSeed(null);
   }, []);
 
+  const setNewTxModalOpen = useCallback(
+    (open: boolean) => {
+      if (open && !isWritable) {
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return;
+      }
+      setNewTxModalOpenState(open);
+    },
+    [isWritable, pushToast],
+  );
+
+  const setManualAccountModalOpen = useCallback(
+    (open: boolean) => {
+      if (open && !isWritable) {
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return;
+      }
+      setManualAccountModalOpenState(open);
+    },
+    [isWritable, pushToast],
+  );
+
+  const setConnectionModalOpen = useCallback(
+    (open: boolean) => {
+      if (open && !isWritable) {
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return;
+      }
+      setConnectionModalOpenState(open);
+    },
+    [isWritable, pushToast],
+  );
+
   const openManualAccountModal = useCallback(() => {
-    setManualAccountModalOpen(true);
+    if (!isWritable) {
+      pushToast("Read-only mode: trial expired. Export stays unlocked.");
+      return;
+    }
+    setManualAccountModalOpenState(true);
     setRoute("accounts");
-  }, [setRoute]);
+  }, [isWritable, pushToast, setRoute]);
 
   const openConnectionModal = useCallback(() => {
-    setConnectionModalOpen(true);
+    if (!isWritable) {
+      pushToast("Read-only mode: trial expired. Export stays unlocked.");
+      return;
+    }
+    setConnectionModalOpenState(true);
     setRoute("accounts");
-  }, [setRoute]);
+  }, [isWritable, pushToast, setRoute]);
 
   // Effect 1: Auth, edition & initial vault status (runs only on mount or explicit auth transitions,
   // never on every transaction edit or data refresh).
@@ -387,6 +514,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
       setDemoMode(auth.demo_mode);
       setSetupRequired(auth.setup_required);
       setAuthError(null);
+      setAuthInitialized(true);
       setAuthLoading(false);
 
       if (!auth.demo_mode && auth.current_user === null) {
@@ -399,13 +527,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
       }
 
       if (auth.edition === "saas" && auth.current_user && readPendingPairCode()) {
-        setRouteState("vault");
+        setRoute("vault");
       } else if (
         typeof window !== "undefined" &&
         window.location.search.includes("oauth_state_id=") &&
         readPendingPlaidOAuth()
       ) {
-        setRouteState("accounts");
+        setRoute("accounts");
       }
 
       if (
@@ -934,26 +1062,78 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setCommandPaletteOpen((o) => !o);
+        const next = !commandPaletteOpen;
+        setCommandPaletteOpen(next);
+        if (next) {
+          setShortcutsOpen(false);
+          setNewTxModalOpenState(false);
+          setAskHearthOpen(false);
+          setManualAccountModalOpen(false);
+          setConnectionModalOpen(false);
+        }
         return;
       }
 
       if (e.key === "Escape") {
-        setCommandPaletteOpen(false);
-        setShortcutsOpen(false);
-        setNewTxModalOpen(false);
+        // Close strictly the topmost global modal and stop propagation so underlying page state
+        // (e.g. Transactions multi-selection) is not wiped when dismissing a dialog.
+        if (commandPaletteOpen) {
+          e.stopImmediatePropagation();
+          setCommandPaletteOpen(false);
+          return;
+        }
+        if (shortcutsOpen) {
+          e.stopImmediatePropagation();
+          setShortcutsOpen(false);
+          return;
+        }
+        if (askHearthOpen) {
+          e.stopImmediatePropagation();
+          setAskHearthOpen(false);
+          return;
+        }
+        if (newTxModalOpen) {
+          e.stopImmediatePropagation();
+          const submittingDialog = document.querySelector(
+            '[role="dialog"][aria-label="New Transaction"][data-submitting="true"]',
+          );
+          if (!submittingDialog) {
+            setNewTxModalOpenState(false);
+          }
+          return;
+        }
+        if (manualAccountModalOpen) {
+          e.stopImmediatePropagation();
+          setManualAccountModalOpen(false);
+          return;
+        }
         return;
       }
+
+      // Never trigger background single-key shortcuts while any modal dialog is open.
+      const anyModalOpen =
+        commandPaletteOpen ||
+        shortcutsOpen ||
+        askHearthOpen ||
+        newTxModalOpen ||
+        manualAccountModalOpen ||
+        connectionModalOpen ||
+        Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'));
+      if (anyModalOpen) return;
 
       if (inInput || e.metaKey || e.ctrlKey || e.altKey) return;
 
       if (e.key === "?") {
         e.preventDefault();
         setShortcutsOpen((o) => !o);
+      } else if (e.shiftKey) {
+        return;
       } else if (e.key.toLowerCase() === "n") {
         e.preventDefault();
-        setCommandPaletteOpen(false);
-        setShortcutsOpen(false);
+        if (!isWritable) {
+          pushToast("Read-only mode: trial expired. Export stays unlocked.");
+          return;
+        }
         setNewTxModalOpen(true);
       } else if (e.key.toLowerCase() === "p") {
         e.preventDefault();
@@ -963,12 +1143,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
         toggleTheme();
       } else if (e.key.toLowerCase() === "z") {
         e.preventDefault();
+        if (!isWritable) {
+          pushToast("Read-only mode: trial expired.");
+          return;
+        }
         void performUndo();
+      } else if (e.key === "/" && route !== "transactions") {
+        e.preventDefault();
+        setCommandPaletteOpen(true);
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isAuthenticated, performUndo, toggleTheme]);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [
+    isAuthenticated,
+    isWritable,
+    route,
+    commandPaletteOpen,
+    shortcutsOpen,
+    askHearthOpen,
+    newTxModalOpen,
+    manualAccountModalOpen,
+    connectionModalOpen,
+    performUndo,
+    pushToast,
+    toggleTheme,
+  ]);
 
   return (
     <AppContext.Provider
@@ -991,6 +1191,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
         enterInteractiveDemo,
         exitInteractiveDemo,
         authLoading,
+        authInitialized,
+        isWritable,
         setupRequired,
         authError,
         users,
@@ -1011,10 +1213,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
         loadSampleData,
         clearSampleData,
         transactionSearchSeed,
+        transactionsMode,
+        setTransactionsMode,
         navigateToTransactions,
         consumeTransactionSearchSeed,
+        accountBucketFilter,
+        setAccountBucketFilter,
+        navigateToAccounts,
         newTxModalOpen,
         setNewTxModalOpen,
+        askHearthOpen,
+        setAskHearthOpen,
         manualAccountModalOpen,
         setManualAccountModalOpen,
         openManualAccountModal,
@@ -1035,6 +1244,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
         vaultOverview,
         refreshVaultOverview,
         vaultUpdateProgress,
+        dismissVaultUpdateProgress,
         triggerVaultUpdate,
       }}
     >

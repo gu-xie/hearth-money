@@ -55,8 +55,16 @@ function daysUntilUtcDate(isoDate: string, anchorMs: number): number {
   return Math.round((target - anchorMs) / 86_400_000);
 }
 
+function getTodayLocalIso(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
 export const RecurringPage: React.FC = () => {
-  const { refreshTick, triggerRefresh, pushToast, navigateToTransactions, privacyBlur } = useApp();
+  const { refreshTick, triggerRefresh, pushToast, navigateToTransactions, privacyBlur, demoMode, isWritable } = useApp();
   const [series, setSeries] = useState<RecurringSeries[]>(
     () => getCached<RecurringSeries[]>(CACHE_KEYS.recurring) ?? [],
   );
@@ -65,6 +73,7 @@ export const RecurringPage: React.FC = () => {
   );
   const [detecting, setDetecting] = useState(false);
   const [viewMode, setViewMode] = useState<RecurringViewMode>("board");
+  const [hikesOnly, setHikesOnly] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -107,31 +116,47 @@ export const RecurringPage: React.FC = () => {
     () => series.filter((r) => r.status !== "paused" && r.status !== "canceled"),
     [series],
   );
+  const inactiveSeries = useMemo(
+    () => series.filter((r) => r.status === "paused" || r.status === "canceled"),
+    [series],
+  );
   const totalMonthly = useMemo(
     () => activeSeries.reduce((s, r) => s + normalizeRecurringToMonthlyCents(r.last_amount_cents, r.cadence), 0),
     [activeSeries],
   );
-  const priceHikes = useMemo(() => series.filter((r) => r.status === "price_hike"), [series]);
-  const nextUpcoming = activeSeries[0] ?? series[0] ?? null;
+  const priceHikes = useMemo(() => activeSeries.filter((r) => r.status === "price_hike"), [activeSeries]);
+  const displayedActiveSeries = useMemo(
+    () => (hikesOnly ? priceHikes : activeSeries),
+    [hikesOnly, priceHikes, activeSeries],
+  );
+  const displayedAllSeries = useMemo(
+    () => (hikesOnly ? priceHikes : series),
+    [hikesOnly, priceHikes, series],
+  );
+  const nextUpcoming = activeSeries[0] ?? null;
   const calendarMonth = nextUpcoming?.next_expected_date.slice(0, 7) || getCurrentYearMonth();
 
-  // Bucket recurring series chronologically relative to the earliest upcoming bill (or today)
-  // so both live vaults and synthetic demo fixtures distribute cleanly into 4 horizon columns.
-  const boardBuckets = useMemo(() => {
-    const todayIso = new Date().toISOString().slice(0, 10);
-    const earliest = series[0]?.next_expected_date;
+  const anchorMs = useMemo(() => {
+    const todayIso = getTodayLocalIso();
+    const earliest = activeSeries[0]?.next_expected_date;
+    // Only shift the horizon anchor to synthetic fixture dates in demo mode.
     const anchorIso =
-      earliest && Math.abs(Date.parse(`${earliest}T00:00:00Z`) - Date.parse(`${todayIso}T00:00:00Z`)) > 45 * 86_400_000
+      demoMode &&
+      earliest &&
+      Math.abs(Date.parse(`${earliest}T00:00:00Z`) - Date.parse(`${todayIso}T00:00:00Z`)) > 45 * 86_400_000
         ? earliest
         : todayIso;
-    const anchorMs = Date.parse(`${anchorIso}T00:00:00Z`);
+    return Date.parse(`${anchorIso}T00:00:00Z`);
+  }, [activeSeries, demoMode]);
 
+  // Bucket active recurring series chronologically into 4 horizon columns.
+  const boardBuckets = useMemo(() => {
     const thisWeek: RecurringSeries[] = [];
     const nextWeek: RecurringSeries[] = [];
     const laterThisMonth: RecurringSeries[] = [];
     const beyond: RecurringSeries[] = [];
 
-    for (const item of series) {
+    for (const item of displayedActiveSeries) {
       const delta = daysUntilUtcDate(item.next_expected_date, anchorMs);
       if (delta <= 7) {
         thisWeek.push(item);
@@ -144,20 +169,36 @@ export const RecurringPage: React.FC = () => {
       }
     }
     return { thisWeek, nextWeek, laterThisMonth, beyond };
-  }, [series]);
+  }, [displayedActiveSeries, anchorMs]);
+
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const order: RecurringViewMode[] = ["board", "schedule", "list"];
+    const idx = order.indexOf(viewMode);
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      setViewMode(order[(idx + 1) % order.length]);
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      setViewMode(order[(idx - 1 + order.length) % order.length]);
+    }
+  };
 
   const renderRecurringCard = (r: RecurringSeries) => {
     const catName = catById.get(r.category_id ?? "")?.name ?? "Bills";
     const isHike = r.status === "price_hike";
     const isPaused = r.status === "paused" || r.status === "canceled";
-    const badgeTone = isHike ? "red" : isPaused ? "neutral" : "green";
+    const deltaDays = daysUntilUtcDate(r.next_expected_date, anchorMs);
+    const isOverdue = !isPaused && deltaDays < 0;
+    const badgeTone = isHike || isOverdue ? "red" : isPaused ? "neutral" : "green";
     const badgeLabel = isHike
       ? formatPriceHikeBadge(r, privacyBlur)
-      : r.status === "paused"
-        ? "Paused"
-        : r.status === "canceled"
-          ? "Canceled"
-          : "Active";
+      : isOverdue
+        ? `Overdue ${Math.abs(deltaDays)}d`
+        : r.status === "paused"
+          ? "Paused"
+          : r.status === "canceled"
+            ? "Canceled"
+            : "Active";
 
     return (
       <FinanceCard
@@ -172,7 +213,9 @@ export const RecurringPage: React.FC = () => {
         footerLeft={
           <>
             <Icon name="calendar" size={11} />
-            <span>Expected {formatShortUtcDate(r.next_expected_date)}</span>
+            <span>
+              {isOverdue ? "Was due" : "Expected"} {formatShortUtcDate(r.next_expected_date)}
+            </span>
           </>
         }
         footerRight={r.cadence}
@@ -200,7 +243,19 @@ export const RecurringPage: React.FC = () => {
           <div className="kpi-hero-sub">Normalized monthly estimate across all cadences</div>
         </div>
 
-        <div className="kpi-hero-card" style={{ padding: "16px 18px" }}>
+        <button
+          type="button"
+          className="kpi-hero-card"
+          style={{
+            padding: "16px 18px",
+            textAlign: "left",
+            cursor: priceHikes.length > 0 ? "pointer" : "default",
+            borderColor: hikesOnly ? "var(--red)" : undefined,
+          }}
+          disabled={priceHikes.length === 0}
+          aria-pressed={hikesOnly}
+          onClick={() => setHikesOnly((prev) => !prev)}
+        >
           <div className="kpi-hero-head">
             <span className="kpi-hero-label">
               <span className="kpi-hero-icon tone-orange" aria-hidden="true">
@@ -209,7 +264,7 @@ export const RecurringPage: React.FC = () => {
               <span>Price-Hike Alerts</span>
             </span>
             <span className={`pill-badge ${priceHikes.length > 0 ? "tone-red" : "tone-green"}`}>
-              {priceHikes.length > 0 ? "Review" : "Stable"}
+              {hikesOnly ? "Filtered" : priceHikes.length > 0 ? "Review" : "Stable"}
             </span>
           </div>
           <div
@@ -221,7 +276,7 @@ export const RecurringPage: React.FC = () => {
           <div className="kpi-hero-sub" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {priceHikes.map((p) => p.merchant_name).join(", ") || "No unexpected increases detected"}
           </div>
-        </div>
+        </button>
 
         <div className="kpi-hero-card" style={{ padding: "16px 18px" }}>
           <div className="kpi-hero-head">
@@ -263,11 +318,17 @@ export const RecurringPage: React.FC = () => {
           <span className="workspace-toolbar-title">
             Upcoming Bills Calendar ({formatYearMonth(calendarMonth, "short")})
           </span>
-          <div className="workspace-tabs" role="tablist" aria-label="Recurring bills view">
+          <div
+            className="workspace-tabs"
+            role="tablist"
+            aria-label="Recurring bills view"
+            onKeyDown={handleTabKeyDown}
+          >
             <button
               type="button"
               role="tab"
               aria-selected={viewMode === "board"}
+              tabIndex={viewMode === "board" ? 0 : -1}
               className={`workspace-tab-btn ${viewMode === "board" ? "active" : ""}`}
               onClick={() => setViewMode("board")}
             >
@@ -278,6 +339,7 @@ export const RecurringPage: React.FC = () => {
               type="button"
               role="tab"
               aria-selected={viewMode === "schedule"}
+              tabIndex={viewMode === "schedule" ? 0 : -1}
               className={`workspace-tab-btn ${viewMode === "schedule" ? "active" : ""}`}
               onClick={() => setViewMode("schedule")}
             >
@@ -288,6 +350,7 @@ export const RecurringPage: React.FC = () => {
               type="button"
               role="tab"
               aria-selected={viewMode === "list"}
+              tabIndex={viewMode === "list" ? 0 : -1}
               className={`workspace-tab-btn ${viewMode === "list" ? "active" : ""}`}
               onClick={() => setViewMode("list")}
             >
@@ -298,11 +361,20 @@ export const RecurringPage: React.FC = () => {
         </div>
 
         <div className="workspace-toolbar-right">
+          {hikesOnly && (
+            <button
+              type="button"
+              className="filter-chip active"
+              onClick={() => setHikesOnly(false)}
+            >
+              Price hikes only ×
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-sm btn-primary"
             onClick={() => void handleRedetect()}
-            disabled={detecting}
+            disabled={!isWritable || detecting}
           >
             <Icon name="refresh" size={12} />
             {detecting ? "Scanning..." : "Re-detect Recurring Bills"}
@@ -325,7 +397,7 @@ export const RecurringPage: React.FC = () => {
                 type="button"
                 className="btn btn-sm"
                 onClick={() => void handleRedetect()}
-                disabled={detecting}
+                disabled={!isWritable || detecting}
               >
                 <Icon name="refresh" size={12} /> Scan Transaction History
               </button>
@@ -333,43 +405,55 @@ export const RecurringPage: React.FC = () => {
           </div>
         </div>
       ) : viewMode === "board" ? (
-        <div className="board-grid" data-testid="recurring-board-view">
-          <BoardColumn
-            icon="calendar"
-            title="This Week"
-            count={boardBuckets.thisWeek.length}
-            emptyText="No bills expected in the next 7 days."
-          >
-            {boardBuckets.thisWeek.map(renderRecurringCard)}
-          </BoardColumn>
+        <>
+          <div className="board-grid" data-testid="recurring-board-view">
+            <BoardColumn
+              icon="calendar"
+              title="This Week"
+              count={boardBuckets.thisWeek.length}
+              emptyText="No bills expected in the next 7 days."
+            >
+              {boardBuckets.thisWeek.map(renderRecurringCard)}
+            </BoardColumn>
 
-          <BoardColumn
-            icon="calendar"
-            title="Next Week"
-            count={boardBuckets.nextWeek.length}
-            emptyText="Nothing due in days 8–14."
-          >
-            {boardBuckets.nextWeek.map(renderRecurringCard)}
-          </BoardColumn>
+            <BoardColumn
+              icon="calendar"
+              title="Next Week"
+              count={boardBuckets.nextWeek.length}
+              emptyText="Nothing due in days 8–14."
+            >
+              {boardBuckets.nextWeek.map(renderRecurringCard)}
+            </BoardColumn>
 
-          <BoardColumn
-            icon="recurring"
-            title="Later This Month"
-            count={boardBuckets.laterThisMonth.length}
-            emptyText="Nothing due later this month."
-          >
-            {boardBuckets.laterThisMonth.map(renderRecurringCard)}
-          </BoardColumn>
+            <BoardColumn
+              icon="recurring"
+              title="Later This Month"
+              count={boardBuckets.laterThisMonth.length}
+              emptyText="Nothing due later this month."
+            >
+              {boardBuckets.laterThisMonth.map(renderRecurringCard)}
+            </BoardColumn>
 
-          <BoardColumn
-            icon="activity"
-            title="Beyond"
-            count={boardBuckets.beyond.length}
-            emptyText="No quarterly or annual bills beyond 30 days."
-          >
-            {boardBuckets.beyond.map(renderRecurringCard)}
-          </BoardColumn>
-        </div>
+            <BoardColumn
+              icon="activity"
+              title="Beyond"
+              count={boardBuckets.beyond.length}
+              emptyText="No quarterly or annual bills beyond 30 days."
+            >
+              {boardBuckets.beyond.map(renderRecurringCard)}
+            </BoardColumn>
+          </div>
+          {!hikesOnly && inactiveSeries.length > 0 && (
+            <div className="card">
+              <div className="card-header">
+                <h2 className="card-title">Paused &amp; Canceled ({inactiveSeries.length})</h2>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))", gap: 10 }}>
+                {inactiveSeries.map(renderRecurringCard)}
+              </div>
+            </div>
+          )}
+        </>
       ) : viewMode === "schedule" ? (
         <div className="card">
           <div className="card-header">
@@ -381,7 +465,7 @@ export const RecurringPage: React.FC = () => {
             </div>
           </div>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))", gap: 10 }}>
-            {series.map(renderRecurringCard)}
+            {displayedAllSeries.map(renderRecurringCard)}
           </div>
         </div>
       ) : (
@@ -403,43 +487,57 @@ export const RecurringPage: React.FC = () => {
                 </tr>
               </thead>
               <tbody>
-                {series.map((r) => (
-                  <tr
-                    key={r.id}
-                    style={{ cursor: "pointer" }}
-                    onClick={() => navigateToTransactions(r.merchant_name, "all")}
-                  >
-                    <td style={{ fontWeight: 500 }}>{r.merchant_name}</td>
-                    <td>
-                      <span className="pill-badge tone-neutral">
-                        {catById.get(r.category_id ?? "")?.name ?? "Bills"}
-                      </span>
-                    </td>
-                    <td style={{ textTransform: "capitalize", color: "var(--text-secondary)" }}>{r.cadence}</td>
-                    <td className="tabular-nums" style={{ color: "var(--text-muted)" }}>
-                      {r.next_expected_date}
-                    </td>
-                    <td>
-                      {r.status === "price_hike" ? (
-                        <span className="pill-badge tone-red">
-                          {formatPriceHikeBadge(r, privacyBlur)}
+                {displayedAllSeries.map((r) => {
+                  const isPaused = r.status === "paused" || r.status === "canceled";
+                  const deltaDays = daysUntilUtcDate(r.next_expected_date, anchorMs);
+                  const isOverdue = !isPaused && deltaDays < 0;
+                  return (
+                    <tr
+                      key={r.id}
+                      tabIndex={0}
+                      style={{ cursor: "pointer" }}
+                      onClick={() => navigateToTransactions(r.merchant_name, "all")}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          navigateToTransactions(r.merchant_name, "all");
+                        }
+                      }}
+                    >
+                      <td style={{ fontWeight: 500 }}>{r.merchant_name}</td>
+                      <td>
+                        <span className="pill-badge tone-neutral">
+                          {catById.get(r.category_id ?? "")?.name ?? "Bills"}
                         </span>
-                      ) : r.status === "paused" ? (
-                        <span className="pill-badge tone-neutral">Paused</span>
-                      ) : r.status === "canceled" ? (
-                        <span className="pill-badge tone-neutral">Canceled</span>
-                      ) : (
-                        <span className="pill-badge tone-green">Active</span>
-                      )}
-                    </td>
-                    <td className="num" style={{ color: "var(--text-muted)" }}>
-                      <MoneyCell cents={r.expected_amount_cents} />
-                    </td>
-                    <td className="num" style={{ fontWeight: 600 }}>
-                      <MoneyCell cents={r.last_amount_cents} />
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td style={{ textTransform: "capitalize", color: "var(--text-secondary)" }}>{r.cadence}</td>
+                      <td className="tabular-nums" style={{ color: isOverdue ? "var(--red)" : "var(--text-muted)" }}>
+                        {r.next_expected_date}
+                      </td>
+                      <td>
+                        {r.status === "price_hike" ? (
+                          <span className="pill-badge tone-red">
+                            {formatPriceHikeBadge(r, privacyBlur)}
+                          </span>
+                        ) : isOverdue ? (
+                          <span className="pill-badge tone-red">Overdue {Math.abs(deltaDays)}d</span>
+                        ) : r.status === "paused" ? (
+                          <span className="pill-badge tone-neutral">Paused</span>
+                        ) : r.status === "canceled" ? (
+                          <span className="pill-badge tone-neutral">Canceled</span>
+                        ) : (
+                          <span className="pill-badge tone-green">Active</span>
+                        )}
+                      </td>
+                      <td className="num" style={{ color: "var(--text-muted)" }}>
+                        <MoneyCell cents={r.expected_amount_cents} />
+                      </td>
+                      <td className="num" style={{ fontWeight: 600 }}>
+                        <MoneyCell cents={r.last_amount_cents} />
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

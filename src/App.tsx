@@ -56,7 +56,7 @@ const ActiveView: React.FC = () => {
 };
 
 const AppContent: React.FC = () => {
-  const { authLoading, demoMode, setupRequired, currentUser, edition } = useApp();
+  const { authLoading, authInitialized, authError, demoMode, setupRequired, currentUser, edition, triggerRefresh } = useApp();
   const [legalPage, setLegalPage] = useState<PublicLegalPage>(() => detectLegalPage());
 
   useEffect(() => {
@@ -72,15 +72,34 @@ const AppContent: React.FC = () => {
   const navigateLegal = (page: "privacy" | "terms" | null) => {
     setLegalPage(page);
     if (typeof window !== "undefined") {
-      window.location.hash = page ? `#/${page}` : "";
+      if (page === null) {
+        const cleanPath = window.location.pathname.replace(/\/+$/, "");
+        if (cleanPath === "/privacy" || cleanPath === "/terms") {
+          window.history.pushState({}, "", "/");
+        }
+        window.location.hash = "";
+      } else {
+        window.location.hash = `#/${page}`;
+      }
+      window.scrollTo(0, 0);
     }
   };
 
   if (legalPage === "privacy") {
-    return <PrivacyPolicyPage onBack={() => navigateLegal(null)} />;
+    return (
+      <PrivacyPolicyPage
+        onBack={() => navigateLegal(null)}
+        onNavigateTerms={() => navigateLegal("terms")}
+      />
+    );
   }
   if (legalPage === "terms") {
-    return <TermsOfServicePage onBack={() => navigateLegal(null)} />;
+    return (
+      <TermsOfServicePage
+        onBack={() => navigateLegal(null)}
+        onNavigatePrivacy={() => navigateLegal("privacy")}
+      />
+    );
   }
 
   if (authLoading) {
@@ -88,6 +107,26 @@ const AppContent: React.FC = () => {
       <div className="auth-shell">
         <div className="card auth-card" style={{ textAlign: "center", color: "var(--text-muted)" }}>
           Loading Hearth Money...
+        </div>
+      </div>
+    );
+  }
+
+  if (!demoMode && !authInitialized && authError) {
+    return (
+      <div className="auth-shell">
+        <div className="card auth-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <h1 className="card-title" style={{ fontSize: 18, margin: 0 }}>
+            Could not connect to Hearth Money
+          </h1>
+          <div className="auth-alert" role="alert">
+            {authError}
+          </div>
+          <div style={{ display: "flex", justifyContent: "flex-end" }}>
+            <button type="button" className="btn btn-primary" onClick={triggerRefresh}>
+              Retry Connection
+            </button>
+          </div>
         </div>
       </div>
     );

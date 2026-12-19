@@ -2,11 +2,16 @@ import React, { useEffect, useMemo, useState } from "react";
 import { api } from "../../contracts/api";
 import type { Account, Category } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
+import { invalidateCache, markLocalMutation } from "../../state/dataCache";
 import { Icon } from "./Icon";
 import { formatCents } from "./MoneyCell";
 
-function getTodayIso(): string {
-  return new Date().toISOString().slice(0, 10);
+function getTodayLocalIso(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
 }
 
 export const NewTransactionModal: React.FC = () => {
@@ -16,15 +21,17 @@ export const NewTransactionModal: React.FC = () => {
     triggerRefresh,
     pushToast,
     openManualAccountModal,
+    privacyBlur,
   } = useApp();
 
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const [hiddenAccountCount, setHiddenAccountCount] = useState(0);
   const [categories, setCategories] = useState<Category[]>([]);
   const [loading, setLoading] = useState(false);
 
   const [direction, setDirection] = useState<"outflow" | "inflow">("outflow");
   const [accountId, setAccountId] = useState("");
-  const [postedDate, setPostedDate] = useState(getTodayIso);
+  const [postedDate, setPostedDate] = useState(getTodayLocalIso);
   const [merchantName, setMerchantName] = useState("");
   const [amountStr, setAmountStr] = useState("");
   const [categoryId, setCategoryId] = useState("");
@@ -33,17 +40,28 @@ export const NewTransactionModal: React.FC = () => {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Reset form cleanly whenever the modal closes (whether via button, backdrop, or Escape).
   useEffect(() => {
-    if (!newTxModalOpen) return;
+    if (!newTxModalOpen) {
+      setMerchantName("");
+      setAmountStr("");
+      setCategoryId("");
+      setNotes("");
+      setDirection("outflow");
+      setIsReviewed(true);
+      setError(null);
+      return;
+    }
     let cancelled = false;
     setLoading(true);
     setError(null);
-    setPostedDate(getTodayIso());
+    setPostedDate(getTodayLocalIso());
     (async () => {
       try {
         const [accts, cats] = await Promise.all([api.getAccounts(), api.getCategories()]);
         if (cancelled) return;
         const active = accts.filter((a) => !a.is_hidden);
+        setHiddenAccountCount(accts.length - active.length);
         setAccounts(active);
         setCategories(cats);
         setAccountId((prev) => (prev && active.some((a) => a.id === prev) ? prev : active[0]?.id ?? ""));
@@ -63,10 +81,10 @@ export const NewTransactionModal: React.FC = () => {
   const groupedCategories = useMemo(() => {
     const groups = new Map<string, Category[]>();
     for (const c of categories) {
-      if (c.is_transfer) continue;
-      const list = groups.get(c.group_name) ?? [];
+      const groupName = c.is_transfer ? "Transfers" : c.group_name;
+      const list = groups.get(groupName) ?? [];
       list.push(c);
-      groups.set(c.group_name, list);
+      groups.set(groupName, list);
     }
     return Array.from(groups.entries());
   }, [categories]);
@@ -74,18 +92,22 @@ export const NewTransactionModal: React.FC = () => {
   if (!newTxModalOpen) return null;
 
   const closeModal = () => {
+    if (submitting) return;
     setNewTxModalOpen(false);
-    setMerchantName("");
-    setAmountStr("");
-    setCategoryId("");
-    setNotes("");
-    setDirection("outflow");
-    setIsReviewed(true);
-    setError(null);
+  };
+
+  const handleAmountChange = (val: string) => {
+    if (val.trim().startsWith("-")) {
+      setDirection("outflow");
+    } else if (val.trim().startsWith("+")) {
+      setDirection("inflow");
+    }
+    setAmountStr(val);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting || loading) return;
     setError(null);
 
     const trimmedMerchant = merchantName.trim();
@@ -97,29 +119,37 @@ export const NewTransactionModal: React.FC = () => {
       setError("Please select an account.");
       return;
     }
-    const parsed = Number.parseFloat(amountStr.replace(/[$,\s]/g, ""));
-    if (!Number.isFinite(parsed) || parsed <= 0) {
-      setError("Enter a valid amount greater than $0.00.");
+    const cleaned = amountStr.replace(/[$,\s]/g, "");
+    const parsed = Number.parseFloat(cleaned);
+    const absCents = Number.isFinite(parsed) ? Math.round(Math.abs(parsed) * 100) : 0;
+    if (!Number.isFinite(parsed) || absCents <= 0) {
+      setError("Enter a valid amount of at least $0.01.");
       return;
     }
 
-    const absCents = Math.round(Math.abs(parsed) * 100);
     const amount_cents = direction === "outflow" ? -absCents : absCents;
 
     setSubmitting(true);
     try {
       await api.createTransaction({
         account_id: accountId,
-        posted_date: postedDate || getTodayIso(),
+        posted_date: postedDate || getTodayLocalIso(),
         amount_cents,
         merchant_name: trimmedMerchant,
         category_id: categoryId || null,
         notes: notes.trim(),
         is_reviewed: isReviewed,
       });
-      closeModal();
+      markLocalMutation("transaction_updated");
+      invalidateCache(["transactions:", "accounts", "cash-flow:", "spend-pulse:", "net-worth:", "recurring"]);
+      setNewTxModalOpen(false);
       triggerRefresh();
-      pushToast(`Added ${trimmedMerchant} (${formatCents(amount_cents, { showSign: true })})`, true);
+      pushToast(
+        privacyBlur
+          ? `Added ${trimmedMerchant}`
+          : `Added ${trimmedMerchant} (${formatCents(amount_cents, { showSign: true })})`,
+        true,
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create transaction");
     } finally {
@@ -133,11 +163,12 @@ export const NewTransactionModal: React.FC = () => {
       role="dialog"
       aria-modal="true"
       aria-label="New Transaction"
+      data-submitting={submitting ? "true" : undefined}
       onClick={closeModal}
     >
       <div
         className="glass-panel"
-        style={{ padding: 18, maxWidth: 460, maxHeight: "88vh", overflowY: "auto" }}
+        style={{ padding: 18, maxWidth: 460, maxHeight: "82vh", overflowY: "auto" }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="card-header" style={{ marginBottom: 14 }}>
@@ -151,6 +182,7 @@ export const NewTransactionModal: React.FC = () => {
             type="button"
             className="btn btn-ghost btn-icon"
             onClick={closeModal}
+            disabled={submitting}
             aria-label="Close new transaction modal"
           >
             <Icon name="x" size={14} />
@@ -163,21 +195,29 @@ export const NewTransactionModal: React.FC = () => {
           </div>
         )}
 
-        {!loading && accounts.length === 0 ? (
+        {loading ? (
+          <div style={{ padding: "24px 0", textAlign: "center", fontSize: 13, color: "var(--text-muted)" }}>
+            Loading accounts &amp; categories…
+          </div>
+        ) : accounts.length === 0 ? (
           <div className="empty-state">
             <div className="empty-state-icon">
               <Icon name="accounts" size={18} />
             </div>
-            <div className="empty-state-title">Add an account first</div>
+            <div className="empty-state-title">
+              {hiddenAccountCount > 0 ? "All accounts are hidden" : "Add an account first"}
+            </div>
             <div className="empty-state-desc">
-              Create a manual account or connect a read-only bank feed before logging transactions.
+              {hiddenAccountCount > 0
+                ? `You have ${hiddenAccountCount} hidden ${hiddenAccountCount === 1 ? "account" : "accounts"}. Unhide one on the Accounts page or create a new manual account.`
+                : "Create a manual account or connect a read-only bank feed before logging transactions."}
             </div>
             <div className="empty-state-actions">
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
                 onClick={() => {
-                  closeModal();
+                  setNewTxModalOpen(false);
                   openManualAccountModal();
                 }}
               >
@@ -186,21 +226,25 @@ export const NewTransactionModal: React.FC = () => {
             </div>
           </div>
         ) : (
-          <form onSubmit={(e) => void handleSubmit(e)} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <form onSubmit={(e) => void handleSubmit(e)} noValidate style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
               <span className="section-label">Direction</span>
               <div className="segmented" role="group" aria-label="Transaction direction">
                 <button
                   type="button"
+                  aria-pressed={direction === "outflow"}
                   className={`segmented-btn ${direction === "outflow" ? "active" : ""}`}
                   onClick={() => setDirection("outflow")}
+                  disabled={submitting}
                 >
                   Outflow (−)
                 </button>
                 <button
                   type="button"
+                  aria-pressed={direction === "inflow"}
                   className={`segmented-btn ${direction === "inflow" ? "active" : ""}`}
                   onClick={() => setDirection("inflow")}
+                  disabled={submitting}
                 >
                   Inflow (+)
                 </button>
@@ -214,6 +258,7 @@ export const NewTransactionModal: React.FC = () => {
                   className="select"
                   value={accountId}
                   onChange={(e) => setAccountId(e.target.value)}
+                  disabled={submitting}
                   required
                 >
                   {accounts.map((a) => (
@@ -231,6 +276,7 @@ export const NewTransactionModal: React.FC = () => {
                   className="input tabular-nums"
                   value={postedDate}
                   onChange={(e) => setPostedDate(e.target.value)}
+                  disabled={submitting}
                   required
                 />
               </label>
@@ -245,6 +291,7 @@ export const NewTransactionModal: React.FC = () => {
                   placeholder="e.g., Farmers Market"
                   value={merchantName}
                   onChange={(e) => setMerchantName(e.target.value)}
+                  disabled={submitting}
                   autoFocus
                   required
                 />
@@ -253,13 +300,13 @@ export const NewTransactionModal: React.FC = () => {
               <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
                 <span className="section-label">Amount (USD)</span>
                 <input
-                  type="number"
-                  step="0.01"
-                  min="0.01"
+                  type="text"
+                  inputMode="decimal"
                   className="input tabular-nums"
                   placeholder="42.50"
                   value={amountStr}
-                  onChange={(e) => setAmountStr(e.target.value)}
+                  onChange={(e) => handleAmountChange(e.target.value)}
+                  disabled={submitting}
                   required
                 />
               </label>
@@ -271,6 +318,7 @@ export const NewTransactionModal: React.FC = () => {
                 className="select"
                 value={categoryId}
                 onChange={(e) => setCategoryId(e.target.value)}
+                disabled={submitting}
               >
                 <option value="">Uncategorized</option>
                 {groupedCategories.map(([group, cats]) => (
@@ -293,6 +341,7 @@ export const NewTransactionModal: React.FC = () => {
                 placeholder="Receipt memo or split context..."
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
+                disabled={submitting}
               />
             </label>
 
@@ -310,12 +359,13 @@ export const NewTransactionModal: React.FC = () => {
                 type="checkbox"
                 checked={isReviewed}
                 onChange={(e) => setIsReviewed(e.target.checked)}
+                disabled={submitting}
               />
               <span>Mark as reviewed immediately</span>
             </label>
 
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
-              <button type="button" className="btn" onClick={closeModal}>
+              <button type="button" className="btn" onClick={closeModal} disabled={submitting}>
                 Cancel
               </button>
               <button type="submit" className="btn btn-primary" disabled={submitting}>

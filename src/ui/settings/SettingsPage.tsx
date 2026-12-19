@@ -229,6 +229,29 @@ function formatAiError(err: unknown, feature: string): string {
   return msg;
 }
 
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function escapeCsvCell(value: string | number | boolean | null | undefined): string {
+  const s = value == null ? "" : String(value);
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function normalizeDecisionMode(profile: AiProviderProfile): DecisionRouterMode {
   if (!profile.enabled) return "off";
   const kind = profile.kind.toLowerCase();
@@ -259,6 +282,7 @@ export const SettingsPage: React.FC = () => {
     sandboxBusy,
     loadSampleData,
     clearSampleData,
+    logout,
     refreshTick,
     triggerRefresh,
     pushToast,
@@ -285,13 +309,21 @@ export const SettingsPage: React.FC = () => {
   const [users, setUsers] = useState<User[]>([]);
   const [inviteSummary, setInviteSummary] = useState<HouseholdInvitesResponse | null>(null);
   const [lastInviteMessage, setLastInviteMessage] = useState<string | null>(null);
+  const [confirmRevokeInviteId, setConfirmRevokeInviteId] = useState<string | null>(null);
   const [revokingInviteId, setRevokingInviteId] = useState<string | null>(null);
   const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
   const [networkLog, setNetworkLog] = useState<NetworkLogEntry[]>([]);
   const [scopeFilter, setScopeFilter] = useState<PrivacyScope | "all">("all");
+  const [localOnlySaving, setLocalOnlySaving] = useState(false);
   const [decisionCheck, setDecisionCheck] = useState<AiConnectivityResult | null>(null);
   const [insightsCheck, setInsightsCheck] = useState<AiConnectivityResult | null>(null);
   const [testingRole, setTestingRole] = useState<"decision" | "insights" | null>(null);
+  const [confirmClearSample, setConfirmClearSample] = useState(false);
+  const [exportingKind, setExportingKind] = useState<"json" | "csv" | null>(null);
+  const [deleteConfirmText, setDeleteConfirmText] = useState("");
+  const [deletingHousehold, setDeletingHousehold] = useState(false);
+  const aiHydratedRef = useRef(false);
+  const aiDirtyRef = useRef(false);
 
   // Add Household Member state
   const [memberName, setMemberName] = useState("");
@@ -392,13 +424,9 @@ export const SettingsPage: React.FC = () => {
     let cancelled = false;
     (async () => {
       try {
-        const [ai, logs] = await Promise.all([
-          api.getAiStatus(),
-          api.getNetworkLog(scopeFilter),
-        ]);
+        const ai = await api.getAiStatus();
         if (!cancelled) {
           setAiStatus(ai && ai.decision_profile && ai.insights_profile ? ai : null);
-          setNetworkLog(Array.isArray(logs) ? logs : []);
         }
       } catch (err) {
         if (!cancelled) {
@@ -407,10 +435,35 @@ export const SettingsPage: React.FC = () => {
             (err.code === "vault_not_paired" || err.code === "vault_offline")
           ) {
             setAiStatus(null);
+            return;
+          }
+          pushToast(err instanceof Error ? err.message : "Failed to load AI status");
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshTick, pushToast]);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const logs = await api.getNetworkLog(scopeFilter);
+        if (!cancelled) {
+          setNetworkLog(Array.isArray(logs) ? logs : []);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          if (
+            err instanceof ApiError &&
+            (err.code === "vault_not_paired" || err.code === "vault_offline")
+          ) {
             setNetworkLog([]);
             return;
           }
-          pushToast(err instanceof Error ? err.message : "Failed to load settings");
+          pushToast(err instanceof Error ? err.message : "Failed to load network log");
         }
       }
     })();
@@ -421,6 +474,9 @@ export const SettingsPage: React.FC = () => {
 
   useEffect(() => {
     if (!aiStatus) return;
+    // Preserve unsaved draft edits across background refreshes and discovery scans.
+    if (aiHydratedRef.current && aiDirtyRef.current) return;
+    aiHydratedRef.current = true;
     setDecisionMode(normalizeDecisionMode(aiStatus.decision_profile));
     setDecisionProviderId(
       aiStatus.decision_profile.id === "off" ? "" : aiStatus.decision_profile.id,
@@ -440,10 +496,12 @@ export const SettingsPage: React.FC = () => {
   }, [aiStatus]);
 
   const handleToggleLocalOnly = async () => {
-    if (!aiStatus) return;
+    if (!aiStatus || localOnlySaving) return;
     const next = !aiStatus.local_only_mode;
+    setLocalOnlySaving(true);
     try {
       await api.setLocalOnlyMode(next);
+      setAiStatus((prev) => (prev ? { ...prev, local_only_mode: next } : prev));
       triggerRefresh();
       pushToast(
         next
@@ -452,6 +510,8 @@ export const SettingsPage: React.FC = () => {
       );
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to update Local-Only Mode");
+    } finally {
+      setLocalOnlySaving(false);
     }
   };
 
@@ -650,12 +710,90 @@ export const SettingsPage: React.FC = () => {
     setRevokingInviteId(inviteId);
     try {
       await api.revokeHouseholdInvite(inviteId);
+      setConfirmRevokeInviteId(null);
       triggerRefresh();
       pushToast("Invite revoked");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to revoke invite");
     } finally {
       setRevokingInviteId(null);
+    }
+  };
+
+  const handleExportDownload = async (e: React.MouseEvent<HTMLAnchorElement>, kind: "json" | "csv") => {
+    e.preventDefault();
+    if (exportingKind) return;
+    setExportingKind(kind);
+    const filename = kind === "json" ? "hearth-export.json" : "hearth-transactions.csv";
+    try {
+      if (demoMode) {
+        const [accounts, transactions, categories, rules] = await Promise.all([
+          api.getAccounts(),
+          api.getTransactions(),
+          api.getCategories(),
+          api.getRules(),
+        ]);
+        if (kind === "json") {
+          const payload = JSON.stringify(
+            { exported_at: new Date().toISOString(), demo: true, accounts, transactions, categories, rules },
+            null,
+            2,
+          );
+          triggerBlobDownload(new Blob([payload], { type: "application/json" }), filename);
+        } else {
+          const catMap = new Map(categories.map((c) => [c.id, c.name]));
+          const acctMap = new Map(accounts.map((a) => [a.id, a.name]));
+          const header = ["Date", "Merchant", "Category", "Account", "Amount", "Notes", "Reviewed"];
+          const rows = transactions.map((tx) => [
+            tx.posted_date,
+            tx.merchant_name,
+            tx.category_id ? catMap.get(tx.category_id) ?? "" : "",
+            acctMap.get(tx.account_id) ?? tx.account_id,
+            (tx.amount_cents / 100).toFixed(2),
+            tx.notes ?? "",
+            tx.is_reviewed ? "true" : "false",
+          ]);
+          const csv = [header, ...rows].map((row) => row.map(escapeCsvCell).join(",")).join("\n");
+          triggerBlobDownload(new Blob([csv], { type: "text/csv;charset=utf-8" }), filename);
+        }
+        pushToast(`Downloaded ${filename}`);
+        return;
+      }
+
+      const url = kind === "json" ? api.getExportJsonUrl() : api.getExportCsvUrl();
+      const res = await fetch(url, { credentials: "include" });
+      if (!res.ok) {
+        let msg = `Export failed (HTTP ${res.status})`;
+        try {
+          const errJson = (await res.json()) as { error?: string; message?: string };
+          if (errJson?.error || errJson?.message) msg = errJson.error ?? errJson.message ?? msg;
+        } catch {
+          // ignore parse error
+        }
+        pushToast(msg);
+        return;
+      }
+      const blob = await res.blob();
+      triggerBlobDownload(blob, filename);
+      pushToast(`Downloaded ${filename}`);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : `Failed to export ${kind.toUpperCase()}`);
+    } finally {
+      setExportingKind(null);
+    }
+  };
+
+  const handleDeleteHousehold = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (deleteConfirmText.trim() !== "DELETE" || deletingHousehold) return;
+    setDeletingHousehold(true);
+    try {
+      await api.deleteHousehold();
+      pushToast("Household deleted");
+      await logout();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Failed to delete household");
+      setDeletingHousehold(false);
     }
   };
 
@@ -679,10 +817,28 @@ export const SettingsPage: React.FC = () => {
       return;
     }
 
-    if (decisionMode !== "off" && !decisionEndpoint.trim()) {
-      setDecisionAdvancedOpen(true);
-      setAiError("Enter an Endpoint URL for Auto-Categorization before saving.");
-      return;
+    if (decisionMode !== "off") {
+      if (!decisionEndpoint.trim()) {
+        setDecisionAdvancedOpen(true);
+        setAiError("Enter an Endpoint URL for Auto-Categorization before saving.");
+        return;
+      }
+      if (!isValidHttpUrl(decisionEndpoint)) {
+        setDecisionAdvancedOpen(true);
+        setAiError("Auto-Categorization Endpoint URL must start with http:// or https://.");
+        return;
+      }
+    }
+
+    if (insightsEnabled) {
+      if (!insightsEndpoint.trim()) {
+        setAiError("Enter an Endpoint URL for Ask Hearth Q&A before saving.");
+        return;
+      }
+      if (!isValidHttpUrl(insightsEndpoint)) {
+        setAiError("Ask Hearth Endpoint URL must start with http:// or https://.");
+        return;
+      }
     }
 
     const payload: UpdateAiConfig = {
@@ -703,6 +859,7 @@ export const SettingsPage: React.FC = () => {
     setAiSaving(true);
     try {
       const updated = await api.updateAiConfig(payload);
+      aiDirtyRef.current = false;
       setDecisionApiKey("");
       setInsightsApiKey("");
       setAiStatus(updated);
@@ -877,6 +1034,7 @@ export const SettingsPage: React.FC = () => {
             insightsModel.trim() !== aiStatus.insights_profile.model.trim())) ||
         insightsApiKey.trim().length > 0),
   );
+  aiDirtyRef.current = hasUnsavedAiChanges;
 
   const decisionEndpointPlaceholder =
     decisionPresetObj?.endpointPlaceholder ?? "https://api.typesafe.ai/v1/systemone";
@@ -948,7 +1106,7 @@ export const SettingsPage: React.FC = () => {
         }
         return next;
       });
-      triggerRefresh();
+      void refreshNetworkLogsOnly();
     } catch (err) {
       setScanResult(null);
       setScanError(formatAiError(err, "local network discovery"));
@@ -1014,7 +1172,7 @@ export const SettingsPage: React.FC = () => {
               type="button"
               role="tab"
               aria-selected={selected}
-              aria-controls={`settings-panel-${t.id}`}
+              aria-controls={selected ? `settings-panel-${t.id}` : undefined}
               tabIndex={selected ? 0 : -1}
               className={`settings-tab ${selected ? "active" : ""}`}
               onClick={() => setActiveTab(t.id)}
@@ -1060,8 +1218,14 @@ export const SettingsPage: React.FC = () => {
               aria-label="Toggle Local-Only Mode"
               className={`toggle-switch ${localOnlyOn ? "checked" : ""}`}
               onClick={() => void handleToggleLocalOnly()}
-              disabled={!isAdmin}
-              title={isAdmin ? "Toggle Local-Only Mode" : "Household admin role required"}
+              disabled={!isAdmin || !aiStatus || localOnlySaving}
+              title={
+                !isAdmin
+                  ? "Household admin role required"
+                  : !aiStatus
+                    ? "Connect your Privacy Vault to toggle Local-Only Mode"
+                    : "Toggle Local-Only Mode"
+              }
             >
               <span className="toggle-switch-thumb" />
             </button>
@@ -1336,25 +1500,27 @@ export const SettingsPage: React.FC = () => {
                 )
               )}
 
-              <div className="ai-panel-footer">
-                <div className="ai-panel-footer-row">
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={testingRole !== null}
-                    onClick={() => void handleTestProvider("decision")}
-                  >
-                    <Icon name="sparkles" size={12} />{" "}
-                    {testingRole === "decision" ? "Testing..." : "Test Decision Provider"}
-                  </button>
-                  {decisionDraftScope?.scope === "external_host" && (
-                    <span className="ai-trust-inline">
-                      Sent directly from your Privacy Vault · key never stored in SaaS
-                    </span>
-                  )}
+              {isAdmin && (
+                <div className="ai-panel-footer">
+                  <div className="ai-panel-footer-row">
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={testingRole !== null || decisionMode === "off"}
+                      onClick={() => void handleTestProvider("decision")}
+                    >
+                      <Icon name="sparkles" size={12} />{" "}
+                      {testingRole === "decision" ? "Testing..." : "Test Decision Provider"}
+                    </button>
+                    {decisionDraftScope?.scope === "external_host" && (
+                      <span className="ai-trust-inline">
+                        Sent directly from your Privacy Vault · key never stored in SaaS
+                      </span>
+                    )}
+                  </div>
+                  {renderConnectivityResult(decisionCheck)}
                 </div>
-                {renderConnectivityResult(decisionCheck)}
-              </div>
+              )}
             </section>
 
             {/* Ask Hearth Q&A (Insights AI) */}
@@ -1477,7 +1643,7 @@ export const SettingsPage: React.FC = () => {
 
                     {!insightsEnabled && (
                       <div className="ai-off-note">
-                        Using built-in local grounded answers — zero data leaves your vault.
+                        Using built-in local grounded answers — zero data leaves your vault. Pick an external provider above to use a custom model or API key.
                       </div>
                     )}
 
@@ -1527,25 +1693,27 @@ export const SettingsPage: React.FC = () => {
                   </div>
                 )
               )}
-              <div className="ai-panel-footer">
-                <div className="ai-panel-footer-row">
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={testingRole !== null}
-                    onClick={() => void handleTestProvider("insights")}
-                  >
-                    <Icon name="sparkles" size={12} />{" "}
-                    {testingRole === "insights" ? "Testing..." : "Test Connectivity"}
-                  </button>
-                  {insightsDraftScope?.scope === "external_host" && (
-                    <span className="ai-trust-inline">
-                      Sent directly from your Privacy Vault · key never stored in SaaS
-                    </span>
-                  )}
+              {isAdmin && (
+                <div className="ai-panel-footer">
+                  <div className="ai-panel-footer-row">
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={testingRole !== null}
+                      onClick={() => void handleTestProvider("insights")}
+                    >
+                      <Icon name="sparkles" size={12} />{" "}
+                      {testingRole === "insights" ? "Testing..." : "Test Connectivity"}
+                    </button>
+                    {insightsDraftScope?.scope === "external_host" && (
+                      <span className="ai-trust-inline">
+                        Sent directly from your Privacy Vault · key never stored in SaaS
+                      </span>
+                    )}
+                  </div>
+                  {renderConnectivityResult(insightsCheck)}
                 </div>
-                {renderConnectivityResult(insightsCheck)}
-              </div>
+              )}
             </section>
           </div>
 
@@ -1740,7 +1908,7 @@ export const SettingsPage: React.FC = () => {
             </div>
           )}
 
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             <button
               type="button"
               className="btn btn-primary btn-sm"
@@ -1750,15 +1918,40 @@ export const SettingsPage: React.FC = () => {
               <Icon name="database" size={12} />
               {sandboxBusy ? "Working..." : "Load 12-Month Sample Data"}
             </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-danger"
-              onClick={() => void clearSampleData()}
-              disabled={sandboxBusy || !sandboxStatus?.has_sample_data}
-            >
-              <Icon name="trash" size={12} />
-              Clear Sample Data
-            </button>
+            {confirmClearSample ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  onClick={() => {
+                    setConfirmClearSample(false);
+                    void clearSampleData();
+                  }}
+                  disabled={sandboxBusy || !sandboxStatus?.has_sample_data}
+                >
+                  <Icon name="trash" size={12} />
+                  Confirm Clear Sample Data
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => setConfirmClearSample(false)}
+                  disabled={sandboxBusy}
+                >
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-sm btn-danger"
+                onClick={() => setConfirmClearSample(true)}
+                disabled={sandboxBusy || !sandboxStatus?.has_sample_data}
+              >
+                <Icon name="trash" size={12} />
+                Clear Sample Data
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -1852,14 +2045,35 @@ export const SettingsPage: React.FC = () => {
                           </span>
                         </div>
                         {isAdmin && (
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            disabled={revokingInviteId === inv.id}
-                            onClick={() => void handleRevokeInvite(inv.id)}
-                          >
-                            {revokingInviteId === inv.id ? "Revoking..." : "Revoke"}
-                          </button>
+                          confirmRevokeInviteId === inv.id ? (
+                            <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-danger"
+                                disabled={revokingInviteId === inv.id}
+                                onClick={() => void handleRevokeInvite(inv.id)}
+                              >
+                                {revokingInviteId === inv.id ? "Revoking..." : "Confirm Revoke"}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                disabled={revokingInviteId === inv.id}
+                                onClick={() => setConfirmRevokeInviteId(null)}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={revokingInviteId === inv.id}
+                              onClick={() => setConfirmRevokeInviteId(inv.id)}
+                            >
+                              Revoke
+                            </button>
+                          )
                         )}
                       </div>
                     );
@@ -1897,13 +2111,23 @@ export const SettingsPage: React.FC = () => {
                       <div className="section-label">Copyable Invite Message</div>
                       <div style={{ fontSize: 12, marginTop: 3 }}>{lastInviteMessage}</div>
                     </div>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      onClick={() => void handleCopyInviteMessage()}
-                    >
-                      Copy
-                    </button>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        onClick={() => void handleCopyInviteMessage()}
+                      >
+                        Copy
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => setLastInviteMessage(null)}
+                        aria-label="Dismiss invite message"
+                      >
+                        <Icon name="x" size={12} />
+                      </button>
+                    </div>
                   </div>
                 )}
                 {memberError && (
@@ -2049,21 +2273,63 @@ export const SettingsPage: React.FC = () => {
               className="btn btn-sm"
               href={api.getExportJsonUrl()}
               download="hearth-export.json"
+              aria-disabled={exportingKind === "json" ? "true" : undefined}
+              onClick={(e) => void handleExportDownload(e, "json")}
             >
               <Icon name="import" size={12} />
-              Export JSON
+              {exportingKind === "json" ? "Exporting..." : "Export JSON"}
             </a>
             <a
               className="btn btn-sm"
               href={api.getExportCsvUrl()}
               download="hearth-transactions.csv"
+              aria-disabled={exportingKind === "csv" ? "true" : undefined}
+              onClick={(e) => void handleExportDownload(e, "csv")}
             >
               <Icon name="import" size={12} />
-              Export CSV
+              {exportingKind === "csv" ? "Exporting..." : "Export CSV"}
             </a>
           </div>
         </div>
       </div>
+      )}
+
+      {/* Danger Zone: Delete Cloud Household (SaaS Admin only) */}
+      {effectiveTab === "data" && edition === "saas" && isAdmin && !demoMode && (
+        <div className="card" style={{ borderColor: "var(--red-soft)" }} data-testid="danger-zone-delete-household">
+          <div className="card-header" style={{ marginBottom: 8 }}>
+            <div>
+              <h2 className="card-title" style={{ color: "var(--red)" }}>Danger Zone — Delete Household</h2>
+              <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
+                Permanently removes your Hearth Money cloud household, member invites, and vault pairing records. Your local encrypted SQLCipher file on your computer stays untouched.
+              </div>
+            </div>
+          </div>
+          <form
+            onSubmit={(e) => void handleDeleteHousehold(e)}
+            style={{ display: "flex", alignItems: "flex-end", gap: 10, flexWrap: "wrap" }}
+          >
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, minWidth: 220 }}>
+              <span className="section-label">Type DELETE to confirm</span>
+              <input
+                type="text"
+                className="input mono"
+                placeholder="DELETE"
+                value={deleteConfirmText}
+                onChange={(e) => setDeleteConfirmText(e.target.value)}
+                disabled={deletingHousehold}
+              />
+            </label>
+            <button
+              type="submit"
+              className="btn btn-sm btn-danger"
+              disabled={deleteConfirmText.trim() !== "DELETE" || deletingHousehold}
+            >
+              <Icon name="trash" size={12} />
+              {deletingHousehold ? "Deleting Household..." : "Delete Household"}
+            </button>
+          </form>
+        </div>
       )}
 
       {/* What Left My Server — Network Audit Log */}
@@ -2080,7 +2346,7 @@ export const SettingsPage: React.FC = () => {
             </div>
           </div>
 
-          <div className="segmented" role="tablist" aria-label="Filter network log by privacy scope">
+          <div className="segmented" role="group" aria-label="Filter network log by privacy scope">
             {(
               [
                 ["all", "All"],
@@ -2093,8 +2359,7 @@ export const SettingsPage: React.FC = () => {
               <button
                 key={id}
                 type="button"
-                role="tab"
-                aria-selected={scopeFilter === id}
+                aria-pressed={scopeFilter === id}
                 className={`segmented-btn ${scopeFilter === id ? "active" : ""}`}
                 onClick={() => setScopeFilter(id)}
               >
@@ -2108,7 +2373,7 @@ export const SettingsPage: React.FC = () => {
           <table className="data-table">
             <thead>
               <tr>
-                <th>Time (UTC)</th>
+                <th>Time</th>
                 <th>Purpose</th>
                 <th>Endpoint</th>
                 <th>Privacy Scope</th>
@@ -2120,15 +2385,26 @@ export const SettingsPage: React.FC = () => {
             <tbody>
               {networkLog.map((entry) => (
                 <tr key={entry.id}>
-                  <td className="mono tabular-nums" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                    {entry.created_at.slice(11, 19)}
+                  <td
+                    className="mono tabular-nums"
+                    style={{ fontSize: 11, color: "var(--text-muted)", whiteSpace: "nowrap" }}
+                    title={entry.created_at}
+                  >
+                    {entry.created_at.slice(0, 19).replace("T", " ")}
                   </td>
                   <td>
                     <span className="badge chip-shared">{entry.purpose}</span>
                   </td>
                   <td className="mono" style={{ fontSize: 11 }}>
-                    <span style={{ color: "var(--text-muted)" }}>{entry.method}</span> {entry.host}
-                    {entry.path}
+                    <div>
+                      <span style={{ color: "var(--text-muted)" }}>{entry.method}</span> {entry.host}
+                      {entry.path}
+                    </div>
+                    {entry.error && (
+                      <div style={{ fontSize: 10.5, color: "var(--red)", marginTop: 2 }}>
+                        {entry.error}
+                      </div>
+                    )}
                   </td>
                   <td>
                     <PrivacyBadge scope={entry.privacy_scope} host={entry.host} />
@@ -2136,8 +2412,8 @@ export const SettingsPage: React.FC = () => {
                   <td className="num mono" style={{ fontSize: 12 }}>
                     {entry.status_code ?? "BLOCKED"}
                   </td>
-                  <td className="num mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                    {entry.bytes_sent} / {entry.bytes_received}
+                  <td className="num mono" style={{ fontSize: 11, color: "var(--text-muted)", whiteSpace: "nowrap" }}>
+                    {formatBytes(entry.bytes_sent)} / {formatBytes(entry.bytes_received)}
                   </td>
                   <td className="num mono" style={{ fontSize: 12 }}>
                     {entry.duration_ms}ms

@@ -491,7 +491,7 @@ describe("Streamlined financial account syncing UX", () => {
 
     await within(dialog).findByText(/Ready to import 10 new transactions/i);
     fireEvent.click(within(dialog).getByRole("button", { name: /Import 10 Transactions/i }));
-    await within(dialog).findByText("statement.csv is connected");
+    await within(dialog).findByText("statement.csv imported");
   });
 
   it("offers Update Token on a failing SimpleFIN connection and submits replace_connection_id", async () => {

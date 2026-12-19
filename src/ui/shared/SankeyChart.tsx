@@ -614,9 +614,9 @@ export const SankeyChart: React.FC<SankeyChartProps> = ({
                 fill={isSavings ? "var(--green)" : "var(--text-muted)"}
                 fontSize={compact ? "9.5" : "10.5"}
                 fontWeight={isSavings ? "600" : "400"}
-                className="tabular-nums"
+                className={`tabular-nums ${blurred ? "privacy-blur" : ""}`}
               >
-                {formatPct(rn.pct)}
+                {blurred ? "••%" : formatPct(rn.pct)}
               </text>
               <text
                 x={amtX}
@@ -671,8 +671,10 @@ export const SankeyChart: React.FC<SankeyChartProps> = ({
             </strong>
           </div>
           <div className="chart-tooltip-row">
-            <span>{shareLabel}</span>
-            <span className="tabular-nums">{formatPct(localHovered.pct)}</span>
+            <span>{report.income_cents <= 0 && localHovered.kind === "expense" ? "Share of outflow" : shareLabel}</span>
+            <span className={`tabular-nums ${blurred ? "privacy-blur" : ""}`}>
+              {blurred ? "••%" : formatPct(localHovered.pct)}
+            </span>
           </div>
           {canDrill && localHovered.kind !== "savings" && !localHovered.isDeficit && (
             <div style={{ marginTop: 4, fontSize: 10, color: "var(--text-muted)" }}>

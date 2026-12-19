@@ -128,7 +128,9 @@ export const FinanceCard: React.FC<FinanceCardProps> = ({
           >
             <div
               className={`finance-card-bar-fill tone-${progressTone}`}
-              style={{ width: `${Math.max(4, Math.min(100, progressPct))}%` }}
+              style={{
+                width: `${progressPct <= 0 ? 0 : Math.max(4, Math.min(100, progressPct))}%`,
+              }}
             />
           </div>
         )}

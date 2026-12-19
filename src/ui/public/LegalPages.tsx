@@ -26,7 +26,10 @@ const LegalShell: React.FC<{
   </div>
 );
 
-export const PrivacyPolicyPage: React.FC<{ onBack: () => void }> = ({ onBack }) => (
+export const PrivacyPolicyPage: React.FC<{
+  onBack: () => void;
+  onNavigateTerms?: () => void;
+}> = ({ onBack, onNavigateTerms }) => (
   <LegalShell title="Privacy Policy" onBack={onBack}>
     <h3>1. What Hearth Money Collects</h3>
     <p>
@@ -55,21 +58,65 @@ export const PrivacyPolicyPage: React.FC<{ onBack: () => void }> = ({ onBack }) 
     <p>
       You may export your data (JSON/CSV) or permanently delete your household at any time, including
       after a free trial ends. Deleting a household immediately revokes paired vault tokens, active
-      sessions, and pending invites.
+      sessions, and pending invites. See also our{" "}
+      {onNavigateTerms ? (
+        <button
+          type="button"
+          className="btn-link"
+          style={{
+            background: "none",
+            border: "none",
+            padding: 0,
+            color: "inherit",
+            textDecoration: "underline",
+            cursor: "pointer",
+            font: "inherit",
+          }}
+          onClick={onNavigateTerms}
+        >
+          Terms of Service
+        </button>
+      ) : (
+        <a href="#/terms" style={{ color: "inherit", textDecoration: "underline" }}>
+          Terms of Service
+        </a>
+      )}
+      .
     </p>
   </LegalShell>
 );
 
-export const TermsOfServicePage: React.FC<{ onBack: () => void }> = ({ onBack }) => (
+export const TermsOfServicePage: React.FC<{
+  onBack: () => void;
+  onNavigatePrivacy?: () => void;
+}> = ({ onBack, onNavigatePrivacy }) => (
   <LegalShell title="Terms of Service" onBack={onBack}>
     <h3>1. Invite-Only Beta Service</h3>
     <p>
       Hearth Money (<code>hearthmoney.app</code>) is provided as an invite-only personal finance
       platform. During the Phase 1 hosted beta, the service uses the Privacy Vault relay as
       described in our{" "}
-      <a href="#/privacy" style={{ color: "inherit", textDecoration: "underline" }}>
-        Privacy Policy
-      </a>
+      {onNavigatePrivacy ? (
+        <button
+          type="button"
+          style={{
+            background: "none",
+            border: "none",
+            padding: 0,
+            color: "inherit",
+            textDecoration: "underline",
+            cursor: "pointer",
+            font: "inherit",
+          }}
+          onClick={onNavigatePrivacy}
+        >
+          Privacy Policy
+        </button>
+      ) : (
+        <a href="#/privacy" style={{ color: "inherit", textDecoration: "underline" }}>
+          Privacy Policy
+        </a>
+      )}
       . Read-only bank connections and budgeting analytics are for informational purposes only and
       do not constitute financial, tax, or legal advice.
     </p>

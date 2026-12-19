@@ -80,6 +80,8 @@ export const TransactionsPage: React.FC = () => {
     setNewTxModalOpen,
     transactionSearchSeed,
     consumeTransactionSearchSeed,
+    setTransactionsMode,
+    isWritable,
   } = useApp();
 
   const initialMode: "triage" | "all" = transactionSearchSeed ? transactionSearchSeed.mode : "triage";
@@ -101,6 +103,8 @@ export const TransactionsPage: React.FC = () => {
   const [loaded, setLoaded] = useState(() => initialCachedTxs !== undefined);
 
   const [focusedIndex, setFocusedIndex] = useState(0);
+  const focusedIndexRef = useRef(0);
+  focusedIndexRef.current = focusedIndex;
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [similarPrompt, setSimilarPrompt] = useState<SimilarPrompt | null>(null);
@@ -109,10 +113,14 @@ export const TransactionsPage: React.FC = () => {
 
   // Inline drawer pickers / modals
   const [tagPickerOpen, setTagPickerOpen] = useState(false);
+  const [newTagName, setNewTagName] = useState("");
+  const [creatingTag, setCreatingTag] = useState(false);
   const [splitModalOpen, setSplitModalOpen] = useState(false);
+  const [splitTargetTx, setSplitTargetTx] = useState<Transaction | null>(null);
   const [splitAmounts, setSplitAmounts] = useState<
     Array<{ amount: string; category_id: string; merchant_name: string }>
   >([]);
+  const [creatingRuleId, setCreatingRuleId] = useState<string | null>(null);
 
   // Inline accordion edit field buffers
   const [editMerchant, setEditMerchant] = useState("");
@@ -124,15 +132,39 @@ export const TransactionsPage: React.FC = () => {
   const txFetchSeqRef = useRef(0);
   const similarLookupSeqRef = useRef(0);
   const inFlightReviewIdsRef = useRef<Set<string>>(new Set());
+  const cancelMerchantEditRef = useRef(false);
+  const cancelNotesEditRef = useRef(false);
+  const prevExpandedIdRef = useRef<string | null>(null);
+  const pendingOpenTagsRef = useRef(false);
   const activeViewKey = `${filterMode}::${effectiveSearch.trim().toLowerCase()}`;
   const activeViewKeyRef = useRef(activeViewKey);
   activeViewKeyRef.current = activeViewKey;
 
-  // Clear stale similar-transaction prompt whenever filter, query, or refreshTick changes.
+  // Sync sidebar active sub-item with local filterMode & prune stale selection across view changes.
+  useEffect(() => {
+    setTransactionsMode(filterMode);
+  }, [filterMode, setTransactionsMode]);
+
   useEffect(() => {
     similarLookupSeqRef.current += 1;
     setSimilarPrompt(null);
+    setSelectedIds(new Set());
   }, [filterMode, effectiveSearch, refreshTick]);
+
+  // Prune any selected IDs that are no longer present in the visible transaction list.
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const visible = new Set(transactions.map((t) => t.id));
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (visible.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [transactions]);
 
   useEffect(() => {
     if (!transactionSearchSeed) return;
@@ -235,8 +267,18 @@ export const TransactionsPage: React.FC = () => {
   useEffect(() => {
     setEditMerchant(expandedTx?.merchant_name ?? "");
     setEditNotes(expandedTx?.notes ?? "");
-    setTagPickerOpen(false);
   }, [expandedTx?.id, expandedTx?.merchant_name, expandedTx?.notes]);
+
+  useEffect(() => {
+    if (prevExpandedIdRef.current !== expandedId) {
+      prevExpandedIdRef.current = expandedId;
+      if (pendingOpenTagsRef.current) {
+        pendingOpenTagsRef.current = false;
+      } else {
+        setTagPickerOpen(false);
+      }
+    }
+  }, [expandedId]);
 
   // Keep any open drawer synced to the currently focused row (e.g. after V review or Z undo)
   useEffect(() => {
@@ -346,6 +388,10 @@ export const TransactionsPage: React.FC = () => {
 
   const markReviewed = useCallback(
     async (tx: Transaction) => {
+      if (!isWritable) {
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return;
+      }
       if (inFlightReviewIdsRef.current.has(tx.id)) return;
       inFlightReviewIdsRef.current.add(tx.id);
 
@@ -416,11 +462,15 @@ export const TransactionsPage: React.FC = () => {
         inFlightReviewIdsRef.current.delete(tx.id);
       }
     },
-    [adjustUnreviewedCount, filterMode, mutateVisibleList, pushToast, reinsertTransactionSorted],
+    [adjustUnreviewedCount, filterMode, isWritable, mutateVisibleList, pushToast, reinsertTransactionSorted],
   );
 
   const assignCategory = useCallback(
     async (tx: Transaction, categoryId: string | null) => {
+      if (!isWritable) {
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return;
+      }
       const name = categoryId ? catById.get(categoryId)?.name ?? "Category" : "Uncategorized";
       const viewKey = activeViewKeyRef.current;
 
@@ -474,11 +524,15 @@ export const TransactionsPage: React.FC = () => {
         pushToast(err instanceof Error ? err.message : "Failed to update category");
       }
     },
-    [catById, mutateVisibleList, probeSimilarTransactions, pushToast],
+    [catById, isWritable, mutateVisibleList, probeSimilarTransactions, pushToast],
   );
 
   const toggleTag = useCallback(
     async (tx: Transaction, tagId: string) => {
+      if (!isWritable) {
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return;
+      }
       const has = tx.tag_ids.includes(tagId);
       const next = has ? tx.tag_ids.filter((id) => id !== tagId) : [...tx.tag_ids, tagId];
       const viewKey = activeViewKeyRef.current;
@@ -499,11 +553,21 @@ export const TransactionsPage: React.FC = () => {
         pushToast(err instanceof Error ? err.message : "Failed to update tags");
       }
     },
-    [mutateVisibleList, pushToast],
+    [isWritable, mutateVisibleList, pushToast],
   );
 
   const commitInlineMerchant = useCallback(
     async (tx: Transaction) => {
+      if (cancelMerchantEditRef.current) {
+        cancelMerchantEditRef.current = false;
+        setEditMerchant(tx.merchant_name);
+        return;
+      }
+      if (!isWritable) {
+        setEditMerchant(tx.merchant_name);
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return;
+      }
       const trimmed = editMerchant.trim();
       if (!trimmed || trimmed === tx.merchant_name) {
         setEditMerchant(tx.merchant_name);
@@ -536,11 +600,21 @@ export const TransactionsPage: React.FC = () => {
         pushToast(err instanceof Error ? err.message : "Failed to update merchant name");
       }
     },
-    [editMerchant, mutateVisibleList, probeSimilarTransactions, pushToast],
+    [editMerchant, isWritable, mutateVisibleList, probeSimilarTransactions, pushToast],
   );
 
   const commitInlineNotes = useCallback(
     async (tx: Transaction) => {
+      if (cancelNotesEditRef.current) {
+        cancelNotesEditRef.current = false;
+        setEditNotes(tx.notes);
+        return;
+      }
+      if (!isWritable) {
+        setEditNotes(tx.notes);
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return;
+      }
       if (editNotes === tx.notes) return;
       const viewKey = activeViewKeyRef.current;
 
@@ -561,11 +635,15 @@ export const TransactionsPage: React.FC = () => {
         pushToast(err instanceof Error ? err.message : "Failed to save notes");
       }
     },
-    [editNotes, mutateVisibleList, pushToast],
+    [editNotes, isWritable, mutateVisibleList, pushToast],
   );
 
   const handleDeleteTx = useCallback(
     async (tx: Transaction) => {
+      if (!isWritable) {
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return;
+      }
       const unreviewedDelta = tx.is_reviewed ? 0 : -1;
       const viewKey = activeViewKeyRef.current;
 
@@ -584,44 +662,117 @@ export const TransactionsPage: React.FC = () => {
         pushToast(err instanceof Error ? err.message : "Failed to delete transaction");
       }
     },
-    [adjustUnreviewedCount, mutateVisibleList, pushToast, reinsertTransactionSorted],
+    [adjustUnreviewedCount, isWritable, mutateVisibleList, pushToast, reinsertTransactionSorted],
   );
 
-  const openSplitFor = useCallback((tx: Transaction) => {
-    const half = Math.round(tx.amount_cents / 2);
-    const rem = tx.amount_cents - half;
-    setSplitAmounts([
-      {
-        amount: (half / 100).toFixed(2),
-        category_id: tx.category_id ?? tx.ai_suggested_category_id ?? "cat-shopping",
-        merchant_name: `${tx.merchant_name} (Part 1)`,
-      },
-      {
-        amount: (rem / 100).toFixed(2),
-        category_id: "cat-groceries",
-        merchant_name: `${tx.merchant_name} (Part 2)`,
-      },
-    ]);
-    setSplitModalOpen(true);
-  }, []);
+  const openSplitFor = useCallback(
+    (tx: Transaction) => {
+      if (!isWritable) {
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return;
+      }
+      const absCents = Math.abs(tx.amount_cents);
+      const half = Math.round(absCents / 2);
+      const rem = absCents - half;
+      const defaultCat =
+        tx.category_id ??
+        tx.ai_suggested_category_id ??
+        categories.find((c) => !c.is_income && !c.is_transfer)?.id ??
+        "";
+      const secondCat =
+        categories.find((c) => c.id !== defaultCat && !c.is_income && !c.is_transfer)?.id ??
+        defaultCat;
+      setSplitTargetTx(tx);
+      setSplitAmounts([
+        {
+          amount: (half / 100).toFixed(2),
+          category_id: defaultCat,
+          merchant_name: `${tx.merchant_name} (Part 1)`,
+        },
+        {
+          amount: (rem / 100).toFixed(2),
+          category_id: secondCat,
+          merchant_name: `${tx.merchant_name} (Part 2)`,
+        },
+      ]);
+      setSplitModalOpen(true);
+    },
+    [categories, isWritable, pushToast],
+  );
+
+  const splitSign = splitTargetTx && splitTargetTx.amount_cents < 0 ? -1 : 1;
+  const splitParsedCents = useMemo(
+    () =>
+      splitAmounts.map((s) => {
+        const cleaned = s.amount.replace(/[$,\s]/g, "");
+        const n = Number.parseFloat(cleaned);
+        if (!Number.isFinite(n)) return Number.NaN;
+        const abs = Math.round(Math.abs(n) * 100);
+        return abs * splitSign;
+      }),
+    [splitAmounts, splitSign],
+  );
+  const splitRemainingCents = useMemo(() => {
+    if (!splitTargetTx) return 0;
+    const sum = splitParsedCents.reduce((acc, v) => (Number.isFinite(v) ? acc + v : acc), 0);
+    return splitTargetTx.amount_cents - sum;
+  }, [splitTargetTx, splitParsedCents]);
+  const splitValid =
+    Boolean(splitTargetTx) &&
+    splitAmounts.length >= 2 &&
+    splitParsedCents.every((c) => Number.isFinite(c) && c !== 0) &&
+    splitRemainingCents === 0;
 
   const commitSplit = async () => {
-    if (!focusedTx) return;
-    const splits = splitAmounts.map((s) => ({
-      amount_cents: Math.round(Number(s.amount) * 100),
+    if (!splitTargetTx || !splitValid) return;
+    const target = splitTargetTx;
+    const splits = splitAmounts.map((s, idx) => ({
+      amount_cents: splitParsedCents[idx],
       category_id: s.category_id || null,
-      merchant_name: s.merchant_name,
-      notes: focusedTx.notes,
-      tag_ids: focusedTx.tag_ids,
+      merchant_name: s.merchant_name.trim() || `${target.merchant_name} (Part ${idx + 1})`,
+      notes: target.notes,
+      tag_ids: target.tag_ids,
     }));
     try {
-      await trackLocalMutation(api.splitTransaction(focusedTx.id, splits));
+      await trackLocalMutation(api.splitTransaction(target.id, splits));
       setSplitModalOpen(false);
+      setSplitTargetTx(null);
+      setSelectedIds((prev) => {
+        if (!prev.has(target.id)) return prev;
+        const next = new Set(prev);
+        next.delete(target.id);
+        return next;
+      });
+      if (!target.is_reviewed) adjustUnreviewedCount(-1);
       invalidateCache(["transactions:", ...ANALYTICS_CACHE_PREFIXES]);
       triggerRefresh();
-      pushToast(`Split ${focusedTx.merchant_name} into ${splits.length} rows`, true);
+      pushToast(`Split ${target.merchant_name} into ${splits.length} rows`, true);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to split transaction");
+    }
+  };
+
+  const handleCreateTagInline = async (tx: Transaction) => {
+    if (!isWritable) {
+      pushToast("Read-only mode: trial expired. Export stays unlocked.");
+      return;
+    }
+    const trimmed = newTagName.trim();
+    if (!trimmed || creatingTag) return;
+    setCreatingTag(true);
+    try {
+      const created = await api.createTag(trimmed);
+      setTags((prev) => {
+        const next = [...prev, created];
+        setCached(CACHE_KEYS.tags, next);
+        return next;
+      });
+      setNewTagName("");
+      await toggleTag(tx, created.id);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Failed to create tag");
+    } finally {
+      setCreatingTag(false);
     }
   };
 
@@ -631,7 +782,41 @@ export const TransactionsPage: React.FC = () => {
   );
   const needsCategoryCount = transactions.length - autoCategorizedIds.length;
 
+  const handleBulkCategorize = async (categoryId: string | null) => {
+    if (!isWritable) {
+      pushToast("Read-only mode: trial expired. Export stays unlocked.");
+      return;
+    }
+    if (selectedIds.size === 0) return;
+    const ids = Array.from(selectedIds);
+    const idSet = new Set(ids);
+    const viewKey = activeViewKeyRef.current;
+    const catName = categoryId ? (catById.get(categoryId)?.name ?? "Category") : "Uncategorized";
+
+    mutateVisibleList(
+      (cur) =>
+        cur.map((t) =>
+          idSet.has(t.id)
+            ? { ...t, category_id: categoryId, user_locked_category: Boolean(categoryId) }
+            : t,
+        ),
+      viewKey,
+    );
+    pushToast(`Categorized ${ids.length} transactions as "${catName}"`, true);
+    try {
+      await trackLocalMutation(api.bulkUpdateTransactions(ids, { category_id: categoryId }));
+    } catch (err) {
+      invalidateCache(["transactions:", ...ANALYTICS_CACHE_PREFIXES]);
+      triggerRefresh();
+      pushToast(err instanceof Error ? err.message : "Failed to categorize selected transactions");
+    }
+  };
+
   const handleBulkReview = async () => {
+    if (!isWritable) {
+      pushToast("Read-only mode: trial expired. Export stays unlocked.");
+      return;
+    }
     if (selectedIds.size === 0) return;
     const ids = Array.from(selectedIds);
     const idSet = new Set(ids);
@@ -659,6 +844,10 @@ export const TransactionsPage: React.FC = () => {
   };
 
   const handleApproveCategorized = async () => {
+    if (!isWritable) {
+      pushToast("Read-only mode: trial expired. Export stays unlocked.");
+      return;
+    }
     if (autoCategorizedIds.length === 0) return;
     const ids = [...autoCategorizedIds];
     const idSet = new Set(ids);
@@ -685,6 +874,10 @@ export const TransactionsPage: React.FC = () => {
   };
 
   const handleAutoCategorize = async () => {
+    if (!isWritable) {
+      pushToast("Read-only mode: trial expired. Export stays unlocked.");
+      return;
+    }
     if (categorizing) return;
     setCategorizing(true);
     try {
@@ -830,11 +1023,21 @@ export const TransactionsPage: React.FC = () => {
   };
 
   const createRuleFor = async (tx: Transaction) => {
-    const catId = tx.category_id ?? tx.ai_suggested_category_id ?? "cat-shopping";
+    if (!isWritable) {
+      pushToast("Read-only mode: trial expired. Export stays unlocked.");
+      return;
+    }
+    if (creatingRuleId) return;
+    const catId = tx.category_id ?? tx.ai_suggested_category_id;
+    if (!catId) {
+      pushToast("Assign a category first before creating a rule for this merchant");
+      return;
+    }
+    setCreatingRuleId(tx.id);
     try {
       await api.createRule({
         name: `${tx.merchant_name} -> ${catById.get(catId)?.name ?? "Category"}`,
-        priority: 45,
+        priority: 5,
         is_enabled: true,
         conditions: {
           merchant_contains: tx.merchant_name,
@@ -858,20 +1061,30 @@ export const TransactionsPage: React.FC = () => {
       );
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to create rule");
+    } finally {
+      setCreatingRuleId(null);
     }
   };
 
   const toggleQuickFilter = (token: string) => {
+    const lowerTok = token.toLowerCase();
     const parts = search.trim().split(/\s+/).filter(Boolean);
-    const has = parts.some((p) => p.toLowerCase() === token.toLowerCase());
+    const has = parts.some((p) => p.toLowerCase() === lowerTok);
     let nextQuery: string;
     if (has) {
-      nextQuery = parts.filter((p) => p.toLowerCase() !== token.toLowerCase()).join(" ");
+      nextQuery = parts.filter((p) => p.toLowerCase() !== lowerTok).join(" ");
     } else {
-      if (token === "is:transfer" && filterMode === "triage") {
+      // Strip mutually exclusive tokens (e.g. -is:transfer vs is:transfer, is:reviewed vs is:unreviewed)
+      const conflicts = new Set<string>();
+      if (lowerTok === "is:transfer") conflicts.add("-is:transfer");
+      if (lowerTok === "-is:transfer") conflicts.add("is:transfer");
+      if (lowerTok === "is:unreviewed") conflicts.add("is:reviewed");
+      if (lowerTok === "is:reviewed") conflicts.add("is:unreviewed");
+      const filtered = parts.filter((p) => !conflicts.has(p.toLowerCase()));
+      if ((lowerTok === "is:transfer" || lowerTok === "is:pending") && filterMode === "triage") {
         setFilterMode("all");
       }
-      nextQuery = [...parts, token].join(" ");
+      nextQuery = [...filtered, token].join(" ");
     }
     setSearch(nextQuery);
     setEffectiveSearch(nextQuery);
@@ -887,11 +1100,37 @@ export const TransactionsPage: React.FC = () => {
           target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT" ||
           target.isContentEditable);
+      const onInteractive =
+        target instanceof Element &&
+        Boolean(target.closest("button, a, [role='button'], [role='tab'], summary"));
 
       if (e.key === "Escape") {
-        setTagPickerOpen(false);
-        setSplitModalOpen(false);
-        setSelectedIds((prev) => (prev.size > 0 ? new Set() : prev));
+        if (inInput) {
+          target?.blur();
+          return;
+        }
+        if (splitModalOpen) {
+          setSplitModalOpen(false);
+          setSplitTargetTx(null);
+          return;
+        }
+        if (tagPickerOpen) {
+          setTagPickerOpen(false);
+          return;
+        }
+        if (selectedIds.size > 0) {
+          setSelectedIds(new Set());
+          return;
+        }
+        if (expandedId) {
+          setExpandedId(null);
+          return;
+        }
+        return;
+      }
+
+      // Never run ledger shortcuts while any dialog (Split, Command Palette, Ask Hearth, NewTx) is open.
+      if (splitModalOpen || document.querySelector('[role="dialog"][aria-modal="true"]')) {
         return;
       }
 
@@ -906,39 +1145,47 @@ export const TransactionsPage: React.FC = () => {
       if (transactions.length === 0) return;
 
       const key = e.key.toLowerCase();
+      const activeFocusedTx = transactions[focusedIndexRef.current] ?? focusedTx;
       if (key === "j" || e.key === "ArrowDown") {
         e.preventDefault();
-        const nextIdx = Math.min(transactions.length - 1, focusedIndex + 1);
+        const nextIdx = Math.min(transactions.length - 1, focusedIndexRef.current + 1);
+        focusedIndexRef.current = nextIdx;
         setFocusedIndex(nextIdx);
         setExpandedId(transactions[nextIdx]?.id ?? null);
       } else if (key === "k" || e.key === "ArrowUp") {
         e.preventDefault();
-        const nextIdx = Math.max(0, focusedIndex - 1);
+        const nextIdx = Math.max(0, focusedIndexRef.current - 1);
+        focusedIndexRef.current = nextIdx;
         setFocusedIndex(nextIdx);
         setExpandedId(transactions[nextIdx]?.id ?? null);
-      } else if (e.key === "Enter" && focusedTx) {
+      } else if (e.key === "Enter" && activeFocusedTx && !onInteractive) {
         e.preventDefault();
-        setExpandedId((cur) => (cur === focusedTx.id ? null : focusedTx.id));
-      } else if (key === "v" && focusedTx) {
+        setExpandedId((cur) => (cur === activeFocusedTx.id ? null : activeFocusedTx.id));
+      } else if (key === "v" && activeFocusedTx) {
         e.preventDefault();
-        void markReviewed(focusedTx);
-      } else if (key === "c" && focusedTx) {
+        void markReviewed(activeFocusedTx);
+      } else if (key === "c" && activeFocusedTx) {
         e.preventDefault();
-        setExpandedId(focusedTx.id);
+        setExpandedId(activeFocusedTx.id);
         window.setTimeout(() => categorySelectRef.current?.focus(), 0);
-      } else if (key === "t" && focusedTx) {
+      } else if (key === "t" && activeFocusedTx) {
         e.preventDefault();
-        setExpandedId(focusedTx.id);
-        setTagPickerOpen((o) => !o);
-      } else if (key === "s" && focusedTx) {
+        if (expandedId !== activeFocusedTx.id) {
+          pendingOpenTagsRef.current = true;
+          setExpandedId(activeFocusedTx.id);
+          setTagPickerOpen(true);
+        } else {
+          setTagPickerOpen((o) => !o);
+        }
+      } else if (key === "s" && activeFocusedTx) {
         e.preventDefault();
-        openSplitFor(focusedTx);
-      } else if (key === "x" && focusedTx) {
+        openSplitFor(activeFocusedTx);
+      } else if (key === "x" && activeFocusedTx) {
         e.preventDefault();
         setSelectedIds((prev) => {
           const next = new Set(prev);
-          if (next.has(focusedTx.id)) next.delete(focusedTx.id);
-          else next.add(focusedTx.id);
+          if (next.has(activeFocusedTx.id)) next.delete(activeFocusedTx.id);
+          else next.add(activeFocusedTx.id);
           return next;
         });
       }
@@ -946,7 +1193,17 @@ export const TransactionsPage: React.FC = () => {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [transactions, focusedIndex, focusedTx, markReviewed, openSplitFor]);
+  }, [
+    transactions,
+    focusedIndex,
+    focusedTx,
+    expandedId,
+    tagPickerOpen,
+    splitModalOpen,
+    selectedIds.size,
+    markReviewed,
+    openSplitFor,
+  ]);
 
   const isEmptyVault = loaded && accounts.length === 0 && !search.trim();
   const canSeedSample = demoMode || currentUser?.role === "admin";
@@ -990,14 +1247,50 @@ export const TransactionsPage: React.FC = () => {
           </div>
 
           {selectedIds.size > 0 && (() => {
-            const selectedTotalCents = transactions
-              .filter((t) => selectedIds.has(t.id))
-              .reduce((sum, t) => sum + t.amount_cents, 0);
+            const selectedTxs = transactions.filter((t) => selectedIds.has(t.id));
+            const selectedTotalCents = selectedTxs.reduce((sum, t) => sum + t.amount_cents, 0);
+            const hasUnreviewed = selectedTxs.some((t) => !t.is_reviewed);
             return (
-              <button type="button" className="btn btn-primary btn-sm" onClick={() => void handleBulkReview()}>
-                <Icon name="check" size={12} /> Review {selectedIds.size} selected ·{" "}
-                <MoneyCell cents={selectedTotalCents} />
-              </button>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                {hasUnreviewed && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={!isWritable}
+                    onClick={() => void handleBulkReview()}
+                  >
+                    <Icon name="check" size={12} /> Review {selectedIds.size} selected ·{" "}
+                    <MoneyCell cents={selectedTotalCents} />
+                  </button>
+                )}
+                <select
+                  className="select"
+                  style={{ height: 30, fontSize: 12, padding: "2px 8px" }}
+                  aria-label="Bulk assign category"
+                  disabled={!isWritable}
+                  value=""
+                  onChange={(e) => {
+                    if (e.target.value) {
+                      void handleBulkCategorize(e.target.value === "__clear__" ? null : e.target.value);
+                    }
+                  }}
+                >
+                  <option value="">Categorize ({selectedIds.size})…</option>
+                  <option value="__clear__">Uncategorized</option>
+                  {categories.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => setSelectedIds(new Set())}
+                >
+                  Clear
+                </button>
+              </div>
             );
           })()}
 
@@ -1312,6 +1605,7 @@ export const TransactionsPage: React.FC = () => {
                             if (e.key === "Enter") {
                               e.currentTarget.blur();
                             } else if (e.key === "Escape") {
+                              cancelMerchantEditRef.current = true;
                               setEditMerchant(tx.merchant_name);
                               e.currentTarget.blur();
                             }
@@ -1327,7 +1621,10 @@ export const TransactionsPage: React.FC = () => {
                           className="select tx-drawer-input"
                           value={tx.category_id ?? ""}
                           aria-label="Category"
-                          onChange={(e) => void assignCategory(tx, e.target.value || null)}
+                          onChange={(e) => {
+                            void assignCategory(tx, e.target.value || null);
+                            e.currentTarget.blur();
+                          }}
                         >
                           <option value="">
                             {suggested
@@ -1357,6 +1654,10 @@ export const TransactionsPage: React.FC = () => {
                           onBlur={() => void commitInlineNotes(tx)}
                           onKeyDown={(e) => {
                             if (e.key === "Enter") {
+                              e.currentTarget.blur();
+                            } else if (e.key === "Escape") {
+                              cancelNotesEditRef.current = true;
+                              setEditNotes(tx.notes);
                               e.currentTarget.blur();
                             }
                           }}
@@ -1416,9 +1717,10 @@ export const TransactionsPage: React.FC = () => {
                         <button
                           type="button"
                           className="btn btn-sm"
+                          disabled={creatingRuleId === tx.id}
                           onClick={() => void createRuleFor(tx)}
                         >
-                          Create Rule
+                          {creatingRuleId === tx.id ? "Saving…" : "Create Rule"}
                         </button>
                         {tx.tag_ids.map((tid) => {
                           const tg = tagById.get(tid);
@@ -1437,9 +1739,12 @@ export const TransactionsPage: React.FC = () => {
                       </div>
 
                       <div className="tx-drawer-right">
-                        <span className="mono tabular-nums tx-ai-meta">
-                          {tx.ai_provider_id ?? "local-clef"} · {tx.ai_latency_ms ?? 14}ms
-                        </span>
+                        {tx.ai_provider_id && (
+                          <span className="mono tabular-nums tx-ai-meta">
+                            {tx.ai_provider_id}
+                            {tx.ai_latency_ms != null ? ` · ${tx.ai_latency_ms}ms` : ""}
+                          </span>
+                        )}
                         <button
                           type="button"
                           className="btn btn-sm btn-danger"
@@ -1466,6 +1771,32 @@ export const TransactionsPage: React.FC = () => {
                             </button>
                           );
                         })}
+                        <form
+                          style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void handleCreateTagInline(tx);
+                          }}
+                        >
+                          <input
+                            type="text"
+                            className="input"
+                            style={{ height: 26, width: 120, fontSize: 11.5, padding: "2px 7px" }}
+                            placeholder="New tag…"
+                            aria-label="Create new tag"
+                            value={newTagName}
+                            onChange={(e) => setNewTagName(e.target.value)}
+                            disabled={creatingTag}
+                          />
+                          <button
+                            type="submit"
+                            className="btn btn-sm"
+                            style={{ height: 26, padding: "0 8px", fontSize: 11 }}
+                            disabled={creatingTag || !newTagName.trim()}
+                          >
+                            Add
+                          </button>
+                        </form>
                       </div>
                     )}
                   </div>
@@ -1499,7 +1830,12 @@ export const TransactionsPage: React.FC = () => {
                         {sandboxBusy ? "Seeding..." : "Load 12-Month Sample Data"}
                       </button>
                     )}
-                    <button type="button" className="btn btn-sm" onClick={() => setNewTxModalOpen(true)}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={!isWritable}
+                      onClick={() => setNewTxModalOpen(true)}
+                    >
                       <Icon name="plus" size={12} /> Add Transaction
                     </button>
                     <button type="button" className="btn btn-sm btn-ghost" onClick={() => setRoute("import")}>
@@ -1526,6 +1862,29 @@ export const TransactionsPage: React.FC = () => {
                         Search All Transactions
                       </button>
                     )}
+                  </div>
+                </div>
+              ) : filterMode === "all" ? (
+                <div className="empty-state">
+                  <div className="empty-state-icon">
+                    <Icon name="inbox" size={18} />
+                  </div>
+                  <div className="empty-state-title">No transactions yet</div>
+                  <div className="empty-state-desc">
+                    Add a manual transaction or import a bank statement to populate your ledger.
+                  </div>
+                  <div className="empty-state-actions">
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={!isWritable}
+                      onClick={() => setNewTxModalOpen(true)}
+                    >
+                      <Icon name="plus" size={12} /> Add Transaction
+                    </button>
+                    <button type="button" className="btn btn-sm btn-ghost" onClick={() => setRoute("import")}>
+                      <Icon name="import" size={12} /> Import CSV
+                    </button>
                   </div>
                 </div>
               ) : (
@@ -1577,25 +1936,42 @@ export const TransactionsPage: React.FC = () => {
       </div>
 
       {/* Split Modal (S) */}
-      {splitModalOpen && focusedTx && (
+      {splitModalOpen && splitTargetTx && (
         <div
           className="overlay-backdrop"
           role="dialog"
           aria-modal="true"
           aria-label="Split Transaction"
-          onClick={() => setSplitModalOpen(false)}
+          onClick={() => {
+            setSplitModalOpen(false);
+            setSplitTargetTx(null);
+          }}
         >
-          <div className="glass-panel" style={{ padding: 18 }} onClick={(e) => e.stopPropagation()}>
-            <div className="card-header">
-              <h2 className="card-title">Split {focusedTx.merchant_name}</h2>
-              <MoneyCell cents={focusedTx.amount_cents} />
+          <div
+            className="glass-panel"
+            style={{ padding: 18, maxWidth: 540, maxHeight: "82vh", overflowY: "auto" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="card-header" style={{ marginBottom: 10 }}>
+              <div>
+                <h2 className="card-title">Split {splitTargetTx.merchant_name}</h2>
+                <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>
+                  Enter positive amounts — {splitSign < 0 ? "outflow" : "inflow"} sign is applied automatically
+                </div>
+              </div>
+              <MoneyCell cents={splitTargetTx.amount_cents} />
             </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               {splitAmounts.map((sp, i) => (
-                <div key={i} style={{ display: "grid", gridTemplateColumns: "1fr 140px 100px", gap: 8 }}>
+                <div
+                  key={i}
+                  style={{ display: "grid", gridTemplateColumns: "1fr 150px 96px auto", gap: 6, alignItems: "center" }}
+                >
                   <input
                     type="text"
                     className="input"
+                    aria-label={`Split ${i + 1} merchant`}
+                    placeholder="Description"
                     value={sp.merchant_name}
                     onChange={(e) =>
                       setSplitAmounts((prev) =>
@@ -1605,6 +1981,7 @@ export const TransactionsPage: React.FC = () => {
                   />
                   <select
                     className="select"
+                    aria-label={`Split ${i + 1} category`}
                     value={sp.category_id}
                     onChange={(e) =>
                       setSplitAmounts((prev) =>
@@ -1612,6 +1989,7 @@ export const TransactionsPage: React.FC = () => {
                       )
                     }
                   >
+                    <option value="">Uncategorized</option>
                     {categories.map((c) => (
                       <option key={c.id} value={c.id}>
                         {c.name}
@@ -1620,7 +1998,9 @@ export const TransactionsPage: React.FC = () => {
                   </select>
                   <input
                     type="text"
+                    inputMode="decimal"
                     className="input tabular-nums"
+                    aria-label={`Split ${i + 1} amount`}
                     value={sp.amount}
                     onChange={(e) =>
                       setSplitAmounts((prev) =>
@@ -1628,14 +2008,77 @@ export const TransactionsPage: React.FC = () => {
                       )
                     }
                   />
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-icon"
+                    disabled={splitAmounts.length <= 2}
+                    aria-label={`Remove split ${i + 1}`}
+                    onClick={() =>
+                      setSplitAmounts((prev) => prev.filter((_, idx) => idx !== i))
+                    }
+                  >
+                    <Icon name="x" size={12} />
+                  </button>
                 </div>
               ))}
             </div>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                marginTop: 12,
+                paddingTop: 10,
+                borderTop: "1px solid var(--border-hairline)",
+                gap: 8,
+                flexWrap: "wrap",
+              }}
+            >
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() =>
+                  setSplitAmounts((prev) => [
+                    ...prev,
+                    {
+                      amount: (Math.abs(splitRemainingCents) / 100).toFixed(2),
+                      category_id: "",
+                      merchant_name: `${splitTargetTx.merchant_name} (Part ${prev.length + 1})`,
+                    },
+                  ])
+                }
+              >
+                <Icon name="plus" size={12} /> Add Split
+              </button>
+              <span
+                className={`pill-badge tabular-nums ${splitRemainingCents === 0 ? "tone-green" : "tone-amber"}`}
+              >
+                {splitRemainingCents === 0 ? (
+                  "Balanced"
+                ) : (
+                  <>
+                    Remaining: <MoneyCell cents={splitRemainingCents} showSign />
+                  </>
+                )}
+              </span>
+            </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 14 }}>
-              <button type="button" className="btn" onClick={() => setSplitModalOpen(false)}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setSplitModalOpen(false);
+                  setSplitTargetTx(null);
+                }}
+              >
                 Cancel
               </button>
-              <button type="button" className="btn btn-primary" onClick={() => void commitSplit()}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={!splitValid}
+                onClick={() => void commitSplit()}
+              >
                 Apply Split
               </button>
             </div>

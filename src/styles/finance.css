@@ -6,7 +6,7 @@
   background: var(--bg-sidebar);
   transition: width var(--dur-mid) var(--ease-snappy), transform var(--dur-mid) var(--ease-snappy);
 }
-@media (min-width: 901px) {
+@media (min-width: 1024px) {
   .app-shell .sidebar.collapsed {
     width: var(--sidebar-collapsed-width);
   }
@@ -49,7 +49,7 @@
   color: var(--text-primary);
   background: var(--bg-surface-hover);
 }
-@media (max-width: 900px) {
+@media (max-width: 1023px) {
   .app-shell .sidebar {
     background: var(--bg-glass);
   }
@@ -178,6 +178,11 @@
 .nav-acct-row:hover {
   background: var(--bg-surface-hover);
   color: var(--text-primary);
+}
+.nav-acct-row.active {
+  background: var(--bg-surface-active);
+  color: var(--text-primary);
+  font-weight: 550;
 }
 .nav-acct-row-left {
   display: flex;
@@ -952,6 +957,69 @@
   background: var(--text-secondary);
   border-radius: 1px;
 }
+
+/* Unified focus-visible rings & interactive affordances */
+:is(
+    .finance-card.interactive,
+    .board-add-slot,
+    .workspace-tab-btn,
+    .kpi-hero-action,
+    .segmented-btn,
+    .onboarding-tile,
+    .bank-picker-tile,
+    .bank-method-card,
+    .import-dropzone-inline,
+    .btn-link-inline,
+    .chart-wrap,
+    .nav-subitem,
+    .nav-acct-row,
+    .topbar-search-pill,
+    .topbar-vault-pill
+  ):focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+.bank-method-card:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.acct-name-link {
+  border: none;
+  padding: 0;
+  background: transparent;
+  font-weight: 550;
+  cursor: pointer;
+  text-align: left;
+  color: var(--text-primary);
+}
+.acct-name-link:hover {
+  text-decoration: underline;
+  color: var(--blue);
+}
+.acct-name-link:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+  border-radius: 4px;
+}
+.static-period-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-well);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+@keyframes hearth-spin {
+  to { transform: rotate(360deg); }
+}
+.icon-spin {
+  animation: hearth-spin 1s linear infinite;
+}
 .dashboard-primary, .dashboard-rail { display: flex; flex-direction: column; min-width: 0; gap: inherit; }
 .dashboard-panels > .card-compact { grid-column: 1 / -1; }
 .balance-breakdown, .portfolio-links {
@@ -1067,7 +1135,10 @@
   }
   .nav-item:hover .nav-item-left { transform: translateX(3px); }
   .bill-row:hover .bill-mark { transform: rotate(-9deg) scale(1.12); }
-  .app-shell .btn:hover:not(:disabled), .app-shell .card-interactive:hover { transform: translateY(-2px); }
+  .app-shell .btn:not(.btn-icon, .btn-ghost):hover:not(:disabled),
+  .app-shell .card-interactive:hover {
+    transform: translateY(-2px);
+  }
   .app-shell .btn:active:not(:disabled), .app-shell .segmented-btn:active { transform: scale(.94); }
   .balance-sky path { animation: contour-rise 1.35s cubic-bezier(.19,1,.22,1) backwards; }
   .app-shell .worth-line {

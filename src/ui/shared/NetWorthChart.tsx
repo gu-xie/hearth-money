@@ -80,14 +80,17 @@ export const NetWorthChart: React.FC<NetWorthChartProps> = ({
   const values = series.map((p) => p.net_worth_cents);
   const rawMin = Math.min(...values);
   const rawMax = Math.max(...values);
-  const pad = Math.max((rawMax - rawMin) * 0.14, 10000);
-  const minVal = rawMin - pad;
-  const maxVal = rawMax + pad;
+  const isFlatZero = rawMin === 0 && rawMax === 0;
+  const pad = isFlatZero ? 100 : Math.max((rawMax - rawMin) * 0.14, 10000);
+  const minVal = isFlatZero ? 0 : rawMin - pad;
+  const maxVal = isFlatZero ? 100 : rawMax + pad;
   const span = Math.max(maxVal - minVal, 1);
 
   const coords = series.map((pt, idx) => {
     const x = padLeft + (idx / (series.length - 1)) * plotW;
-    const y = plotBottom - ((pt.net_worth_cents - minVal) / span) * plotH;
+    const y = isFlatZero
+      ? plotBottom - plotH * 0.5
+      : plotBottom - ((pt.net_worth_cents - minVal) / span) * plotH;
     return { x, y, pt };
   });
 
@@ -96,11 +99,13 @@ export const NetWorthChart: React.FC<NetWorthChartProps> = ({
   const last = coords[coords.length - 1];
   const areaPath = `${linePath} L ${last.x.toFixed(1)} ${plotBottom.toFixed(1)} L ${first.x.toFixed(1)} ${plotBottom.toFixed(1)} Z`;
 
-  const yTicks = [0, 0.33, 0.66, 1].map((ratio) => {
-    const value = minVal + (1 - ratio) * span;
-    const y = padTop + ratio * plotH;
-    return { y, label: formatCents(Math.round(value), { compact: true }) };
-  });
+  const yTicks = isFlatZero
+    ? [{ y: plotBottom - plotH * 0.5, label: "$0" }]
+    : [0, 0.33, 0.66, 1].map((ratio) => {
+        const value = minVal + (1 - ratio) * span;
+        const y = padTop + ratio * plotH;
+        return { y, label: formatCents(Math.round(value), { compact: true }) };
+      });
 
   const hovered = hoveredIdx !== null ? coords[hoveredIdx] ?? null : null;
   const tooltipOnLeft = hoveredIdx !== null && hoveredIdx > series.length / 2;
@@ -122,6 +127,7 @@ export const NetWorthChart: React.FC<NetWorthChartProps> = ({
       tabIndex={0}
       aria-label={`Household Net Worth ${timeframe} interactive chart`}
       onMouseLeave={() => setHoveredIdx(null)}
+      onBlur={() => setHoveredIdx(null)}
       onKeyDown={(e) => {
         if (e.key === "ArrowLeft") {
           e.preventDefault();

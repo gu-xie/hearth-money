@@ -314,6 +314,7 @@ describe("SaaS Trial Banners & Superadmin Console", () => {
     expect(screen.getByText("Pending Google Invites (1)")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Revoke" }));
     await waitFor(() => {
       expect(revokedIds).toEqual(["hinv-1"]);
     });

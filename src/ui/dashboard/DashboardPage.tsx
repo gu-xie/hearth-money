@@ -17,7 +17,7 @@ import { Icon } from "../shared/Icon";
 import { DotMatrixViz, HairlineSparkViz, ProportionalMeterViz } from "../shared/KpiMicroViz";
 import { MoneyCell } from "../shared/MoneyCell";
 import { NetWorthChart, type NetWorthTimeframe } from "../shared/NetWorthChart";
-import { SankeyChart } from "../shared/SankeyChart";
+import { OTHER_NODE_ID, SankeyChart } from "../shared/SankeyChart";
 import { VariancePill } from "../shared/VariancePill";
 
 type VaultConnectionState = "ready" | "not_paired" | "offline";
@@ -52,6 +52,7 @@ export const DashboardPage: React.FC = () => {
     vaultConnectionPhase,
     connectingVaultName,
     beginVaultConnectionWatch,
+    isWritable,
   } = useApp();
 
   const currentMonth = getCurrentYearMonth();
@@ -73,7 +74,9 @@ export const DashboardPage: React.FC = () => {
     cachedCashFlow ? [cachedCashFlow.income_cents] : [],
   );
   const [prevMonthIncomeCents, setPrevMonthIncomeCents] = useState<number | null>(null);
-  const [recurring, setRecurring] = useState<RecurringSeries[]>(() => cachedRecurring ?? []);
+  const [recurring, setRecurring] = useState<RecurringSeries[]>(() =>
+    Array.isArray(cachedRecurring) ? cachedRecurring : [],
+  );
   const [spendPulse, setSpendPulse] = useState<SpendPulseReport | null>(
     () => cachedSpendPulse ?? null,
   );
@@ -83,7 +86,34 @@ export const DashboardPage: React.FC = () => {
   const [loaded, setLoaded] = useState(() => hasWarmCache);
 
   const [timeframe, setTimeframe] = useState<NetWorthTimeframe>("1Y");
-  const [activeTab, setActiveTab] = useState<DashboardTab>("overview");
+  const [activeTab, setActiveTab] = useState<DashboardTab>(() => {
+    try {
+      const saved = window.sessionStorage.getItem("hearth_dashboard_tab");
+      return saved === "board" ? "board" : "overview";
+    } catch {
+      return "overview";
+    }
+  });
+  const [showAllSankeyGroups, setShowAllSankeyGroups] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem("hearth_dashboard_tab", activeTab);
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeTab]);
+
+  const handleSyncAll = async () => {
+    if (syncing) return;
+    setSyncing(true);
+    try {
+      await simulateSync();
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -97,16 +127,20 @@ export const DashboardPage: React.FC = () => {
           api.getRecurring(),
         ]);
         if (cancelled) return;
-        setCached(CACHE_KEYS.accounts, accts);
-        setCached(CACHE_KEYS.netWorth(12), nw);
-        setCached(CACHE_KEYS.connections, conns);
+        const safeAccts = Array.isArray(accts) ? accts : [];
+        const safeNw = Array.isArray(nw) ? nw : [];
+        const safeConns = Array.isArray(conns) ? conns : [];
+        const safeRec = Array.isArray(rec) ? rec : [];
+        setCached(CACHE_KEYS.accounts, safeAccts);
+        setCached(CACHE_KEYS.netWorth(12), safeNw);
+        setCached(CACHE_KEYS.connections, safeConns);
         setCached(CACHE_KEYS.cashFlow(currentMonth), cf);
-        setCached(CACHE_KEYS.recurring, rec);
-        setAccounts(accts);
-        setNetWorth(nw);
-        setConnections(conns);
+        setCached(CACHE_KEYS.recurring, safeRec);
+        setAccounts(safeAccts);
+        setNetWorth(safeNw);
+        setConnections(safeConns);
         setCashFlow(cf);
-        setRecurring(rec);
+        setRecurring(safeRec);
         setIncomeHistory((prev) => (prev.length > 1 ? prev : [cf.income_cents]));
         setVaultState("ready");
         setVaultMessage(null);
@@ -114,11 +148,12 @@ export const DashboardPage: React.FC = () => {
 
         // Non-blocking enrichment for 6-month income sparkline & Household Board columns.
         if (accts.length > 0) {
-          const priorMonths = [5, 4, 3, 2, 1].map((offset) => shiftYearMonth(currentMonth, -offset));
+          const baseMonth = cf.month || currentMonth;
+          const priorMonths = [5, 4, 3, 2, 1].map((offset) => shiftYearMonth(baseMonth, -offset));
           const [priorCashFlows, pulseRes, triageRes] = await Promise.all([
             Promise.all(priorMonths.map((m) => api.getCashFlow(m).catch(() => null))),
             api
-              .getSpendPulse({ month: currentMonth, baseline: "avg_6m", pace_adjusted: true })
+              .getSpendPulse({ month: baseMonth, baseline: "avg_6m", pace_adjusted: true })
               .catch(() => null),
             api.getTransactions({ unreviewed_only: true }).catch(() => null),
           ]);
@@ -204,12 +239,23 @@ export const DashboardPage: React.FC = () => {
   );
 
   const activeRecurring = useMemo(
-    () => recurring.filter((r) => r.status !== "paused" && r.status !== "canceled"),
+    () =>
+      (Array.isArray(recurring) ? recurring : []).filter(
+        (r) => r.status !== "paused" && r.status !== "canceled",
+      ),
     [recurring],
   );
 
-  const handleSankeySelect = (label: string, kind: "income" | "expense" | "savings") => {
+  const handleSankeySelect = (
+    label: string,
+    kind: "income" | "expense" | "savings",
+    nodeId?: string,
+  ) => {
     if (kind === "savings") return;
+    if (nodeId === OTHER_NODE_ID) {
+      setShowAllSankeyGroups(true);
+      return;
+    }
     const targetMonth = cashFlow?.month ?? currentMonth;
     const parts: string[] = [`month:${targetMonth}`, "-is:transfer"];
     if (kind === "income") {
@@ -221,7 +267,8 @@ export const DashboardPage: React.FC = () => {
     if (lower === "other income" || lower === "uncategorized") {
       parts.push("is:uncategorized");
     } else {
-      parts.push(label.includes(" ") ? `category:"${label}"` : `category:${label}`);
+      const safe = label.replace(/"/g, "");
+      parts.push(safe.includes(" ") ? `category:"${safe}"` : `category:${safe}`);
     }
     navigateToTransactions(parts.join(" "), "all");
   };
@@ -239,10 +286,11 @@ export const DashboardPage: React.FC = () => {
         <button
           type="button"
           className="btn btn-sm"
-          onClick={() => void simulateSync()}
-          disabled={connections.length === 0}
+          onClick={() => void handleSyncAll()}
+          disabled={connections.length === 0 || syncing}
         >
-          <Icon name="refresh" size={12} /> Sync All
+          <Icon name="refresh" size={12} className={syncing ? "icon-spin" : undefined} />{" "}
+          {syncing ? "Syncing…" : "Sync All"}
         </button>
       </div>
 
@@ -256,7 +304,12 @@ export const DashboardPage: React.FC = () => {
             Connect SimpleFIN, Teller, or Plaid to sync balances automatically.
           </div>
           <div className="empty-state-actions">
-            <button type="button" className="btn btn-sm btn-primary" onClick={openConnectionModal}>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={!isWritable}
+              onClick={openConnectionModal}
+            >
               <Icon name="plus" size={12} /> Add Connection
             </button>
           </div>
@@ -278,7 +331,7 @@ export const DashboardPage: React.FC = () => {
                     : c.last_error ?? c.status}
                 </div>
               </div>
-              {c.status === "needs_reauth" || c.status === "error" ? (
+              {c.status === "needs_reauth" || c.status === "error" || c.status === "disconnected" ? (
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
@@ -286,6 +339,8 @@ export const DashboardPage: React.FC = () => {
                 >
                   Reconnect
                 </button>
+              ) : c.status === "rate_limited" ? (
+                <span className="pill-badge tone-amber">Rate limited</span>
               ) : (
                 <span className="pill-badge tone-green">Healthy</span>
               )}
@@ -323,7 +378,14 @@ export const DashboardPage: React.FC = () => {
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           {activeRecurring.slice(0, 5).map((r) => (
-            <div key={r.id} className="dashboard-row bill-row">
+            <button
+              key={r.id}
+              type="button"
+              className="dashboard-row bill-row"
+              style={{ width: "100%", border: "none", background: "transparent", cursor: "pointer", textAlign: "left" }}
+              onClick={() => navigateToTransactions(r.merchant_name, "all")}
+              title={`Inspect ${r.merchant_name} charges`}
+            >
               <span className="bill-mark" aria-hidden="true">
                 {r.merchant_name.slice(0, 1)}
               </span>
@@ -339,7 +401,7 @@ export const DashboardPage: React.FC = () => {
                 )}
                 <MoneyCell cents={r.last_amount_cents} />
               </div>
-            </div>
+            </button>
           ))}
         </div>
       )}
@@ -476,9 +538,7 @@ export const DashboardPage: React.FC = () => {
                 of income spent
               </span>
             ) : (
-              <span className={privacyBlur ? "privacy-blur" : ""}>
-                {privacyBlur ? "Hidden by Privacy Blur" : "No income recorded this month"}
-              </span>
+              <span>{privacyBlur ? "Hidden by Privacy Blur" : "No income recorded this month"}</span>
             )}
           </div>
         </div>
@@ -600,7 +660,13 @@ export const DashboardPage: React.FC = () => {
               </div>
             </dl>
           )}
-          {cashFlow && <SankeyChart report={cashFlow} onSelectGroup={handleSankeySelect} />}
+          {cashFlow && (
+            <SankeyChart
+              report={cashFlow}
+              onSelectGroup={handleSankeySelect}
+              maxExpenseGroups={showAllSankeyGroups ? 20 : 6}
+            />
+          )}
         </div>
       </div>
 
@@ -678,10 +744,10 @@ export const DashboardPage: React.FC = () => {
               footerLeft={`${row.transaction_count} ${row.transaction_count === 1 ? "tx" : "txs"}`}
               footerRight="vs 6-mo avg"
               onClick={() => {
-                const q = row.category_name.includes(" ")
-                  ? `category:"${row.category_name}"`
-                  : `category:${row.category_name}`;
-                navigateToTransactions(q, "all");
+                const targetMonth = cashFlow?.month ?? currentMonth;
+                const safe = row.category_name.replace(/"/g, "");
+                const catTok = safe.includes(" ") ? `category:"${safe}"` : `category:${safe}`;
+                navigateToTransactions(`month:${targetMonth} -is:transfer is:outflow ${catTok}`, "all");
               }}
             />
           );
@@ -722,12 +788,15 @@ export const DashboardPage: React.FC = () => {
       <BoardColumn
         icon="trending-up"
         title="Income & Savings"
-        count={(cashFlow?.income_sources?.length ?? 0) + (cashFlow ? 1 : 0)}
-        addLabel="Log transaction"
-        onAdd={() => setNewTxModalOpen(true)}
+        count={
+          (cashFlow?.income_sources?.length ?? 0) +
+          (cashFlow && (cashFlow.income_cents > 0 || cashFlow.expenses_cents > 0) ? 1 : 0)
+        }
+        addLabel={isWritable ? "Log transaction" : undefined}
+        onAdd={isWritable ? () => setNewTxModalOpen(true) : undefined}
         emptyText="No income recorded this month."
       >
-        {cashFlow && (
+        {cashFlow && (cashFlow.income_cents > 0 || cashFlow.expenses_cents > 0) && (
           <FinanceCard
             categoryLabel="Net Savings"
             categoryIcon="piggy-bank"
@@ -786,11 +855,22 @@ export const DashboardPage: React.FC = () => {
       <div className="workspace-toolbar" role="region" aria-label="Dashboard workspace views">
         <div className="workspace-toolbar-left">
           <span className="workspace-toolbar-title">Household finances</span>
-          <div className="workspace-tabs" role="tablist" aria-label="Dashboard view mode">
+          <div
+            className="workspace-tabs"
+            role="tablist"
+            aria-label="Dashboard view mode"
+            onKeyDown={(e) => {
+              if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+                e.preventDefault();
+                setActiveTab((cur) => (cur === "overview" ? "board" : "overview"));
+              }
+            }}
+          >
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === "overview"}
+              tabIndex={activeTab === "overview" ? 0 : -1}
               className={`workspace-tab-btn ${activeTab === "overview" ? "active" : ""}`}
               onClick={() => setActiveTab("overview")}
             >
@@ -801,6 +881,7 @@ export const DashboardPage: React.FC = () => {
               type="button"
               role="tab"
               aria-selected={activeTab === "board"}
+              tabIndex={activeTab === "board" ? 0 : -1}
               className={`workspace-tab-btn ${activeTab === "board" ? "active" : ""}`}
               onClick={() => setActiveTab("board")}
             >
@@ -810,11 +891,11 @@ export const DashboardPage: React.FC = () => {
           </div>
           <button
             type="button"
-            className="workspace-tab-btn"
+            className="btn btn-sm btn-ghost"
             onClick={() => navigateToTransactions("", "all")}
           >
-            <Icon name="list" size={14} />
-            <span>Ledger</span>
+            <Icon name="list" size={13} />
+            <span>Open Ledger →</span>
           </button>
         </div>
 
@@ -830,14 +911,19 @@ export const DashboardPage: React.FC = () => {
               <span>Connection needs attention</span>
             </button>
           )}
-          <span className="btn btn-sm" style={{ cursor: "default" }}>
+          <span className="static-period-pill">
             <Icon name="calendar" size={13} />
             <span className="tabular-nums">{formatYearMonth(cashFlow?.month ?? currentMonth, "short")}</span>
           </span>
           {connections.length > 0 && (
-            <button type="button" className="btn btn-sm" onClick={() => void simulateSync()}>
-              <Icon name="refresh" size={12} />
-              <span>Sync</span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={syncing}
+              onClick={() => void handleSyncAll()}
+            >
+              <Icon name="refresh" size={12} className={syncing ? "icon-spin" : undefined} />
+              <span>{syncing ? "Syncing…" : "Sync"}</span>
             </button>
           )}
         </div>
@@ -1006,7 +1092,12 @@ export const DashboardPage: React.FC = () => {
           </div>
 
           <div className="onboarding-grid onboarding-grid-3">
-            <button type="button" className="onboarding-tile featured" onClick={openConnectionModal}>
+            <button
+              type="button"
+              className="onboarding-tile featured"
+              disabled={!isWritable}
+              onClick={openConnectionModal}
+            >
               <span className="empty-state-icon" style={{ background: "var(--green-soft)", color: "var(--green)" }}>
                 <Icon name="accounts" size={16} />
               </span>
@@ -1034,7 +1125,12 @@ export const DashboardPage: React.FC = () => {
               </div>
             </button>
 
-            <button type="button" className="onboarding-tile" onClick={openManualAccountModal}>
+            <button
+              type="button"
+              className="onboarding-tile"
+              disabled={!isWritable}
+              onClick={openManualAccountModal}
+            >
               <span className="empty-state-icon">
                 <Icon name="plus" size={16} />
               </span>

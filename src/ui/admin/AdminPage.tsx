@@ -9,19 +9,21 @@ import { useApp } from "../../state/AppContext";
 import { Icon } from "../shared/Icon";
 
 export const AdminPage: React.FC = () => {
-  const { currentUser, pushToast } = useApp();
+  const { currentUser, pushToast, setRoute } = useApp();
   const isSuperadmin = currentUser?.platform_role === "superadmin";
 
   const [waitlist, setWaitlist] = useState<AdminWaitlistEntry[]>([]);
   const [invites, setInvites] = useState<AdminPlatformInvite[]>([]);
   const [households, setHouseholds] = useState<AdminHouseholdOverview[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteTrialDays, setInviteTrialDays] = useState("14");
   const [inviteComped, setInviteComped] = useState(false);
   const [inviteNote, setInviteNote] = useState("");
   const [lastInviteMessage, setLastInviteMessage] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [confirmActionKey, setConfirmActionKey] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
     if (!isSuperadmin) {
@@ -29,6 +31,7 @@ export const AdminPage: React.FC = () => {
       return;
     }
     setLoading(true);
+    setLoadError(null);
     try {
       const [wl, inv, hh] = await Promise.all([
         api.getAdminWaitlist(),
@@ -39,7 +42,9 @@ export const AdminPage: React.FC = () => {
       setInvites(inv);
       setHouseholds(hh);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Failed to load admin console");
+      const msg = err instanceof Error ? err.message : "Failed to load admin console";
+      setLoadError(msg);
+      pushToast(msg);
     } finally {
       setLoading(false);
     }
@@ -53,17 +58,22 @@ export const AdminPage: React.FC = () => {
     return (
       <div className="card" style={{ padding: 24 }}>
         <h2 className="card-title">Superadmin Access Required</h2>
-        <p style={{ color: "var(--text-muted)", fontSize: 13, marginTop: 8 }}>
+        <p style={{ color: "var(--text-muted)", fontSize: 13, marginTop: 8, marginBottom: 14 }}>
           Only platform superadmins can manage invite-only access and household trials.
         </p>
+        <button type="button" className="btn btn-sm btn-primary" onClick={() => setRoute("dashboard")}>
+          Back to Dashboard
+        </button>
       </div>
     );
   }
 
+  const isBusy = busyKey !== null;
+
   const handleCreateInvite = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!inviteEmail.trim()) return;
-    setBusy(true);
+    if (!inviteEmail.trim() || isBusy) return;
+    setBusyKey("create-invite");
     try {
       const res = await api.createAdminInvite({
         email: inviteEmail.trim(),
@@ -74,17 +84,19 @@ export const AdminPage: React.FC = () => {
       setLastInviteMessage(res.invite_message);
       setInviteEmail("");
       setInviteNote("");
+      setInviteTrialDays("14");
+      setInviteComped(false);
       pushToast(`Whitelisted ${res.invite.email}`);
       await loadAll();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to create invite");
     } finally {
-      setBusy(false);
+      setBusyKey(null);
     }
   };
 
   const handleApproveWaitlist = async (id: string) => {
-    setBusy(true);
+    setBusyKey(`approve:${id}`);
     try {
       const res = await api.approveAdminWaitlist(id);
       setLastInviteMessage(res.invite_message);
@@ -93,38 +105,40 @@ export const AdminPage: React.FC = () => {
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to approve waitlist entry");
     } finally {
-      setBusy(false);
+      setBusyKey(null);
     }
   };
 
   const handleDismissWaitlist = async (id: string) => {
-    setBusy(true);
+    setBusyKey(`dismiss:${id}`);
     try {
       await api.dismissAdminWaitlist(id);
+      setConfirmActionKey(null);
       pushToast("Waitlist request dismissed");
       await loadAll();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to dismiss waitlist entry");
     } finally {
-      setBusy(false);
+      setBusyKey(null);
     }
   };
 
   const handleRevokeInvite = async (id: string) => {
-    setBusy(true);
+    setBusyKey(`revoke:${id}`);
     try {
       await api.revokeAdminInvite(id);
+      setConfirmActionKey(null);
       pushToast("Invite revoked");
       await loadAll();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to revoke invite");
     } finally {
-      setBusy(false);
+      setBusyKey(null);
     }
   };
 
   const handleExtendTrial = async (id: string, days: number) => {
-    setBusy(true);
+    setBusyKey(`extend:${id}`);
     try {
       await api.extendHouseholdTrial(id, days);
       pushToast(`Extended trial by ${days} days`);
@@ -132,28 +146,28 @@ export const AdminPage: React.FC = () => {
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to extend trial");
     } finally {
-      setBusy(false);
+      setBusyKey(null);
     }
   };
 
   const handleToggleComped = async (id: string, nextComped: boolean) => {
-    setBusy(true);
+    setBusyKey(`comp:${id}`);
     try {
       await api.setHouseholdComped(id, nextComped);
+      setConfirmActionKey(null);
       pushToast(nextComped ? "Household marked lifetime comped" : "Household switched to trial");
       await loadAll();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to update comped status");
     } finally {
-      setBusy(false);
+      setBusyKey(null);
     }
   };
 
-  const handleCopyInvite = async () => {
-    if (!lastInviteMessage) return;
+  const handleCopyText = async (text: string, label = "Invite message copied") => {
     try {
-      await navigator.clipboard.writeText(lastInviteMessage);
-      pushToast("Invite message copied");
+      await navigator.clipboard.writeText(text);
+      pushToast(label);
     } catch {
       pushToast("Select and copy the invite message manually");
     }
@@ -161,6 +175,19 @@ export const AdminPage: React.FC = () => {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      {loadError && (
+        <div
+          className="auth-alert"
+          role="alert"
+          style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}
+        >
+          <span>{loadError}</span>
+          <button type="button" className="btn btn-sm" onClick={() => void loadAll()}>
+            Retry
+          </button>
+        </div>
+      )}
+
       {lastInviteMessage && (
         <div className="card" role="status" style={{ padding: 14, borderColor: "var(--green)" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
@@ -168,9 +195,23 @@ export const AdminPage: React.FC = () => {
               <div className="section-label">Copyable Invite Message</div>
               <div style={{ fontSize: 13, marginTop: 4 }}>{lastInviteMessage}</div>
             </div>
-            <button type="button" className="btn btn-sm btn-primary" onClick={() => void handleCopyInvite()}>
-              Copy
-            </button>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => void handleCopyText(lastInviteMessage)}
+              >
+                Copy
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => setLastInviteMessage(null)}
+                aria-label="Dismiss invite message"
+              >
+                <Icon name="x" size={12} />
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -228,8 +269,8 @@ export const AdminPage: React.FC = () => {
             />
             Comped (Lifetime Free)
           </label>
-          <button type="submit" className="btn btn-primary" disabled={busy}>
-            Add to Whitelist
+          <button type="submit" className="btn btn-primary" disabled={isBusy || !inviteEmail.trim()}>
+            {busyKey === "create-invite" ? "Adding..." : "Add to Whitelist"}
           </button>
         </form>
       </div>
@@ -244,52 +285,76 @@ export const AdminPage: React.FC = () => {
           <div style={{ color: "var(--text-muted)", fontSize: 13 }}>No waitlist requests yet.</div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {waitlist.map((entry) => (
-              <div
-                key={entry.id}
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: 12,
-                  padding: "8px 10px",
-                  borderRadius: 8,
-                  background: "var(--surface-2)",
-                }}
-              >
-                <div>
-                  <div style={{ fontWeight: 600, fontSize: 13 }}>
-                    {entry.email} {entry.name ? `· ${entry.name}` : ""}
+            {waitlist.map((entry) => {
+              const dismissConfirmKey = `dismiss:${entry.id}`;
+              return (
+                <div
+                  key={entry.id}
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 12,
+                    padding: "8px 10px",
+                    borderRadius: 8,
+                    background: "var(--surface-2)",
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: 13 }}>
+                      {entry.email} {entry.name ? `· ${entry.name}` : ""}
+                    </div>
+                    {entry.note && (
+                      <div style={{ fontSize: 12, color: "var(--text-muted)" }}>{entry.note}</div>
+                    )}
                   </div>
-                  {entry.note && (
-                    <div style={{ fontSize: 12, color: "var(--text-muted)" }}>{entry.note}</div>
-                  )}
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <span className="badge">{entry.status}</span>
+                    {entry.status === "pending" && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          disabled={isBusy}
+                          onClick={() => void handleApproveWaitlist(entry.id)}
+                        >
+                          {busyKey === `approve:${entry.id}` ? "Approving..." : "Approve"}
+                        </button>
+                        {confirmActionKey === dismissConfirmKey ? (
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-danger"
+                              disabled={isBusy}
+                              onClick={() => void handleDismissWaitlist(entry.id)}
+                            >
+                              {busyKey === dismissConfirmKey ? "Dismissing..." : "Confirm Dismiss"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              disabled={isBusy}
+                              onClick={() => setConfirmActionKey(null)}
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            disabled={isBusy}
+                            onClick={() => setConfirmActionKey(dismissConfirmKey)}
+                          >
+                            Dismiss
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
                 </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <span className="badge">{entry.status}</span>
-                  {entry.status === "pending" && (
-                    <>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary"
-                        disabled={busy}
-                        onClick={() => void handleApproveWaitlist(entry.id)}
-                      >
-                        Approve
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-ghost"
-                        disabled={busy}
-                        onClick={() => void handleDismissWaitlist(entry.id)}
-                      >
-                        Dismiss
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
@@ -298,45 +363,82 @@ export const AdminPage: React.FC = () => {
         <h2 className="card-title" style={{ marginBottom: 12 }}>
           Allowlist Invites ({invites.length})
         </h2>
-        {invites.length === 0 ? (
+        {loading ? (
+          <div style={{ color: "var(--text-muted)", fontSize: 13 }}>Loading allowlist invites...</div>
+        ) : invites.length === 0 ? (
           <div style={{ color: "var(--text-muted)", fontSize: 13 }}>No allowlist invites yet.</div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {invites.map((inv) => (
-              <div
-                key={inv.id}
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: 12,
-                  padding: "8px 10px",
-                  borderRadius: 8,
-                  background: "var(--surface-2)",
-                }}
-              >
-                <div>
-                  <div style={{ fontWeight: 600, fontSize: 13 }}>{inv.email}</div>
-                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                    {inv.comped ? "Comped (Lifetime)" : `${inv.trial_days}-day trial`}
-                    {inv.note ? ` · ${inv.note}` : ""}
+            {invites.map((inv) => {
+              const revokeConfirmKey = `revoke:${inv.id}`;
+              const inviteBlurb = `You're invited to Hearth Money! Sign in with Google (${inv.email}) at ${typeof window !== "undefined" ? window.location.origin : "https://hearthmoney.app"} to create your household.`;
+              return (
+                <div
+                  key={inv.id}
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 12,
+                    padding: "8px 10px",
+                    borderRadius: 8,
+                    background: "var(--surface-2)",
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: 13 }}>{inv.email}</div>
+                    <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                      {inv.comped ? "Comped (Lifetime)" : `${inv.trial_days}-day trial`}
+                      {inv.note ? ` · ${inv.note}` : ""}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <span className="badge">{inv.status}</span>
+                    {inv.status === "pending" && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={isBusy}
+                          onClick={() => void handleCopyText(inviteBlurb, `Copied invite for ${inv.email}`)}
+                        >
+                          Copy Invite
+                        </button>
+                        {confirmActionKey === revokeConfirmKey ? (
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-danger"
+                              disabled={isBusy}
+                              onClick={() => void handleRevokeInvite(inv.id)}
+                            >
+                              {busyKey === revokeConfirmKey ? "Revoking..." : "Confirm Revoke"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              disabled={isBusy}
+                              onClick={() => setConfirmActionKey(null)}
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            disabled={isBusy}
+                            onClick={() => setConfirmActionKey(revokeConfirmKey)}
+                          >
+                            Revoke
+                          </button>
+                        )}
+                      </>
+                    )}
                   </div>
                 </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <span className="badge">{inv.status}</span>
-                  {inv.status === "pending" && (
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost"
-                      disabled={busy}
-                      onClick={() => void handleRevokeInvite(inv.id)}
-                    >
-                      Revoke
-                    </button>
-                  )}
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
@@ -345,12 +447,15 @@ export const AdminPage: React.FC = () => {
         <h2 className="card-title" style={{ marginBottom: 12 }}>
           Households ({households.length})
         </h2>
-        {households.length === 0 ? (
+        {loading ? (
+          <div style={{ color: "var(--text-muted)", fontSize: 13 }}>Loading households...</div>
+        ) : households.length === 0 ? (
           <div style={{ color: "var(--text-muted)", fontSize: 13 }}>No households created yet.</div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             {households.map((item) => {
               const isComped = item.household.subscription_status === "comped";
+              const compConfirmKey = `comp:${item.household.id}`;
               return (
                 <div
                   key={item.household.id}
@@ -382,19 +487,45 @@ export const AdminPage: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-sm"
-                      disabled={busy}
+                      disabled={isBusy || isComped}
+                      title={isComped ? "Lifetime comped households do not use trials" : undefined}
                       onClick={() => void handleExtendTrial(item.household.id, 14)}
                     >
-                      +14d Trial
+                      {busyKey === `extend:${item.household.id}` ? "Extending..." : "+14d Trial"}
                     </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost"
-                      disabled={busy}
-                      onClick={() => void handleToggleComped(item.household.id, !isComped)}
-                    >
-                      {isComped ? "Remove Comp" : "Mark Comped"}
-                    </button>
+                    {confirmActionKey === compConfirmKey ? (
+                      <>
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${isComped ? "btn-danger" : "btn-primary"}`}
+                          disabled={isBusy}
+                          onClick={() => void handleToggleComped(item.household.id, !isComped)}
+                        >
+                          {busyKey === compConfirmKey
+                            ? "Updating..."
+                            : isComped
+                              ? "Confirm Remove Comp"
+                              : "Confirm Mark Comped"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          disabled={isBusy}
+                          onClick={() => setConfirmActionKey(null)}
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        disabled={isBusy}
+                        onClick={() => setConfirmActionKey(compConfirmKey)}
+                      >
+                        {isComped ? "Remove Comp" : "Mark Comped"}
+                      </button>
+                    )}
                   </div>
                 </div>
               );

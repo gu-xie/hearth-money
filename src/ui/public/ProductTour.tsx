@@ -26,15 +26,39 @@ const examples = [
   },
 ] as const;
 
-export function ProductTour({ children }: { children: React.ReactNode }) {
+export function ProductTour({
+  children,
+  onTryDemo,
+}: {
+  children: React.ReactNode;
+  onTryDemo?: () => void;
+}) {
   const [index, setIndex] = useState(0);
   const example = examples[index - 1];
   return (
     <section id="tour" className="portfolio" data-theme="dark" aria-label="Sample household">
-      <div className="tour-nav" role="group" aria-label="Explore features">
+      <div
+        className="tour-nav"
+        role="group"
+        aria-label="Explore features"
+        onKeyDown={(e) => {
+          if (e.key === "ArrowRight") {
+            e.preventDefault();
+            setIndex((i) => (i + 1) % views.length);
+          } else if (e.key === "ArrowLeft") {
+            e.preventDefault();
+            setIndex((i) => (i - 1 + views.length) % views.length);
+          }
+        }}
+      >
         <i style={{ transform: `translateX(${index * 100}%)` }} />
         {views.map(([label, icon], i) => (
-          <button key={label} aria-pressed={index === i} onClick={() => setIndex(i)}>
+          <button
+            key={label}
+            type="button"
+            aria-pressed={index === i}
+            onClick={() => setIndex(i)}
+          >
             <Icon name={icon} size={18} />{label}
           </button>
         ))}
@@ -56,9 +80,16 @@ export function ProductTour({ children }: { children: React.ReactNode }) {
       </div>
       <div className="tour-footer">
         <span aria-live="polite">0{index + 1} / 04 · Sample data</span>
-        <button onClick={() => setIndex((index + 1) % views.length)}>
-          {views[(index + 1) % views.length][0]} <span aria-hidden="true">→</span>
-        </button>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+          {onTryDemo && (
+            <button type="button" onClick={onTryDemo}>
+              Try live demo
+            </button>
+          )}
+          <button type="button" onClick={() => setIndex((index + 1) % views.length)}>
+            {views[(index + 1) % views.length][0]} <span aria-hidden="true">→</span>
+          </button>
+        </div>
       </div>
     </section>
   );
