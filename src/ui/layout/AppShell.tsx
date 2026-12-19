@@ -46,7 +46,7 @@ const ROUTE_TITLES: Record<RouteId, { title: string; subtitle: string; flush?: b
   rules: { title: "Rules Engine", subtitle: "Deterministic rules run first with live dry-run preview" },
   reports: { title: "Reports & Trends", subtitle: "Custom household analytics & top merchants" },
   recurring: { title: "Recurring Bills", subtitle: "Predicted schedule & price-hike alerts" },
-  import: { title: "Import & Monarch Migration", subtitle: "CSV, OFX/QFX & Monarch Money with deduplication" },
+  import: { title: "Import & Monarch", subtitle: "Bring in transactions and balance history" },
   settings: { title: "Settings", subtitle: "Privacy, AI, Vault & Household" },
   vault: { title: "Privacy Vault", subtitle: "Local encrypted SQLCipher sync & pairing" },
   admin: { title: "Superadmin Console", subtitle: "Invite-only allowlist, waitlist approvals & household trials" },

@@ -150,13 +150,14 @@ function formatRangeSpan(startYm: string, endYm: string): string {
 }
 
 export const ReportsPage: React.FC = () => {
-  const { refreshTick, triggerRefresh, pushToast, navigateToTransactions, isWritable } = useApp();
+  const { refreshTick, triggerRefresh, pushToast, navigateToTransactions, isWritable, pendingNetWorthHistory } = useApp();
   const blurred = usePrivacyBlurOptional();
   const nwLayout = useChartLayout();
   const ieLayout = useChartLayout();
 
-  const [activeTab, setActiveTab] = useState<ReportTab>("cash-flow");
-  const [rangePreset, setRangePreset] = useState<RangePreset>("12M");
+  const [activeTab, setActiveTab] = useState<ReportTab>(() => pendingNetWorthHistory.current ? "net-worth" : "cash-flow");
+  const [rangePreset, setRangePreset] = useState<RangePreset>(() => pendingNetWorthHistory.current ? "ALL" : "12M");
+  useEffect(() => { pendingNetWorthHistory.current = false; }, [pendingNetWorthHistory]);
   const [selectedMonth, setSelectedMonth] = useState<string>(() => getCurrentYearMonth());
   const [customStart, setCustomStart] = useState<string>(() => shiftYearMonth(getCurrentYearMonth(), -5));
   const [customEnd, setCustomEnd] = useState<string>(() => getCurrentYearMonth());
@@ -180,7 +181,7 @@ export const ReportsPage: React.FC = () => {
     () => getCached<Category[]>(CACHE_KEYS.categories) ?? [],
   );
   const [netWorth, setNetWorth] = useState<NetWorthPoint[]>(
-    () => getCached<NetWorthPoint[]>(CACHE_KEYS.netWorth(24)) ?? [],
+    () => getCached<NetWorthPoint[]>(CACHE_KEYS.netWorth("all")) ?? [],
   );
   const [savedReports, setSavedReports] = useState<SavedReport[]>(
     () => getCached<SavedReport[]>(CACHE_KEYS.savedReports) ?? [],
@@ -194,13 +195,13 @@ export const ReportsPage: React.FC = () => {
         const [txs, cats, nw, reps] = await Promise.all([
           api.getTransactions(),
           api.getCategories(),
-          api.getNetWorth(24),
+          api.getNetWorth("all"),
           api.getSavedReports(),
         ]);
         if (!cancelled) {
           setCached(CACHE_KEYS.transactions("all", ""), txs);
           setCached(CACHE_KEYS.categories, cats);
-          setCached(CACHE_KEYS.netWorth(24), nw);
+          setCached(CACHE_KEYS.netWorth("all"), nw);
           setCached(CACHE_KEYS.savedReports, reps);
           setTransactions(txs);
           setCategories(cats);
@@ -270,7 +271,9 @@ export const ReportsPage: React.FC = () => {
       });
   }, [cleanTxs]);
 
-  const availableMonths = useMemo(() => monthlyHistory.map((m) => m.month), [monthlyHistory]);
+  const availableMonths = useMemo(() => activeTab === "net-worth" && netWorth.length
+    ? netWorth.map((p) => p.date.slice(0, 7))
+    : monthlyHistory.map((m) => m.month), [activeTab, monthlyHistory, netWorth]);
   const latestDataMonth = availableMonths[availableMonths.length - 1] ?? getCurrentYearMonth();
   const earliestDataMonth = availableMonths[0] ?? latestDataMonth;
 
@@ -1180,8 +1183,8 @@ export const ReportsPage: React.FC = () => {
             const isLast = i === visibleNetWorth.length - 1;
             const monthShort =
               formatYearMonth(pt.date.slice(0, 7), "short").split(" ")[0] ?? pt.date.slice(5, 7);
-            const showLabel =
-              visibleNetWorth.length <= 12 || i % 2 === 0 || isLast || isHovered;
+            const stride = Math.max(1, Math.ceil(visibleNetWorth.length / Math.max(2, Math.floor(plotW / 56))));
+            const showLabel = isLast || isHovered || (i % stride === 0 && visibleNetWorth.length - 1 - i >= stride);
             return (
               <g
                 key={pt.date}
@@ -1244,7 +1247,7 @@ export const ReportsPage: React.FC = () => {
                     }
                     fontWeight={isLast || isHovered ? "600" : "400"}
                   >
-                    {monthShort}
+                    {visibleNetWorth.length > 12 ? pt.date.slice(0, 7) : monthShort}
                   </text>
                 )}
               </g>

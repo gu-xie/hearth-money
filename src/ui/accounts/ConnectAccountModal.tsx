@@ -19,6 +19,7 @@ import {
   type PlaidLinkHandler,
   type PopularInstitution,
 } from "../../utils/plaidLink";
+import { looksLikeMonarch, readFile } from "../import/files";
 import { Icon } from "../shared/Icon";
 
 type ModalStep =
@@ -106,6 +107,7 @@ export interface ConnectAccountModalProps {
   initialStep?: "picker" | "simplefin";
   replaceConnectionId?: string;
   initialLabel?: string;
+  onMonarchFiles?: (files: File[]) => void;
 }
 
 export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
@@ -116,8 +118,9 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
   initialStep = "picker",
   replaceConnectionId,
   initialLabel,
+  onMonarchFiles,
 }) => {
-  const { edition, demoMode, setRoute, pushToast } = useApp();
+  const { edition, demoMode, setRoute, pushToast, pendingMonarchFiles, isWritable } = useApp();
 
   const [step, setStep] = useState<ModalStep>(initialStep);
   const [searchQuery, setSearchQuery] = useState("");
@@ -532,24 +535,36 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
     }
   };
 
-  const handleInlineImportFile = useCallback(async (file: File) => {
+  const openMonarch = useCallback((files: File[]) => {
+    handleClose();
+    if (onMonarchFiles) {
+      onMonarchFiles(files);
+    } else {
+      pendingMonarchFiles.current = files;
+      setRoute("import");
+    }
+  }, [handleClose, onMonarchFiles, pendingMonarchFiles, setRoute]);
+
+  const handleInlineImportFile = useCallback(async (files: File[]) => {
+    const file = files[0];
+    if (!file) return;
+    if (files.length > 1) {
+      openMonarch(files);
+      return;
+    }
     const seq = ++importRequestSeqRef.current;
     setError(null);
     setImportPreview(null);
     setImportBusy(true);
     setImportFileName(file.name);
     try {
-      const text =
-        typeof file.text === "function"
-          ? await file.text()
-          : await new Promise<string>((resolve, reject) => {
-              const reader = new FileReader();
-              reader.onload = () => resolve(String(reader.result ?? ""));
-              reader.onerror = () => reject(new Error("Could not read file"));
-              reader.readAsText(file);
-            });
+      const text = await readFile(file);
       if (seq !== importRequestSeqRef.current) return;
       const lower = file.name.toLowerCase();
+      if (lower.endsWith(".csv") && looksLikeMonarch(text)) {
+        openMonarch(files);
+        return;
+      }
       const format: ImportPreviewResponse["format"] =
         lower.endsWith(".qfx")
           ? "qfx"
@@ -557,9 +572,7 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
             ? "ofx"
             : lower.endsWith(".qif")
               ? "qif"
-              : text.includes("Original Statement") && text.includes("Category")
-                ? "monarch_csv"
-                : "csv";
+              : "csv";
       const preview = await api.previewImport(text, format);
       if (seq !== importRequestSeqRef.current) return;
       setImportPreview(preview);
@@ -573,10 +586,10 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
         setImportBusy(false);
       }
     }
-  }, []);
+  }, [openMonarch]);
 
   const handleCommitInlineImport = async () => {
-    if (!importPreview) return;
+    if (!importPreview || !isWritable || importBusy) return;
     setError(null);
     setImportBusy(true);
     setStep("linking");
@@ -894,7 +907,7 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
                 </span>
               </div>
               <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 5, textAlign: "left", lineHeight: 1.45 }}>
-                Drop a Monarch Money export, bank CSV, or OFX/QFX statement right here to populate your history in seconds.
+                Match Monarch transactions and balances to your accounts, or import a bank statement.
               </div>
             </button>
 
@@ -956,13 +969,14 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <input
               ref={importFileInputRef}
+              multiple
               type="file"
               accept=".csv,.ofx,.qfx,.qif"
               style={{ display: "none" }}
               onChange={(e) => {
-                const file = e.target.files?.[0];
+                const files = Array.from(e.target.files ?? []);
                 e.currentTarget.value = "";
-                if (file) void handleInlineImportFile(file);
+                void handleInlineImportFile(files);
               }}
             />
             <div
@@ -981,8 +995,7 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
               onDrop={(e) => {
                 e.preventDefault();
                 setImportDragActive(false);
-                const file = e.dataTransfer.files?.[0];
-                if (file) void handleInlineImportFile(file);
+                void handleInlineImportFile(Array.from(e.dataTransfer.files));
               }}
               onClick={() => importFileInputRef.current?.click()}
               role="button"
@@ -1003,7 +1016,7 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
                     : "Drop a CSV, OFX, QFX, or Monarch export here"}
               </div>
               <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                or click to choose a file from your computer
+                Choose Monarch transactions and balances together, or one bank statement.
               </div>
             </div>
 
@@ -1037,12 +1050,9 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
-                onClick={() => {
-                  handleClose();
-                  setRoute("import");
-                }}
+                onClick={() => openMonarch([])}
               >
-                Open full Importer
+                Open Monarch guide
               </button>
               <div style={{ display: "flex", gap: 8 }}>
                 <button type="button" className="btn" onClick={handleClose}>
@@ -1051,7 +1061,7 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={!importPreview || importPreview.new_rows === 0 || importBusy}
+                  disabled={!isWritable || !importPreview || importPreview.new_rows === 0 || importBusy}
                   onClick={() => void handleCommitInlineImport()}
                 >
                   {importBusy
@@ -1448,10 +1458,10 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
                 className="btn btn-primary"
                 onClick={() => {
                   handleClose();
-                  setRoute("transactions");
+                  if (!onMonarchFiles) setRoute("transactions");
                 }}
               >
-                Review transactions in Inbox →
+                {onMonarchFiles ? "Return to import" : "Review transactions in Inbox →"}
               </button>
               <button
                 type="button"

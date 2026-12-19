@@ -41,6 +41,7 @@ export interface LedgerFilterState {
   notesFilter: "all" | "has_notes" | "no_notes";
   splitFilter: "all" | "only" | "exclude";
   showHidden: boolean;
+  monarchOnly: boolean;
 }
 
 export type FilterFacetId = "date" | "account" | "category" | "amount" | "status" | "tag";
@@ -76,6 +77,7 @@ export const EMPTY_LEDGER_FILTER_STATE: LedgerFilterState = {
   notesFilter: "all",
   splitFilter: "all",
   showHidden: false,
+  monarchOnly: false,
 };
 
 export function getTodayLocalIso(now = new Date()): string {
@@ -257,6 +259,8 @@ export function parseLedgerFilterQuery(raw: string): LedgerFilterState {
       state.splitFilter = "only";
     } else if (lower === "-is:split") {
       state.splitFilter = "exclude";
+    } else if (lower === "is:monarch") {
+      state.monarchOnly = true;
     } else if (lower === "is:hidden") {
       state.showHidden = true;
     } else if (lower.startsWith("is:")) {
@@ -297,6 +301,7 @@ export function serializeLedgerFilterState(state: LedgerFilterState): string {
 
   if (state.splitFilter === "only") parts.push("is:split");
   else if (state.splitFilter === "exclude") parts.push("-is:split");
+  if (state.monarchOnly) parts.push("is:monarch");
   if (state.showHidden) parts.push("is:hidden");
 
   const minClean = isValidFilterAmount(state.minAmount) ? stripDollarSign(state.minAmount) : "";
@@ -616,6 +621,14 @@ export function buildActiveFilterChips(state: LedgerFilterState, now = new Date(
     });
   }
 
+  if (state.monarchOnly) {
+    chips.push({
+      id: "status:monarch",
+      facet: "status",
+      label: "Monarch history",
+      remove: (s) => ({ ...s, monarchOnly: false }),
+    });
+  }
   if (state.showHidden) {
     chips.push({
       id: "status:hidden",

@@ -174,6 +174,9 @@ interface AppContextValue {
   manualAccountModalOpen: boolean;
   setManualAccountModalOpen: (open: boolean) => void;
   openManualAccountModal: () => void;
+  pendingMonarchFiles: React.MutableRefObject<File[] | null>;
+  pendingNetWorthHistory: React.MutableRefObject<boolean>;
+  pendingConnectionHealth: React.MutableRefObject<boolean>;
   connectionModalOpen: boolean;
   setConnectionModalOpen: (open: boolean) => void;
   openConnectionModal: () => void;
@@ -241,6 +244,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
   const [newTxModalOpen, setNewTxModalOpenState] = useState(false);
   const [askHearthOpen, setAskHearthOpen] = useState(false);
   const [manualAccountModalOpen, setManualAccountModalOpenState] = useState(false);
+  const pendingMonarchFiles = useRef<File[] | null>(null);
+  const pendingNetWorthHistory = useRef(false);
+  const pendingConnectionHealth = useRef(false);
   const [connectionModalOpen, setConnectionModalOpenState] = useState(false);
   const [sandboxStatus, setSandboxStatus] = useState<SandboxStatus | null>(null);
   const [sandboxBusy, setSandboxBusy] = useState(false);
@@ -1227,6 +1233,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
         manualAccountModalOpen,
         setManualAccountModalOpen,
         openManualAccountModal,
+        pendingMonarchFiles,
+        pendingNetWorthHistory,
+        pendingConnectionHealth,
         connectionModalOpen,
         setConnectionModalOpen,
         openConnectionModal,

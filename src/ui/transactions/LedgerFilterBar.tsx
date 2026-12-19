@@ -223,6 +223,7 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
     (parsed.transferMode !== "all" ? 1 : 0) +
     (parsed.notesFilter !== "all" ? 1 : 0) +
     (parsed.splitFilter !== "all" ? 1 : 0) +
+    (parsed.monarchOnly ? 1 : 0) +
     (parsed.showHidden ? 1 : 0);
   const tagCount = parsed.tags.length + parsed.excludeTags.length;
 
@@ -1050,6 +1051,7 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
                         transferMode: "all",
                         notesFilter: "all",
                         splitFilter: "all",
+                        monarchOnly: false,
                         showHidden: false,
                       }))
                     }
@@ -1178,6 +1180,14 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
                 </div>
               </div>
 
+              <label className="filter-check-row">
+                <input
+                  type="checkbox"
+                  checked={parsed.monarchOnly}
+                  onChange={(e) => updateState((s) => ({ ...s, monarchOnly: e.target.checked }))}
+                />
+                <span className="filter-check-name">Monarch history only</span>
+              </label>
               <label className="filter-check-row">
                 <input
                   type="checkbox"

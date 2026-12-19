@@ -1,3 +1,4 @@
+import type { MonarchInput, MonarchOptions, MonarchPreview, MonarchReceipt } from "./monarch";
 import { demoApi } from "../demo/demoApi";
 import { clearDataCache } from "../state/dataCache";
 import type {
@@ -139,10 +140,12 @@ async function parseErrorBody(res: Response): Promise<{ message: string; code?: 
 }
 
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const compressedPreview = path === "/import/monarch/preview" && typeof DecompressionStream !== "undefined";
   const res = await fetch(`${API_BASE}${path}`, {
     credentials: "include",
     headers: {
       "Content-Type": "application/json",
+      ...(compressedPreview ? { Accept: "application/gzip, application/json" } : {}),
       ...(init?.headers ?? {}),
     },
     ...init,
@@ -153,6 +156,9 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   }
   if (res.status === 204) {
     return undefined as T;
+  }
+  if (compressedPreview && res.body && res.headers.get("content-type") === "application/gzip") {
+    return new Response(res.body.pipeThrough(new DecompressionStream("gzip"))).json() as Promise<T>;
   }
   return (await res.json()) as T;
 }
@@ -282,9 +288,9 @@ export const api = {
       () => demoApi.deleteAccount(id),
     ),
 
-  getNetWorth: (months = 12): Promise<NetWorthPoint[]> =>
+  getNetWorth: (months: number | "all" = 12): Promise<NetWorthPoint[]> =>
     withFallback(
-      () => fetchJson<NetWorthPoint[]>(`/accounts/net-worth?months=${months}`),
+      () => fetchJson<NetWorthPoint[]>(months === "all" ? "/accounts/net-worth?all=true" : `/accounts/net-worth?months=${months}`),
       () => demoApi.getNetWorth(months),
     ),
 
@@ -696,6 +702,21 @@ export const api = {
     withFallback(
       () => fetchJson<{ local_only_mode: boolean }>("/privacy/local-only", { method: "PATCH", body: JSON.stringify({ local_only_mode: enabled }) }),
       () => demoApi.setLocalOnlyMode(enabled),
+    ),
+
+  getMonarchOptions: (): Promise<MonarchOptions> =>
+    withFallback(() => fetchJson<MonarchOptions>("/import/monarch"), () => demoApi.getMonarchOptions()),
+
+  previewMonarch: (input: MonarchInput, signal?: AbortSignal): Promise<MonarchPreview> =>
+    withFallback(
+      () => fetchJson<MonarchPreview>("/import/monarch/preview", { method: "POST", body: JSON.stringify(input), signal }),
+      () => demoApi.previewMonarch(input),
+    ),
+
+  commitMonarch: (input: MonarchInput, revision: string): Promise<MonarchReceipt> =>
+    withFallback(
+      () => fetchJson<MonarchReceipt>("/import/monarch/commit", { method: "POST", body: JSON.stringify({ input, revision }) }),
+      () => demoApi.commitMonarch(input, revision),
     ),
 
   previewImport: (content: string, format: ImportPreviewResponse["format"] = "monarch_csv"): Promise<ImportPreviewResponse> =>

@@ -82,6 +82,7 @@ export const AccountsPage: React.FC = () => {
     privacyBlur,
     accountBucketFilter,
     setAccountBucketFilter,
+    pendingConnectionHealth,
     isWritable,
   } = useApp();
 
@@ -99,6 +100,14 @@ export const AccountsPage: React.FC = () => {
   const [syncSettings, setSyncSettings] = useState<SyncSettings | null>(null);
   const [savingSyncSettings, setSavingSyncSettings] = useState(false);
   const oauthResumedRef = useRef(false);
+  const healthPanel = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!pendingConnectionHealth.current || !healthPanel.current || (!accounts.length && !syncSettings)) return;
+    pendingConnectionHealth.current = false;
+    healthPanel.current.focus({ preventScroll: true });
+    healthPanel.current.scrollIntoView?.({ block: "start" });
+  }, [accounts.length, pendingConnectionHealth, syncSettings]);
 
   // Add Manual Account Modal state
   const [acctName, setAcctName] = useState("");
@@ -876,7 +885,7 @@ export const AccountsPage: React.FC = () => {
       </div>
 
       {/* Connection Health Dashboard */}
-      <div className="card">
+      <div className="card" ref={healthPanel} role="region" aria-label="Connection health" tabIndex={-1} style={{ scrollMarginTop: 16 }}>
         <div className="card-header">
           <div>
             <h2 className="card-title">Connection Health Dashboard</h2>
