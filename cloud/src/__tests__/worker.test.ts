@@ -224,4 +224,20 @@ describe("Database connection resolution & control-plane schema", () => {
     expect(sql).toContain("idx_vaults_primary_active");
     expect(sql).toContain("WHERE is_primary = TRUE AND revoked_at IS NULL");
   });
+
+  it("configures the production Hyperdrive binding in wrangler.jsonc", () => {
+    const raw = fs.readFileSync(path.join(cloudRoot, "wrangler.jsonc"), "utf8");
+    const jsonText = raw.replace(/^\s*\/\/.*$/gm, "");
+    const config = JSON.parse(jsonText) as {
+      env?: {
+        production?: {
+          hyperdrive?: Array<{ binding?: string; id?: string }>;
+        };
+      };
+    };
+    const hyperdrive = config.env?.production?.hyperdrive ?? [];
+    const binding = hyperdrive.find((entry) => entry.binding === "HYPERDRIVE");
+    expect(binding).toBeDefined();
+    expect(binding?.id).toMatch(/^[a-f0-9]{32}$/);
+  });
 });
