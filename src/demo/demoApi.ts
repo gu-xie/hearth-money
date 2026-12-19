@@ -1446,7 +1446,7 @@ function parseSearchQuery(txs: Transaction[], query: string): Transaction[] {
         if (c !== null) maxCents = c;
       } else if (rest.startsWith("<")) {
         const c = parseDollarsToCentsDemo(rest.slice(1));
-        if (c !== null) maxCents = Math.max(0, c - 1);
+        if (c !== null) maxCents = c - 1;
       } else {
         const c = parseDollarsToCentsDemo(rest);
         if (c !== null) {
@@ -1521,6 +1521,8 @@ function parseSearchQuery(txs: Transaction[], query: string): Transaction[] {
       direction = 1;
     } else if (lower === "is:outflow" || lower === "is:expense") {
       direction = -1;
+    } else if (lower.startsWith("is:")) {
+      // Ignore unrecognized is:* modifiers to match Rust server behavior.
     } else {
       textTerms.push(lower);
     }

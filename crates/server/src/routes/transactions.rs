@@ -109,13 +109,21 @@ fn parse_search_query(raw: &str) -> ParsedSearch {
         let lower = token.to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix("amount:") {
             if let Some(v) = rest.strip_prefix(">=") {
-                parsed.amount_min_abs_cents = parse_dollars_to_cents(v);
+                if let Some(c) = parse_dollars_to_cents(v) {
+                    parsed.amount_min_abs_cents = Some(c);
+                }
             } else if let Some(v) = rest.strip_prefix('>') {
-                parsed.amount_min_abs_cents = parse_dollars_to_cents(v).map(|c| c + 1);
+                if let Some(c) = parse_dollars_to_cents(v) {
+                    parsed.amount_min_abs_cents = Some(c + 1);
+                }
             } else if let Some(v) = rest.strip_prefix("<=") {
-                parsed.amount_max_abs_cents = parse_dollars_to_cents(v);
+                if let Some(c) = parse_dollars_to_cents(v) {
+                    parsed.amount_max_abs_cents = Some(c);
+                }
             } else if let Some(v) = rest.strip_prefix('<') {
-                parsed.amount_max_abs_cents = parse_dollars_to_cents(v).map(|c| c.saturating_sub(1));
+                if let Some(c) = parse_dollars_to_cents(v) {
+                    parsed.amount_max_abs_cents = Some(c - 1);
+                }
             } else if let Some(c) = parse_dollars_to_cents(rest) {
                 parsed.amount_min_abs_cents = Some(c);
                 parsed.amount_max_abs_cents = Some(c);
@@ -260,10 +268,15 @@ async fn list_transactions(
         params.push(fts_query.into());
     }
 
-    if q.unreviewed_only == Some(true) || parsed.is_unreviewed == Some(true) {
+    if q.unreviewed_only == Some(true) {
         sql.push_str(" AND t.is_reviewed = 0");
-    } else if parsed.is_unreviewed == Some(false) {
-        sql.push_str(" AND t.is_reviewed = 1");
+    }
+    if let Some(unrev) = parsed.is_unreviewed {
+        sql.push_str(if unrev {
+            " AND t.is_reviewed = 0"
+        } else {
+            " AND t.is_reviewed = 1"
+        });
     }
 
     if let Some(pending) = parsed.is_pending {
@@ -337,9 +350,9 @@ async fn list_transactions(
 
     if let Some(has_notes) = parsed.has_notes {
         if has_notes {
-            sql.push_str(" AND TRIM(t.notes) != ''");
+            sql.push_str(" AND TRIM(t.notes, ' ' || char(9) || char(10) || char(13)) != ''");
         } else {
-            sql.push_str(" AND TRIM(t.notes) = ''");
+            sql.push_str(" AND TRIM(t.notes, ' ' || char(9) || char(10) || char(13)) = ''");
         }
     }
 

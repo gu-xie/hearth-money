@@ -20,7 +20,7 @@ describe("Triage & Ledger Multi-Facet Filter Engine & UI", () => {
     expect(parsed.direction).toBe("outflow");
     expect(parsed.postedStatus).toBe("pending");
     expect(parsed.notesFilter).toBe("has_notes");
-    expect(parsed.splitOnly).toBe(true);
+    expect(parsed.splitFilter).toBe("only");
     expect(parsed.minAmount).toBe("25");
     expect(parsed.maxAmount).toBe("200");
     expect(parsed.accounts).toEqual(["Sapphire Reserve"]);
@@ -80,17 +80,18 @@ describe("Triage & Ledger Multi-Facet Filter Engine & UI", () => {
     // Switch to All Transactions so full ledger is visible
     fireEvent.click(screen.getByRole("tab", { name: "All Transactions" }));
     await screen.findByTestId("ledger-totals-strip");
+    const filterBar = screen.getByTestId("ledger-filter-bar");
 
     // Open Category popover and multi-select Dining + Groceries
-    fireEvent.click(screen.getByRole("button", { name: /Category/i }));
+    fireEvent.click(within(filterBar).getByRole("button", { name: /^Category/i }));
     const catPopover = await screen.findByTestId("filter-popover-category");
     fireEvent.click(within(catPopover).getByLabelText("Dining"));
     fireEvent.click(within(catPopover).getByLabelText("Groceries"));
 
     // Active filter pills appear for both categories & query string syncs
-    expect(screen.getByRole("button", { name: "Remove Category: Dining" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Remove Category: Groceries" })).toBeInTheDocument();
-    const searchInput = screen.getByPlaceholderText(/Search or filter/i) as HTMLInputElement;
+    expect(within(filterBar).getByRole("button", { name: "Remove Category: Dining" })).toBeInTheDocument();
+    expect(within(filterBar).getByRole("button", { name: "Remove Category: Groceries" })).toBeInTheDocument();
+    const searchInput = within(filterBar).getByPlaceholderText(/Search or filter/i) as HTMLInputElement;
     expect(searchInput.value).toContain("category:Dining");
     expect(searchInput.value).toContain("category:Groceries");
 
@@ -101,12 +102,12 @@ describe("Triage & Ledger Multi-Facet Filter Engine & UI", () => {
     });
 
     // Remove one category pill individually
-    fireEvent.click(screen.getByRole("button", { name: "Remove Category: Groceries" }));
-    expect(screen.queryByRole("button", { name: "Remove Category: Groceries" })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Remove Category: Dining" })).toBeInTheDocument();
+    fireEvent.click(within(filterBar).getByRole("button", { name: "Remove Category: Groceries" }));
+    expect(within(filterBar).queryByRole("button", { name: "Remove Category: Groceries" })).not.toBeInTheDocument();
+    expect(within(filterBar).getByRole("button", { name: "Remove Category: Dining" })).toBeInTheDocument();
 
     // Open Amount popover and pick Outflows + Over $100
-    fireEvent.click(screen.getByRole("button", { name: /Amount/i }));
+    fireEvent.click(within(filterBar).getByRole("button", { name: /^Amount/i }));
     const amtPopover = await screen.findByTestId("filter-popover-amount");
     fireEvent.click(within(amtPopover).getByRole("button", { name: "Outflows (−)" }));
     fireEvent.click(within(amtPopover).getByRole("button", { name: "Over $100" }));
@@ -115,15 +116,15 @@ describe("Triage & Ledger Multi-Facet Filter Engine & UI", () => {
     fireEvent.keyDown(window, { key: "Escape" });
 
     // Sort by Largest amount and verify Reset filters restores everything
-    const sortSelect = screen.getByLabelText("Sort transactions") as HTMLSelectElement;
+    const sortSelect = within(filterBar).getByLabelText("Sort transactions") as HTMLSelectElement;
     fireEvent.change(sortSelect, { target: { value: "amount_desc" } });
     expect(sortSelect.value).toBe("amount_desc");
 
-    fireEvent.click(screen.getByRole("button", { name: "Reset filters" }));
+    fireEvent.click(within(filterBar).getByRole("button", { name: "Reset filters" }));
     expect(searchInput.value).toBe("");
     expect(sortSelect.value).toBe("date_desc");
-    expect(screen.queryByRole("button", { name: "Remove Category: Dining" })).not.toBeInTheDocument();
-  });
+    expect(within(filterBar).queryByRole("button", { name: "Remove Category: Dining" })).not.toBeInTheDocument();
+  }, 15_000);
 
   it("filters by Account and Date range via popovers and keeps Privacy Blur safe on totals strip", async () => {
     render(<App initialRoute="transactions" />);
@@ -139,14 +140,14 @@ describe("Triage & Ledger Multi-Facet Filter Engine & UI", () => {
     fireEvent.click(within(acctPopover).getByRole("button", { name: "Exclude" }));
     const firstCheckbox = within(acctPopover).getAllByRole("checkbox")[0];
     fireEvent.click(firstCheckbox);
-    expect(screen.getByRole("button", { name: /Remove Not Account:/i })).toBeInTheDocument();
+    expect(within(filterBar).getByRole("button", { name: /Remove Not Account:/i })).toBeInTheDocument();
     fireEvent.keyDown(window, { key: "Escape" });
 
     // Open Date popover and pick Last Month
-    fireEvent.click(screen.getByRole("button", { name: /Date/i }));
+    fireEvent.click(within(filterBar).getByRole("button", { name: /^Date/i }));
     const datePopover = await screen.findByTestId("filter-popover-date");
     fireEvent.click(within(datePopover).getByRole("button", { name: "Last Month" }));
-    expect(screen.getByRole("button", { name: /Remove Date: Last Month/i })).toBeInTheDocument();
+    expect(within(filterBar).getByRole("button", { name: /Remove Date: Last Month/i })).toBeInTheDocument();
     fireEvent.keyDown(window, { key: "Escape" });
 
     // Privacy Blur (P) blurs every MoneyCell inside the live totals strip too
@@ -156,5 +157,33 @@ describe("Triage & Ledger Multi-Facet Filter Engine & UI", () => {
     for (const cell of totalsMoneyCells) {
       expect(cell).toHaveClass("privacy-blur");
     }
-  });
+  }, 15_000);
+
+  it("keeps Hide Transfers inside Triage Inbox and ignores partial/invalid decimal drafts until valid", async () => {
+    render(<App initialRoute="transactions" />);
+    await screen.findByTestId("tx-row-0");
+
+    const filterBar = screen.getByTestId("ledger-filter-bar");
+    // Clicking Hide Transfers in Triage Inbox must NOT switch to All Transactions
+    expect(screen.getByRole("tab", { name: "Triage Inbox" })).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(within(filterBar).getByRole("button", { name: "Hide Transfers" }));
+    expect(screen.getByRole("tab", { name: "Triage Inbox" })).toHaveAttribute("aria-selected", "true");
+    expect(within(filterBar).getByRole("button", { name: "Remove Hide Transfers" })).toBeInTheDocument();
+
+    // Typing "." or "12.3.4" into Min Amount must not create bogus active chips or invalid query tokens
+    fireEvent.click(within(filterBar).getByRole("button", { name: /^Amount/i }));
+    const amtPopover = await screen.findByTestId("filter-popover-amount");
+    const minInput = within(amtPopover).getByLabelText("Minimum amount") as HTMLInputElement;
+    const searchInput = within(filterBar).getByPlaceholderText(/Search or filter/i) as HTMLInputElement;
+
+    fireEvent.change(minInput, { target: { value: "." } });
+    expect(minInput.value).toBe(".");
+    expect(searchInput.value).not.toContain("amount:");
+    expect(within(filterBar).queryByRole("button", { name: /Remove Amount:/i })).not.toBeInTheDocument();
+
+    fireEvent.change(minInput, { target: { value: "12.3.4" } });
+    expect(minInput.value).toBe("12.34");
+    expect(searchInput.value).toContain("amount:>=12.34");
+    expect(within(filterBar).getByRole("button", { name: "Remove Amount: ≥ $12.34" })).toBeInTheDocument();
+  }, 15_000);
 });

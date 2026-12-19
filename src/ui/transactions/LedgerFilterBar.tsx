@@ -8,6 +8,7 @@ import {
   detectDatePreset,
   EMPTY_LEDGER_FILTER_STATE,
   formatDateFilterLabel,
+  isValidFilterAmount,
   parseLedgerFilterQuery,
   serializeLedgerFilterState,
   type DatePresetId,
@@ -15,6 +16,13 @@ import {
   type LedgerFilterState,
   type LedgerSortOrder,
 } from "./filterQuery";
+
+function sanitizeDecimalDraft(raw: string): string {
+  const cleaned = raw.replace(/[^0-9.]/g, "");
+  const dotIdx = cleaned.indexOf(".");
+  if (dotIdx === -1) return cleaned;
+  return `${cleaned.slice(0, dotIdx + 1)}${cleaned.slice(dotIdx + 1).replace(/\./g, "")}`;
+}
 
 const LIABILITY_TYPES = new Set(["credit", "loan", "mortgage"]);
 
@@ -96,7 +104,9 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
   openPopover,
   onOpenPopoverChange,
 }) => {
-  const containerRef = useRef<HTMLDivElement | null>(null);
+  const activeAnchorRef = useRef<HTMLDivElement | null>(null);
+  const triggerRefs = useRef<Partial<Record<FilterFacetId, HTMLButtonElement | null>>>({});
+  const prevOpenPopoverRef = useRef<FilterFacetId | null>(null);
   const [accountQuery, setAccountQuery] = useState("");
   const [accountMatchMode, setAccountMatchMode] = useState<"include" | "exclude">("include");
   const [categoryQuery, setCategoryQuery] = useState("");
@@ -104,9 +114,19 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
   const [tagMatchMode, setTagMatchMode] = useState<"include" | "exclude">("include");
 
   const parsed = useMemo(() => parseLedgerFilterQuery(search), [search]);
+  const [minAmountDraft, setMinAmountDraft] = useState(parsed.minAmount);
+  const [maxAmountDraft, setMaxAmountDraft] = useState(parsed.maxAmount);
   const activeChips = useMemo(() => buildActiveFilterChips(parsed), [parsed]);
   const activeDatePreset = useMemo(() => detectDatePreset(parsed), [parsed]);
   const dateLabel = useMemo(() => formatDateFilterLabel(parsed), [parsed]);
+
+  // Keep local decimal drafts synchronized when parsed query changes externally (presets, clear, typing in main search)
+  useEffect(() => {
+    setMinAmountDraft(parsed.minAmount);
+  }, [parsed.minAmount]);
+  useEffect(() => {
+    setMaxAmountDraft(parsed.maxAmount);
+  }, [parsed.maxAmount]);
 
   const commitState = (next: LedgerFilterState) => {
     const serialized = serializeLedgerFilterState(next);
@@ -117,17 +137,29 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
     commitState(updater(parsed));
   };
 
-  // Close open facet popover on outside click
+  // Close open facet popover on outside click (scoped strictly to the active popover anchor)
   useEffect(() => {
     if (!openPopover) return;
     const onMouseDown = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+      if (activeAnchorRef.current && !activeAnchorRef.current.contains(e.target as Node)) {
         onOpenPopoverChange(null);
       }
     };
     document.addEventListener("mousedown", onMouseDown);
     return () => document.removeEventListener("mousedown", onMouseDown);
   }, [openPopover, onOpenPopoverChange]);
+
+  // Return focus to the trigger button when a popover closes via Escape
+  useEffect(() => {
+    const prev = prevOpenPopoverRef.current;
+    prevOpenPopoverRef.current = openPopover;
+    if (prev && !openPopover) {
+      const activeEl = document.activeElement;
+      if (!activeEl || activeEl === document.body) {
+        triggerRefs.current[prev]?.focus();
+      }
+    }
+  }, [openPopover]);
 
   // Reset popover-local search when switching popovers
   useEffect(() => {
@@ -183,20 +215,24 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
     parsed.excludeCategories.length +
     (parsed.categoryStatus !== "all" ? 1 : 0);
   const amountCount =
-    (parsed.direction !== "all" ? 1 : 0) + (parsed.minAmount || parsed.maxAmount ? 1 : 0);
+    (parsed.direction !== "all" ? 1 : 0) +
+    (isValidFilterAmount(parsed.minAmount) || isValidFilterAmount(parsed.maxAmount) ? 1 : 0);
   const statusCount =
     (parsed.reviewStatus !== "all" ? 1 : 0) +
     (parsed.postedStatus !== "all" ? 1 : 0) +
     (parsed.transferMode !== "all" ? 1 : 0) +
     (parsed.notesFilter !== "all" ? 1 : 0) +
-    (parsed.splitOnly ? 1 : 0) +
+    (parsed.splitFilter !== "all" ? 1 : 0) +
     (parsed.showHidden ? 1 : 0);
   const tagCount = parsed.tags.length + parsed.excludeTags.length;
 
-  const minAmtNum = parsed.minAmount ? Number(parsed.minAmount) : NaN;
-  const maxAmtNum = parsed.maxAmount ? Number(parsed.maxAmount) : NaN;
+  const minAmtNum = isValidFilterAmount(minAmountDraft) ? Number(minAmountDraft) : NaN;
+  const maxAmtNum = isValidFilterAmount(maxAmountDraft) ? Number(maxAmountDraft) : NaN;
   const amountRangeInvalid =
-    Number.isFinite(minAmtNum) && Number.isFinite(maxAmtNum) && minAmtNum > maxAmtNum;
+    Number.isFinite(minAmtNum) &&
+    Number.isFinite(maxAmtNum) &&
+    (minAmtNum > maxAmtNum ||
+      (minAmtNum === maxAmtNum && (parsed.minAmountStrict || parsed.maxAmountStrict)));
 
   const hasAnyFilter = Boolean(search.trim()) || sortOrder !== "date_desc";
 
@@ -263,7 +299,7 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
   };
 
   return (
-    <div ref={containerRef} className="ledger-filter-shell" data-testid="ledger-filter-bar">
+    <div className="ledger-filter-shell" data-testid="ledger-filter-bar">
       {/* Row 1: Mode Switcher + Search Input + Sort + Bulk Actions */}
       <div className="ledger-filter-row-primary">
         <div className="segmented" role="tablist" aria-label="Ledger filter">
@@ -379,8 +415,14 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
       {/* Row 2: Facet Filter Controls + Quick 1-Click Toggles */}
       <div className="ledger-facet-strip" role="group" aria-label="Transaction filters">
         {/* Date Facet */}
-        <div className="filter-popover-anchor">
+        <div
+          ref={openPopover === "date" ? activeAnchorRef : undefined}
+          className="filter-popover-anchor"
+        >
           <button
+            ref={(el) => {
+              triggerRefs.current.date = el;
+            }}
             type="button"
             className={`facet-trigger ${dateActive ? "active" : ""} ${openPopover === "date" ? "open" : ""}`}
             aria-expanded={openPopover === "date"}
@@ -499,8 +541,14 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
         </div>
 
         {/* Account Facet */}
-        <div className="filter-popover-anchor">
+        <div
+          ref={openPopover === "account" ? activeAnchorRef : undefined}
+          className="filter-popover-anchor"
+        >
           <button
+            ref={(el) => {
+              triggerRefs.current.account = el;
+            }}
             type="button"
             className={`facet-trigger ${accountCount > 0 ? "active" : ""} ${openPopover === "account" ? "open" : ""}`}
             aria-expanded={openPopover === "account"}
@@ -634,8 +682,14 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
         </div>
 
         {/* Category Facet */}
-        <div className="filter-popover-anchor">
+        <div
+          ref={openPopover === "category" ? activeAnchorRef : undefined}
+          className="filter-popover-anchor"
+        >
           <button
+            ref={(el) => {
+              triggerRefs.current.category = el;
+            }}
             type="button"
             className={`facet-trigger ${categoryCount > 0 ? "active" : ""} ${openPopover === "category" ? "open" : ""}`}
             aria-expanded={openPopover === "category"}
@@ -788,8 +842,14 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
         </div>
 
         {/* Amount & Cashflow Facet */}
-        <div className="filter-popover-anchor">
+        <div
+          ref={openPopover === "amount" ? activeAnchorRef : undefined}
+          className="filter-popover-anchor"
+        >
           <button
+            ref={(el) => {
+              triggerRefs.current.amount = el;
+            }}
             type="button"
             className={`facet-trigger ${amountCount > 0 ? "active" : ""} ${openPopover === "amount" ? "open" : ""}`}
             aria-expanded={openPopover === "amount"}
@@ -861,14 +921,18 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
                     className="input tabular-nums"
                     placeholder="0.00"
                     aria-label="Minimum amount"
-                    value={parsed.minAmount}
-                    onChange={(e) =>
-                      updateState((s) => ({
-                        ...s,
-                        minAmount: e.target.value.replace(/[^0-9.]/g, ""),
-                        minAmountStrict: false,
-                      }))
-                    }
+                    value={minAmountDraft}
+                    onChange={(e) => {
+                      const nextDraft = sanitizeDecimalDraft(e.target.value);
+                      setMinAmountDraft(nextDraft);
+                      if (nextDraft === "" || isValidFilterAmount(nextDraft)) {
+                        updateState((s) => ({
+                          ...s,
+                          minAmount: nextDraft,
+                          minAmountStrict: false,
+                        }));
+                      }
+                    }}
                   />
                 </label>
                 <label className="filter-field">
@@ -879,14 +943,18 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
                     className="input tabular-nums"
                     placeholder="Any"
                     aria-label="Maximum amount"
-                    value={parsed.maxAmount}
-                    onChange={(e) =>
-                      updateState((s) => ({
-                        ...s,
-                        maxAmount: e.target.value.replace(/[^0-9.]/g, ""),
-                        maxAmountStrict: false,
-                      }))
-                    }
+                    value={maxAmountDraft}
+                    onChange={(e) => {
+                      const nextDraft = sanitizeDecimalDraft(e.target.value);
+                      setMaxAmountDraft(nextDraft);
+                      if (nextDraft === "" || isValidFilterAmount(nextDraft)) {
+                        updateState((s) => ({
+                          ...s,
+                          maxAmount: nextDraft,
+                          maxAmountStrict: false,
+                        }));
+                      }
+                    }}
                   />
                 </label>
               </div>
@@ -940,8 +1008,14 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
         </div>
 
         {/* Status & Flags Facet */}
-        <div className="filter-popover-anchor">
+        <div
+          ref={openPopover === "status" ? activeAnchorRef : undefined}
+          className="filter-popover-anchor"
+        >
           <button
+            ref={(el) => {
+              triggerRefs.current.status = el;
+            }}
             type="button"
             className={`facet-trigger ${statusCount > 0 ? "active" : ""} ${openPopover === "status" ? "open" : ""}`}
             aria-expanded={openPopover === "status"}
@@ -975,7 +1049,7 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
                         postedStatus: "all",
                         transferMode: "all",
                         notesFilter: "all",
-                        splitOnly: false,
+                        splitFilter: "all",
                         showHidden: false,
                       }))
                     }
@@ -1081,14 +1155,28 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
 
               <div className="filter-popover-divider" />
 
-              <label className="filter-check-row">
-                <input
-                  type="checkbox"
-                  checked={parsed.splitOnly}
-                  onChange={(e) => updateState((s) => ({ ...s, splitOnly: e.target.checked }))}
-                />
-                <span className="filter-check-name">Split transactions only</span>
-              </label>
+              <div className="filter-status-block">
+                <span className="section-label">Splits</span>
+                <div className="filter-inline-pills">
+                  {(
+                    [
+                      ["all", "All"],
+                      ["only", "Split Rows"],
+                      ["exclude", "Exclude Splits"],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className={`filter-pill-opt ${parsed.splitFilter === val ? "active" : ""}`}
+                      aria-pressed={parsed.splitFilter === val}
+                      onClick={() => updateState((s) => ({ ...s, splitFilter: val }))}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
               <label className="filter-check-row">
                 <input
@@ -1096,7 +1184,7 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
                   checked={parsed.showHidden}
                   onChange={(e) => updateState((s) => ({ ...s, showHidden: e.target.checked }))}
                 />
-                <span className="filter-check-name">Show hidden / split-parent rows</span>
+                <span className="filter-check-name">Hidden / split-parent rows only</span>
               </label>
             </div>
           )}
@@ -1104,8 +1192,14 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
 
         {/* Tags Facet */}
         {(tags.length > 0 || tagCount > 0) && (
-          <div className="filter-popover-anchor">
+          <div
+            ref={openPopover === "tag" ? activeAnchorRef : undefined}
+            className="filter-popover-anchor"
+          >
             <button
+              ref={(el) => {
+                triggerRefs.current.tag = el;
+              }}
               type="button"
               className={`facet-trigger ${tagCount > 0 ? "active" : ""} ${openPopover === "tag" ? "open" : ""}`}
               aria-expanded={openPopover === "tag"}

@@ -17,6 +17,7 @@ import { MoneyCell } from "../shared/MoneyCell";
 import { PrivacyBadge } from "../shared/PrivacyBadge";
 import { LedgerFilterBar } from "./LedgerFilterBar";
 import {
+  parseLedgerFilterQuery,
   sortTransactions,
   type FilterFacetId,
   type LedgerSortOrder,
@@ -262,6 +263,21 @@ export const TransactionsPage: React.FC = () => {
     [transactions, sortOrder],
   );
   const showDateGroups = sortOrder === "date_desc" || sortOrder === "date_asc";
+
+  const handleSortOrderChange = useCallback(
+    (nextOrder: LedgerSortOrder) => {
+      setSortOrder(nextOrder);
+      if (expandedId) {
+        const nextList = sortTransactions(transactions, nextOrder);
+        const idx = nextList.findIndex((t) => t.id === expandedId);
+        if (idx !== -1) {
+          focusedIndexRef.current = idx;
+          setFocusedIndex(idx);
+        }
+      }
+    },
+    [expandedId, transactions],
+  );
 
   const focusedTx = displayedTransactions[focusedIndex] ?? null;
 
@@ -1078,14 +1094,16 @@ export const TransactionsPage: React.FC = () => {
       setSearch(next);
       if (immediate) {
         setEffectiveSearch(next);
-        if (
-          filterMode === "triage" &&
-          (/\bis:transfer\b/i.test(next) ||
-            /\bis:pending\b/i.test(next) ||
-            /\bis:reviewed\b/i.test(next) ||
-            /\bis:hidden\b/i.test(next))
-        ) {
-          setFilterMode("all");
+        if (filterMode === "triage") {
+          const parsedNext = parseLedgerFilterQuery(next);
+          if (
+            parsedNext.transferMode === "only" ||
+            parsedNext.postedStatus === "pending" ||
+            parsedNext.reviewStatus === "reviewed" ||
+            parsedNext.showHidden
+          ) {
+            setFilterMode("all");
+          }
         }
       }
     },
@@ -1231,7 +1249,7 @@ export const TransactionsPage: React.FC = () => {
             onSearchChange={handleSearchChange}
             searchInputRef={searchInputRef}
             sortOrder={sortOrder}
-            onSortOrderChange={setSortOrder}
+            onSortOrderChange={handleSortOrderChange}
             accounts={accounts}
             categories={categories}
             tags={tags}

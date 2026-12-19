@@ -39,7 +39,7 @@ export interface LedgerFilterState {
   transferMode: "all" | "exclude" | "only";
   categoryStatus: "all" | "uncategorized" | "categorized";
   notesFilter: "all" | "has_notes" | "no_notes";
-  splitOnly: boolean;
+  splitFilter: "all" | "only" | "exclude";
   showHidden: boolean;
 }
 
@@ -74,7 +74,7 @@ export const EMPTY_LEDGER_FILTER_STATE: LedgerFilterState = {
   transferMode: "all",
   categoryStatus: "all",
   notesFilter: "all",
-  splitOnly: false,
+  splitFilter: "all",
   showHidden: false,
 };
 
@@ -134,6 +134,13 @@ function stripDollarSign(raw: string): string {
   return raw.trim().replace(/^\$/, "").replace(/,/g, "");
 }
 
+export function isValidFilterAmount(raw: string): boolean {
+  const cleaned = stripDollarSign(raw);
+  if (!cleaned) return false;
+  if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(cleaned)) return false;
+  return Number.isFinite(Number(cleaned));
+}
+
 export function parseLedgerFilterQuery(raw: string): LedgerFilterState {
   const state: LedgerFilterState = {
     ...EMPTY_LEDGER_FILTER_STATE,
@@ -153,23 +160,37 @@ export function parseLedgerFilterQuery(raw: string): LedgerFilterState {
     if (lower.startsWith("amount:")) {
       const rest = token.slice("amount:".length).trim();
       if (rest.startsWith(">=")) {
-        state.minAmount = stripDollarSign(rest.slice(2));
-        state.minAmountStrict = false;
+        const val = stripDollarSign(rest.slice(2));
+        if (isValidFilterAmount(val)) {
+          state.minAmount = val;
+          state.minAmountStrict = false;
+        }
       } else if (rest.startsWith(">")) {
-        state.minAmount = stripDollarSign(rest.slice(1));
-        state.minAmountStrict = true;
+        const val = stripDollarSign(rest.slice(1));
+        if (isValidFilterAmount(val)) {
+          state.minAmount = val;
+          state.minAmountStrict = true;
+        }
       } else if (rest.startsWith("<=")) {
-        state.maxAmount = stripDollarSign(rest.slice(2));
-        state.maxAmountStrict = false;
+        const val = stripDollarSign(rest.slice(2));
+        if (isValidFilterAmount(val)) {
+          state.maxAmount = val;
+          state.maxAmountStrict = false;
+        }
       } else if (rest.startsWith("<")) {
-        state.maxAmount = stripDollarSign(rest.slice(1));
-        state.maxAmountStrict = true;
+        const val = stripDollarSign(rest.slice(1));
+        if (isValidFilterAmount(val)) {
+          state.maxAmount = val;
+          state.maxAmountStrict = true;
+        }
       } else if (rest) {
         const cleaned = stripDollarSign(rest);
-        state.minAmount = cleaned;
-        state.maxAmount = cleaned;
-        state.minAmountStrict = false;
-        state.maxAmountStrict = false;
+        if (isValidFilterAmount(cleaned)) {
+          state.minAmount = cleaned;
+          state.maxAmount = cleaned;
+          state.minAmountStrict = false;
+          state.maxAmountStrict = false;
+        }
       }
     } else if (lower.startsWith("category:")) {
       const val = token.slice("category:".length).trim();
@@ -233,9 +254,13 @@ export function parseLedgerFilterQuery(raw: string): LedgerFilterState {
     } else if (lower === "is:outflow" || lower === "is:expense") {
       state.direction = "outflow";
     } else if (lower === "is:split") {
-      state.splitOnly = true;
+      state.splitFilter = "only";
+    } else if (lower === "-is:split") {
+      state.splitFilter = "exclude";
     } else if (lower === "is:hidden") {
       state.showHidden = true;
+    } else if (lower.startsWith("is:")) {
+      // Ignore unrecognized is:* flags to stay in sync with backend parser.
     } else {
       textParts.push(token);
     }
@@ -270,11 +295,12 @@ export function serializeLedgerFilterState(state: LedgerFilterState): string {
   if (state.notesFilter === "has_notes") parts.push("has:notes");
   else if (state.notesFilter === "no_notes") parts.push("-has:notes");
 
-  if (state.splitOnly) parts.push("is:split");
+  if (state.splitFilter === "only") parts.push("is:split");
+  else if (state.splitFilter === "exclude") parts.push("-is:split");
   if (state.showHidden) parts.push("is:hidden");
 
-  const minClean = stripDollarSign(state.minAmount);
-  const maxClean = stripDollarSign(state.maxAmount);
+  const minClean = isValidFilterAmount(state.minAmount) ? stripDollarSign(state.minAmount) : "";
+  const maxClean = isValidFilterAmount(state.maxAmount) ? stripDollarSign(state.maxAmount) : "";
   if (minClean && maxClean && minClean === maxClean && !state.minAmountStrict && !state.maxAmountStrict) {
     parts.push(`amount:${minClean}`);
   } else {
@@ -479,14 +505,17 @@ export function buildActiveFilterChips(state: LedgerFilterState, now = new Date(
     });
   }
 
-  const minC = stripDollarSign(state.minAmount);
-  const maxC = stripDollarSign(state.maxAmount);
+  const minC = isValidFilterAmount(state.minAmount) ? stripDollarSign(state.minAmount) : "";
+  const maxC = isValidFilterAmount(state.maxAmount) ? stripDollarSign(state.maxAmount) : "";
   if (minC || maxC) {
     let amtLabel: string;
     if (minC && maxC && minC === maxC && !state.minAmountStrict && !state.maxAmountStrict) {
       amtLabel = `Amount: $${minC}`;
     } else if (minC && maxC) {
-      amtLabel = `Amount: $${minC}–$${maxC}`;
+      amtLabel =
+        state.minAmountStrict || state.maxAmountStrict
+          ? `Amount: ${state.minAmountStrict ? ">" : "≥"} $${minC} & ${state.maxAmountStrict ? "<" : "≤"} $${maxC}`
+          : `Amount: $${minC}–$${maxC}`;
     } else if (minC) {
       amtLabel = `Amount: ${state.minAmountStrict ? ">" : "≥"} $${minC}`;
     } else {
@@ -570,12 +599,20 @@ export function buildActiveFilterChips(state: LedgerFilterState, now = new Date(
     });
   }
 
-  if (state.splitOnly) {
+  if (state.splitFilter === "only") {
     chips.push({
       id: "status:split",
       facet: "status",
       label: "Split Rows",
-      remove: (s) => ({ ...s, splitOnly: false }),
+      remove: (s) => ({ ...s, splitFilter: "all" }),
+    });
+  } else if (state.splitFilter === "exclude") {
+    chips.push({
+      id: "status:no-split",
+      facet: "status",
+      label: "Exclude Splits",
+      exclude: true,
+      remove: (s) => ({ ...s, splitFilter: "all" }),
     });
   }
 
