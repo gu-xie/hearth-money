@@ -47,9 +47,14 @@ struct ParsedSearch {
     fts_terms: Vec<String>,
     amount_min_abs_cents: Option<i64>,
     amount_max_abs_cents: Option<i64>,
-    category_filter: Option<String>,
-    account_filter: Option<String>,
-    tag_filter: Option<String>,
+    category_filters: Vec<String>,
+    include_uncategorized_category: bool,
+    exclude_categories: Vec<String>,
+    exclude_uncategorized_category: bool,
+    account_filters: Vec<String>,
+    exclude_accounts: Vec<String>,
+    tag_filters: Vec<String>,
+    exclude_tags: Vec<String>,
     month_filter: Option<String>,
     after_date: Option<String>,
     before_date: Option<String>,
@@ -58,12 +63,22 @@ struct ParsedSearch {
     is_hidden: Option<bool>,
     is_transfer: Option<bool>,
     is_uncategorized: Option<bool>,
+    has_notes: Option<bool>,
+    is_split: Option<bool>,
     direction: Option<i8>, // 1 = inflow, -1 = outflow
 }
 
 fn parse_dollars_to_cents(s: &str) -> Option<i64> {
-    let trimmed = s.trim().trim_start_matches('$');
-    let f: f64 = trimmed.parse().ok()?;
+    let cleaned: String = s
+        .trim()
+        .trim_start_matches('$')
+        .chars()
+        .filter(|&c| c != ',' && !c.is_whitespace())
+        .collect();
+    let f: f64 = cleaned.parse().ok()?;
+    if !f.is_finite() {
+        return None;
+    }
     Some((f.abs() * 100.0).round() as i64)
 }
 
@@ -94,13 +109,21 @@ fn parse_search_query(raw: &str) -> ParsedSearch {
         let lower = token.to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix("amount:") {
             if let Some(v) = rest.strip_prefix(">=") {
-                parsed.amount_min_abs_cents = parse_dollars_to_cents(v);
+                if let Some(c) = parse_dollars_to_cents(v) {
+                    parsed.amount_min_abs_cents = Some(c);
+                }
             } else if let Some(v) = rest.strip_prefix('>') {
-                parsed.amount_min_abs_cents = parse_dollars_to_cents(v).map(|c| c + 1);
+                if let Some(c) = parse_dollars_to_cents(v) {
+                    parsed.amount_min_abs_cents = Some(c + 1);
+                }
             } else if let Some(v) = rest.strip_prefix("<=") {
-                parsed.amount_max_abs_cents = parse_dollars_to_cents(v);
+                if let Some(c) = parse_dollars_to_cents(v) {
+                    parsed.amount_max_abs_cents = Some(c);
+                }
             } else if let Some(v) = rest.strip_prefix('<') {
-                parsed.amount_max_abs_cents = parse_dollars_to_cents(v).map(|c| c.saturating_sub(1));
+                if let Some(c) = parse_dollars_to_cents(v) {
+                    parsed.amount_max_abs_cents = Some(c - 1);
+                }
             } else if let Some(c) = parse_dollars_to_cents(rest) {
                 parsed.amount_min_abs_cents = Some(c);
                 parsed.amount_max_abs_cents = Some(c);
@@ -108,9 +131,16 @@ fn parse_search_query(raw: &str) -> ParsedSearch {
         } else if let Some(rest) = lower.strip_prefix("category:") {
             let trimmed = rest.trim();
             if trimmed == "uncategorized" || trimmed == "other income" {
-                parsed.is_uncategorized = Some(true);
+                parsed.include_uncategorized_category = true;
             } else if !trimmed.is_empty() {
-                parsed.category_filter = Some(trimmed.to_string());
+                parsed.category_filters.push(trimmed.to_string());
+            }
+        } else if let Some(rest) = lower.strip_prefix("-category:") {
+            let trimmed = rest.trim();
+            if trimmed == "uncategorized" || trimmed == "other income" {
+                parsed.exclude_uncategorized_category = true;
+            } else if !trimmed.is_empty() {
+                parsed.exclude_categories.push(trimmed.to_string());
             }
         } else if let Some(rest) = lower.strip_prefix("month:") {
             let trimmed = rest.trim();
@@ -134,15 +164,35 @@ fn parse_search_query(raw: &str) -> ParsedSearch {
                 parsed.before_date = Some(trimmed.to_string());
             }
         } else if let Some(rest) = lower.strip_prefix("account:") {
-            if !rest.is_empty() {
-                parsed.account_filter = Some(rest.to_string());
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                parsed.account_filters.push(trimmed.to_string());
+            }
+        } else if let Some(rest) = lower.strip_prefix("-account:") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                parsed.exclude_accounts.push(trimmed.to_string());
             }
         } else if let Some(rest) = lower.strip_prefix("tag:") {
-            if !rest.is_empty() {
-                parsed.tag_filter = Some(rest.to_string());
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                parsed.tag_filters.push(trimmed.to_string());
             }
+        } else if let Some(rest) = lower.strip_prefix("-tag:") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                parsed.exclude_tags.push(trimmed.to_string());
+            }
+        } else if lower == "has:notes" || lower == "has:note" {
+            parsed.has_notes = Some(true);
+        } else if lower == "-has:notes" || lower == "-has:note" || lower == "is:no-notes" {
+            parsed.has_notes = Some(false);
         } else if lower == "-is:transfer" {
             parsed.is_transfer = Some(false);
+        } else if lower == "-is:pending" {
+            parsed.is_pending = Some(false);
+        } else if lower == "-is:split" {
+            parsed.is_split = Some(false);
         } else if let Some(rest) = lower.strip_prefix("is:") {
             match rest {
                 "unreviewed" => parsed.is_unreviewed = Some(true),
@@ -154,6 +204,7 @@ fn parse_search_query(raw: &str) -> ParsedSearch {
                 "not-transfer" | "non-transfer" => parsed.is_transfer = Some(false),
                 "uncategorized" => parsed.is_uncategorized = Some(true),
                 "categorized" => parsed.is_uncategorized = Some(false),
+                "split" => parsed.is_split = Some(true),
                 "inflow" | "income" => parsed.direction = Some(1),
                 "outflow" | "expense" => parsed.direction = Some(-1),
                 _ => {}
@@ -217,10 +268,15 @@ async fn list_transactions(
         params.push(fts_query.into());
     }
 
-    if q.unreviewed_only == Some(true) || parsed.is_unreviewed == Some(true) {
+    if q.unreviewed_only == Some(true) {
         sql.push_str(" AND t.is_reviewed = 0");
-    } else if parsed.is_unreviewed == Some(false) {
-        sql.push_str(" AND t.is_reviewed = 1");
+    }
+    if let Some(unrev) = parsed.is_unreviewed {
+        sql.push_str(if unrev {
+            " AND t.is_reviewed = 0"
+        } else {
+            " AND t.is_reviewed = 1"
+        });
     }
 
     if let Some(pending) = parsed.is_pending {
@@ -292,29 +348,90 @@ async fn list_transactions(
         params.push(max_c.into());
     }
 
-    if let Some(cat_f) = parsed.category_filter {
+    if let Some(has_notes) = parsed.has_notes {
+        if has_notes {
+            sql.push_str(" AND TRIM(t.notes, ' ' || char(9) || char(10) || char(13)) != ''");
+        } else {
+            sql.push_str(" AND TRIM(t.notes, ' ' || char(9) || char(10) || char(13)) = ''");
+        }
+    }
+
+    if let Some(is_split) = parsed.is_split {
+        if is_split {
+            sql.push_str(" AND t.parent_transaction_id IS NOT NULL");
+        } else {
+            sql.push_str(" AND t.parent_transaction_id IS NULL");
+        }
+    }
+
+    if !parsed.category_filters.is_empty() || parsed.include_uncategorized_category {
+        let mut clauses: Vec<&str> = Vec::new();
+        if parsed.include_uncategorized_category {
+            clauses.push("t.category_id IS NULL");
+        }
+        for cat_f in &parsed.category_filters {
+            clauses.push(
+                "(lower(COALESCE(c.name, '')) LIKE ? OR lower(COALESCE(c.group_name, '')) LIKE ? OR lower(COALESCE(t.category_id, '')) = ?)",
+            );
+            params.push(format!("%{cat_f}%").into());
+            params.push(format!("%{cat_f}%").into());
+            params.push(cat_f.clone().into());
+        }
+        sql.push_str(" AND (");
+        sql.push_str(&clauses.join(" OR "));
+        sql.push(')');
+    }
+
+    if parsed.exclude_uncategorized_category {
+        sql.push_str(" AND t.category_id IS NOT NULL");
+    }
+    for cat_f in &parsed.exclude_categories {
         sql.push_str(
-            " AND (lower(COALESCE(c.name, '')) LIKE ? OR lower(COALESCE(c.group_name, '')) LIKE ? OR lower(COALESCE(t.category_id, '')) = ?)",
+            " AND NOT (lower(COALESCE(c.name, '')) LIKE ? OR lower(COALESCE(c.group_name, '')) LIKE ? OR lower(COALESCE(t.category_id, '')) = ?)",
         );
         params.push(format!("%{cat_f}%").into());
         params.push(format!("%{cat_f}%").into());
-        params.push(cat_f.into());
+        params.push(cat_f.clone().into());
     }
 
-    if let Some(acct_f) = parsed.account_filter {
-        sql.push_str(" AND (lower(a.name) LIKE ? OR lower(a.institution_name) LIKE ? OR a.id = ?)");
-        params.push(format!("%{acct_f}%").into());
-        params.push(format!("%{acct_f}%").into());
-        params.push(acct_f.into());
+    if !parsed.account_filters.is_empty() {
+        let mut clauses: Vec<&str> = Vec::new();
+        for acct_f in &parsed.account_filters {
+            clauses.push("(lower(a.name) LIKE ? OR lower(a.institution_name) LIKE ? OR lower(a.id) = ?)");
+            params.push(format!("%{acct_f}%").into());
+            params.push(format!("%{acct_f}%").into());
+            params.push(acct_f.clone().into());
+        }
+        sql.push_str(" AND (");
+        sql.push_str(&clauses.join(" OR "));
+        sql.push(')');
     }
 
-    if let Some(tag_f) = parsed.tag_filter {
+    for acct_f in &parsed.exclude_accounts {
         sql.push_str(
-            " AND EXISTS (
-                SELECT 1 FROM transaction_tags tt
-                JOIN tags tg ON tg.id = tt.tag_id
-                WHERE tt.transaction_id = t.id AND lower(tg.name) LIKE ?
-            )",
+            " AND NOT (lower(a.name) LIKE ? OR lower(a.institution_name) LIKE ? OR lower(a.id) = ?)",
+        );
+        params.push(format!("%{acct_f}%").into());
+        params.push(format!("%{acct_f}%").into());
+        params.push(acct_f.clone().into());
+    }
+
+    if !parsed.tag_filters.is_empty() {
+        let mut clauses: Vec<&str> = Vec::new();
+        for tag_f in &parsed.tag_filters {
+            clauses.push(
+                "EXISTS (SELECT 1 FROM transaction_tags tt JOIN tags tg ON tg.id = tt.tag_id WHERE tt.transaction_id = t.id AND lower(tg.name) LIKE ?)",
+            );
+            params.push(format!("%{tag_f}%").into());
+        }
+        sql.push_str(" AND (");
+        sql.push_str(&clauses.join(" OR "));
+        sql.push(')');
+    }
+
+    for tag_f in &parsed.exclude_tags {
+        sql.push_str(
+            " AND NOT EXISTS (SELECT 1 FROM transaction_tags tt JOIN tags tg ON tg.id = tt.tag_id WHERE tt.transaction_id = t.id AND lower(tg.name) LIKE ?)",
         );
         params.push(format!("%{tag_f}%").into());
     }
@@ -1067,7 +1184,24 @@ mod tests {
         );
 
         let bare = parse_search_query("category:dining - --- __");
-        assert_eq!(bare.category_filter.as_deref(), Some("dining"));
+        assert_eq!(bare.category_filters, vec!["dining"]);
         assert!(bare.fts_terms.is_empty());
+    }
+
+    #[test]
+    fn parse_search_query_supports_multi_facet_or_exclusions_notes_and_splits() {
+        let parsed = parse_search_query(
+            r#"category:dining category:groceries -category:housing account:"Sapphire Reserve" -account:Savings tag:Tax -tag:Reimbursed has:notes is:split amount:>=$25.50 amount:<=1,200"#,
+        );
+        assert_eq!(parsed.category_filters, vec!["dining", "groceries"]);
+        assert_eq!(parsed.exclude_categories, vec!["housing"]);
+        assert_eq!(parsed.account_filters, vec!["sapphire reserve"]);
+        assert_eq!(parsed.exclude_accounts, vec!["savings"]);
+        assert_eq!(parsed.tag_filters, vec!["tax"]);
+        assert_eq!(parsed.exclude_tags, vec!["reimbursed"]);
+        assert_eq!(parsed.has_notes, Some(true));
+        assert_eq!(parsed.is_split, Some(true));
+        assert_eq!(parsed.amount_min_abs_cents, Some(2550));
+        assert_eq!(parsed.amount_max_abs_cents, Some(120000));
     }
 }

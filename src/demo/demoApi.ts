@@ -1391,6 +1391,14 @@ function tokenizeQuery(input: string): string[] {
   return tokens;
 }
 
+function parseDollarsToCentsDemo(raw: string): number | null {
+  const cleaned = raw.trim().replace(/^\$/, "").replace(/[,\s]/g, "");
+  if (!cleaned) return null;
+  const num = Number(cleaned);
+  if (!Number.isFinite(num)) return null;
+  return Math.round(Math.abs(num) * 100);
+}
+
 function parseSearchQuery(txs: Transaction[], query: string): Transaction[] {
   const q = query.trim();
   if (!q) return txs;
@@ -1399,69 +1407,203 @@ function parseSearchQuery(txs: Transaction[], query: string): Transaction[] {
   const tagById = new Map(state.tags.map((t) => [t.id, t]));
   const acctById = new Map(state.accounts.map((a) => [a.id, a]));
 
-  return txs.filter((tx) => {
-    for (const tok of tokens) {
-      const lower = tok.toLowerCase();
-      if (lower === "is:unreviewed") {
-        if (tx.is_reviewed) return false;
-      } else if (lower === "is:reviewed") {
-        if (!tx.is_reviewed) return false;
-      } else if (lower === "is:pending") {
-        if (!tx.is_pending) return false;
-      } else if (lower === "is:transfer") {
-        const cat = tx.category_id ? catById.get(tx.category_id) : null;
-        if (!tx.is_transfer && !cat?.is_transfer) return false;
-      } else if (lower === "-is:transfer" || lower === "is:not-transfer" || lower === "is:non-transfer") {
-        const cat = tx.category_id ? catById.get(tx.category_id) : null;
-        if (tx.is_transfer || cat?.is_transfer) return false;
-      } else if (lower === "is:uncategorized") {
-        if (tx.category_id !== null) return false;
-      } else if (lower === "is:categorized") {
-        if (tx.category_id === null) return false;
-      } else if (lower === "is:inflow" || lower === "is:income") {
-        if (tx.amount_cents <= 0) return false;
-      } else if (lower === "is:outflow" || lower === "is:expense") {
-        if (tx.amount_cents >= 0) return false;
-      } else if (lower.startsWith("month:")) {
-        const ym = lower.slice("month:".length).trim();
-        if (ym && !tx.posted_date.startsWith(`${ym}-`)) return false;
-      } else if (lower.startsWith("after:")) {
-        const dt = lower.slice("after:".length).trim();
-        if (dt && tx.posted_date < dt) return false;
-      } else if (lower.startsWith("before:")) {
-        const dt = lower.slice("before:".length).trim();
-        if (dt && tx.posted_date > dt) return false;
-      } else if (lower.startsWith("category:")) {
-        const needle = lower.slice("category:".length).trim();
-        if (needle === "uncategorized" || needle === "other income") {
-          if (tx.category_id !== null) return false;
-        } else {
-          const cat = tx.category_id ? catById.get(tx.category_id) : null;
-          if (
-            !cat ||
-            (!cat.name.toLowerCase().includes(needle) &&
-              !cat.group_name.toLowerCase().includes(needle))
-          ) {
-            return false;
-          }
-        }
-      } else if (lower.startsWith("account:")) {
-        const needle = lower.slice("account:".length);
-        const acct = acctById.get(tx.account_id);
-        if (!acct || !acct.name.toLowerCase().includes(needle)) return false;
-      } else if (lower.startsWith("tag:")) {
-        const needle = lower.slice("tag:".length);
-        const matched = tx.tag_ids.some((id) => tagById.get(id)?.name.toLowerCase().includes(needle));
-        if (!matched) return false;
-      } else if (lower.startsWith("amount:>")) {
-        const val = Number(lower.slice("amount:>".length));
-        if (!Number.isNaN(val) && Math.abs(tx.amount_cents) <= val * 100) return false;
-      } else if (lower.startsWith("amount:<")) {
-        const val = Number(lower.slice("amount:<".length));
-        if (!Number.isNaN(val) && Math.abs(tx.amount_cents) >= val * 100) return false;
+  const categoryFilters: string[] = [];
+  let includeUncategorizedCategory = false;
+  const excludeCategories: string[] = [];
+  let excludeUncategorizedCategory = false;
+  const accountFilters: string[] = [];
+  const excludeAccounts: string[] = [];
+  const tagFilters: string[] = [];
+  const excludeTags: string[] = [];
+  const textTerms: string[] = [];
+
+  let minCents: number | null = null;
+  let maxCents: number | null = null;
+  let monthFilter: string | null = null;
+  let afterDate: string | null = null;
+  let beforeDate: string | null = null;
+  let isUnreviewed: boolean | null = null;
+  let isPending: boolean | null = null;
+  let isHidden: boolean | null = null;
+  let isTransfer: boolean | null = null;
+  let isUncategorized: boolean | null = null;
+  let hasNotes: boolean | null = null;
+  let isSplit: boolean | null = null;
+  let direction: 1 | -1 | null = null;
+
+  for (const tok of tokens) {
+    const lower = tok.toLowerCase();
+    if (lower.startsWith("amount:")) {
+      const rest = lower.slice("amount:".length);
+      if (rest.startsWith(">=")) {
+        const c = parseDollarsToCentsDemo(rest.slice(2));
+        if (c !== null) minCents = c;
+      } else if (rest.startsWith(">")) {
+        const c = parseDollarsToCentsDemo(rest.slice(1));
+        if (c !== null) minCents = c + 1;
+      } else if (rest.startsWith("<=")) {
+        const c = parseDollarsToCentsDemo(rest.slice(2));
+        if (c !== null) maxCents = c;
+      } else if (rest.startsWith("<")) {
+        const c = parseDollarsToCentsDemo(rest.slice(1));
+        if (c !== null) maxCents = c - 1;
       } else {
-        const hay = `${tx.merchant_name} ${tx.raw_name} ${tx.notes}`.toLowerCase();
-        if (!hay.includes(lower)) return false;
+        const c = parseDollarsToCentsDemo(rest);
+        if (c !== null) {
+          minCents = c;
+          maxCents = c;
+        }
+      }
+    } else if (lower.startsWith("category:")) {
+      const needle = lower.slice("category:".length).trim();
+      if (needle === "uncategorized" || needle === "other income") {
+        includeUncategorizedCategory = true;
+      } else if (needle) {
+        categoryFilters.push(needle);
+      }
+    } else if (lower.startsWith("-category:")) {
+      const needle = lower.slice("-category:".length).trim();
+      if (needle === "uncategorized" || needle === "other income") {
+        excludeUncategorizedCategory = true;
+      } else if (needle) {
+        excludeCategories.push(needle);
+      }
+    } else if (lower.startsWith("account:")) {
+      const needle = lower.slice("account:".length).trim();
+      if (needle) accountFilters.push(needle);
+    } else if (lower.startsWith("-account:")) {
+      const needle = lower.slice("-account:".length).trim();
+      if (needle) excludeAccounts.push(needle);
+    } else if (lower.startsWith("tag:")) {
+      const needle = lower.slice("tag:".length).trim();
+      if (needle) tagFilters.push(needle);
+    } else if (lower.startsWith("-tag:")) {
+      const needle = lower.slice("-tag:".length).trim();
+      if (needle) excludeTags.push(needle);
+    } else if (lower.startsWith("month:")) {
+      const ym = lower.slice("month:".length).trim();
+      if (/^\d{4}-\d{2}$/.test(ym)) monthFilter = ym;
+    } else if (lower.startsWith("after:")) {
+      const dt = lower.slice("after:".length).trim();
+      if (dt) afterDate = dt;
+    } else if (lower.startsWith("before:")) {
+      const dt = lower.slice("before:".length).trim();
+      if (dt) beforeDate = dt;
+    } else if (lower === "has:notes" || lower === "has:note") {
+      hasNotes = true;
+    } else if (lower === "-has:notes" || lower === "-has:note" || lower === "is:no-notes") {
+      hasNotes = false;
+    } else if (lower === "-is:transfer" || lower === "is:not-transfer" || lower === "is:non-transfer") {
+      isTransfer = false;
+    } else if (lower === "-is:pending") {
+      isPending = false;
+    } else if (lower === "-is:split") {
+      isSplit = false;
+    } else if (lower === "is:unreviewed") {
+      isUnreviewed = true;
+    } else if (lower === "is:reviewed") {
+      isUnreviewed = false;
+    } else if (lower === "is:pending") {
+      isPending = true;
+    } else if (lower === "is:posted") {
+      isPending = false;
+    } else if (lower === "is:hidden") {
+      isHidden = true;
+    } else if (lower === "is:transfer") {
+      isTransfer = true;
+    } else if (lower === "is:uncategorized") {
+      isUncategorized = true;
+    } else if (lower === "is:categorized") {
+      isUncategorized = false;
+    } else if (lower === "is:split") {
+      isSplit = true;
+    } else if (lower === "is:inflow" || lower === "is:income") {
+      direction = 1;
+    } else if (lower === "is:outflow" || lower === "is:expense") {
+      direction = -1;
+    } else if (lower.startsWith("is:")) {
+      // Ignore unrecognized is:* modifiers to match Rust server behavior.
+    } else {
+      textTerms.push(lower);
+    }
+  }
+
+  const matchesCategory = (tx: Transaction, needle: string): boolean => {
+    const cat = tx.category_id ? catById.get(tx.category_id) : null;
+    if (!cat) return false;
+    return (
+      cat.name.toLowerCase().includes(needle) ||
+      cat.group_name.toLowerCase().includes(needle) ||
+      cat.id.toLowerCase() === needle
+    );
+  };
+
+  const matchesAccount = (tx: Transaction, needle: string): boolean => {
+    const acct = acctById.get(tx.account_id);
+    if (!acct) return false;
+    return (
+      acct.name.toLowerCase().includes(needle) ||
+      acct.institution_name.toLowerCase().includes(needle) ||
+      acct.id.toLowerCase() === needle
+    );
+  };
+
+  const matchesTag = (tx: Transaction, needle: string): boolean =>
+    tx.tag_ids.some((id) => tagById.get(id)?.name.toLowerCase().includes(needle));
+
+  return txs.filter((tx) => {
+    if (isHidden !== null) {
+      if (tx.is_hidden !== isHidden) return false;
+    } else if (tx.is_hidden) {
+      return false;
+    }
+    if (isUnreviewed !== null && tx.is_reviewed === isUnreviewed) return false;
+    if (isPending !== null && tx.is_pending !== isPending) return false;
+    if (isTransfer !== null) {
+      const cat = tx.category_id ? catById.get(tx.category_id) : null;
+      const xfer = tx.is_transfer || Boolean(cat?.is_transfer);
+      if (xfer !== isTransfer) return false;
+    }
+    if (isUncategorized !== null) {
+      if ((tx.category_id === null) !== isUncategorized) return false;
+    }
+    if (hasNotes !== null) {
+      if ((tx.notes.trim().length > 0) !== hasNotes) return false;
+    }
+    if (isSplit !== null) {
+      if ((tx.parent_transaction_id !== null) !== isSplit) return false;
+    }
+    if (direction === 1 && tx.amount_cents <= 0) return false;
+    if (direction === -1 && tx.amount_cents >= 0) return false;
+    if (monthFilter && !tx.posted_date.startsWith(`${monthFilter}-`)) return false;
+    if (afterDate && tx.posted_date < afterDate) return false;
+    if (beforeDate && tx.posted_date > beforeDate) return false;
+    if (minCents !== null && Math.abs(tx.amount_cents) < minCents) return false;
+    if (maxCents !== null && Math.abs(tx.amount_cents) > maxCents) return false;
+
+    if (categoryFilters.length > 0 || includeUncategorizedCategory) {
+      const ok =
+        (includeUncategorizedCategory && tx.category_id === null) ||
+        categoryFilters.some((needle) => matchesCategory(tx, needle));
+      if (!ok) return false;
+    }
+    if (excludeUncategorizedCategory && tx.category_id === null) return false;
+    if (excludeCategories.some((needle) => matchesCategory(tx, needle))) return false;
+
+    if (accountFilters.length > 0 && !accountFilters.some((needle) => matchesAccount(tx, needle))) {
+      return false;
+    }
+    if (excludeAccounts.some((needle) => matchesAccount(tx, needle))) return false;
+
+    if (tagFilters.length > 0 && !tagFilters.some((needle) => matchesTag(tx, needle))) {
+      return false;
+    }
+    if (excludeTags.some((needle) => matchesTag(tx, needle))) return false;
+
+    if (textTerms.length > 0) {
+      const hay = `${tx.merchant_name} ${tx.raw_name} ${tx.notes}`.toLowerCase();
+      for (const term of textTerms) {
+        if (!hay.includes(term)) return false;
       }
     }
     return true;
@@ -1708,7 +1850,13 @@ export const demoApi = {
   },
 
   async getTransactions(params?: { q?: string; unreviewed_only?: boolean; account_id?: string }): Promise<Transaction[]> {
-    let txs = visibleTransactions();
+    const wantsHidden = Boolean(params?.q && /\bis:hidden\b/i.test(params.q));
+    const acctIds = visibleAccountIds();
+    let txs = wantsHidden
+      ? state.transactions
+          .filter((t) => acctIds.has(t.account_id))
+          .sort((a, b) => b.posted_date.localeCompare(a.posted_date) || b.id.localeCompare(a.id))
+      : visibleTransactions();
     if (params?.unreviewed_only) {
       txs = txs.filter((t) => !t.is_reviewed);
     }
