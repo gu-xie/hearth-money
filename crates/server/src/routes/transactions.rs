@@ -63,6 +63,7 @@ struct ParsedSearch {
     is_hidden: Option<bool>,
     is_transfer: Option<bool>,
     is_uncategorized: Option<bool>,
+    is_monarch: bool,
     has_notes: Option<bool>,
     is_split: Option<bool>,
     direction: Option<i8>, // 1 = inflow, -1 = outflow
@@ -202,6 +203,7 @@ fn parse_search_query(raw: &str) -> ParsedSearch {
                 "hidden" => parsed.is_hidden = Some(true),
                 "transfer" => parsed.is_transfer = Some(true),
                 "not-transfer" | "non-transfer" => parsed.is_transfer = Some(false),
+                "monarch" => parsed.is_monarch = true,
                 "uncategorized" => parsed.is_uncategorized = Some(true),
                 "categorized" => parsed.is_uncategorized = Some(false),
                 "split" => parsed.is_split = Some(true),
@@ -300,6 +302,10 @@ async fn list_transactions(
         }
     }
 
+    if parsed.is_monarch {
+        sql.push_str(" AND EXISTS (SELECT 1 FROM monarch_transaction_links m
+                      WHERE m.transaction_id = COALESCE(t.parent_transaction_id, t.id))");
+    }
     if let Some(uncat) = parsed.is_uncategorized {
         if uncat {
             sql.push_str(" AND t.category_id IS NULL");
@@ -1002,11 +1008,15 @@ async fn undo_last_operation(
         ("transaction", "bulk_update") | ("transaction", "rule_apply") => {
             if let Some(raw) = before_json {
                 let prev_list: Vec<Transaction> = serde_json::from_str(&raw)?;
-                let n = prev_list.len();
+                let mut n = 0;
                 for prev in &prev_list {
-                    restore_transaction_fields(conn, prev)?;
+                    n += usize::from(restore_transaction_fields(conn, prev)?);
                 }
-                format!("Reverted bulk update on {n} transactions")
+                match n {
+                    0 => "No remaining transactions to restore".to_owned(),
+                    1 => "Reverted bulk update on 1 transaction".to_owned(),
+                    _ => format!("Reverted bulk update on {n} transactions"),
+                }
             } else {
                 "Reverted bulk update".to_string()
             }
@@ -1069,13 +1079,17 @@ fn replace_transaction_tags(conn: &Connection, tx_id: &str, tag_ids: &[String]) 
     Ok(())
 }
 
-fn restore_transaction_fields(conn: &Connection, tx: &Transaction) -> ApiResult<()> {
-    conn.execute(
+fn restore_transaction_fields(conn: &Connection, tx: &Transaction) -> ApiResult<bool> {
+    // A bulk edit can outlive an account merge. Leave retired duplicates and
+    // newly split bank parents alone while still undoing the rest of the edit.
+    let changed = conn.execute(
         "UPDATE transactions
          SET category_id = ?1, merchant_name = ?2, notes = ?3,
              is_reviewed = ?4, is_hidden = ?5, user_locked_category = ?6,
              updated_at = ?7
-         WHERE id = ?8",
+         WHERE id = ?8 AND (?5 OR NOT EXISTS (
+             SELECT 1 FROM transactions child WHERE child.parent_transaction_id = ?8
+         ))",
         rusqlite::params![
             tx.category_id,
             tx.merchant_name,
@@ -1087,11 +1101,13 @@ fn restore_transaction_fields(conn: &Connection, tx: &Transaction) -> ApiResult<
             tx.id,
         ],
     )?;
-    replace_transaction_tags(conn, &tx.id, &tx.tag_ids)?;
-    Ok(())
+    if changed > 0 {
+        replace_transaction_tags(conn, &tx.id, &tx.tag_ids)?;
+    }
+    Ok(changed > 0)
 }
 
-fn insert_transaction_row(conn: &Connection, tx: &Transaction) -> ApiResult<()> {
+pub(super) fn insert_transaction_row(conn: &Connection, tx: &Transaction) -> ApiResult<()> {
     let ai_scores_json = tx
         .ai_scores
         .as_ref()
@@ -1099,7 +1115,7 @@ fn insert_transaction_row(conn: &Connection, tx: &Transaction) -> ApiResult<()> 
         .transpose()?;
     let ai_privacy_scope = tx.ai_privacy_scope.map(|s| s.as_str());
     let ai_latency_ms = tx.ai_latency_ms.and_then(|v| i64::try_from(v).ok());
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO transactions (
             id, account_id, external_id, fingerprint, posted_date, authorized_date,
             amount_cents, currency, raw_name, merchant_name, category_id, notes,
@@ -1117,6 +1133,7 @@ fn insert_transaction_row(conn: &Connection, tx: &Transaction) -> ApiResult<()> 
             ?25, ?26, ?27,
             ?28, ?29
          )",
+    )?.execute(
         rusqlite::params![
             tx.id,
             tx.account_id,

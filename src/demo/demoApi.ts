@@ -1,3 +1,5 @@
+import { demoMigration, demoOptions, emptyMigration } from "./monarch";
+import type { MonarchInput } from "../contracts/monarch";
 import type {
   Account,
   AiConnectivityResult,
@@ -51,8 +53,8 @@ import type {
 } from "../contracts/types";
 
 export const SAMPLE_MONARCH_CSV = `Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags
-2026-12-14,Whole Foods Market,Groceries,Household Sapphire Reserve,WHOLEFDS MKT #10421,Weekly groceries,-142.85,
-2026-12-12,Blue Bottle Coffee,Coffee & Cafes,Household Sapphire Reserve,SQ *BLUE BOTTLE COFFEE,Morning latte,-6.75,
+2026-12-15,Whole Foods Market,Groceries,Household Sapphire Reserve,WHOLEFDS MKT #10421,Weekly groceries,-142.85,
+2026-12-16,Blue Bottle Coffee,Coffee & Cafes,Household Sapphire Reserve,SQ *BLUE BOTTLE COFFEE,Morning latte,-6.75,
 2026-12-11,REI Co-op,Shopping,Household Sapphire Reserve,REI #142 SEATTLE WA,Winter hiking jacket,-189.40,Home Project
 2026-12-09,Trader Joe's,Groceries,Household Sapphire Reserve,TRADER JOE S #184,Snacks & produce,-68.20,
 2026-12-06,Sweetgreen,Dining,Household Sapphire Reserve,SWEETGREEN #44,Lunch salad,-18.95,
@@ -64,6 +66,7 @@ interface OpUndoEntry {
 }
 
 interface DemoState {
+  migration: ReturnType<typeof emptyMigration>;
   currentUserId: string;
   localOnlyMode: boolean;
   syncSettings: SyncSettings;
@@ -1273,6 +1276,7 @@ function buildInitialState(): DemoState {
   ];
 
   return {
+    migration: emptyMigration(),
     currentUserId: "user-alex",
     localOnlyMode: false,
     syncSettings: { enabled: true, interval_minutes: 360, lookback_days: 30 },
@@ -1509,6 +1513,9 @@ function parseSearchQuery(txs: Transaction[], query: string): Transaction[] {
       isPending = false;
     } else if (lower === "is:hidden") {
       isHidden = true;
+    } else if (lower === "is:monarch") {
+      const imported = new Set(state.migration.transactions.values());
+      txs = txs.filter((tx) => imported.has(tx.id) || (tx.parent_transaction_id && imported.has(tx.parent_transaction_id)));
     } else if (lower === "is:transfer") {
       isTransfer = true;
     } else if (lower === "is:uncategorized") {
@@ -1805,7 +1812,7 @@ export const demoApi = {
     state.transactions = state.transactions.filter((t) => t.account_id !== id);
   },
 
-  async getNetWorth(months = 12): Promise<NetWorthPoint[]> {
+  async getNetWorth(months: number | "all" = 12): Promise<NetWorthPoint[]> {
     const accts = await this.getAccounts();
     let currentAssets = 0;
     let currentLiabilities = 0;
@@ -1817,7 +1824,7 @@ export const demoApi = {
     const labels = [
       "2026-01", "2026-02", "2026-03", "2026-04", "2026-05", "2026-06",
       "2026-07", "2026-08", "2026-09", "2026-10", "2026-11", "2026-12",
-    ].slice(-months);
+    ];
 
     labels.forEach((ym, i) => {
       const stepsBack = labels.length - 1 - i;
@@ -1830,7 +1837,29 @@ export const demoApi = {
         net_worth_cents: assets - liabilities,
       });
     });
-    return pts;
+    // Keep the demo curve for seeded accounts and show actual imported months.
+    const history = accts.filter((a) => !a.is_hidden && state.migration.balances.has(a.id));
+    const actual = new Map(pts.map((p) => [p.date.slice(0, 7), p]));
+    for (const account of history) {
+      for (const date of state.migration.balances.get(account.id)!.keys()) {
+        const ym = date.slice(0, 7);
+        if (!actual.has(ym)) actual.set(ym, { date, assets_cents: 0, liabilities_cents: 0, net_worth_cents: 0 });
+      }
+    }
+    for (const [ym, point] of actual) {
+      for (const a of history) {
+        const snapshots = state.migration.balances.get(a.id)!;
+        const date = [...snapshots.keys()].filter((d) => d.slice(0, 7) <= ym).sort().at(-1);
+        if (labels.includes(ym) && !state.migration.manual.has(a.id)) continue;
+        const value = date ? snapshots.get(date)! : 0;
+        const current = labels.includes(ym) ? a.current_balance_cents : 0;
+        point.assets_cents += Math.max(value, 0) - Math.max(current, 0);
+        point.liabilities_cents += Math.max(-value, 0) - Math.max(-current, 0);
+        point.net_worth_cents = point.assets_cents - point.liabilities_cents;
+      }
+    }
+    const series = [...actual.values()].sort((a, b) => a.date.localeCompare(b.date));
+    return months === "all" ? series : series.slice(-months);
   },
 
   async getCategories(): Promise<Category[]> {
@@ -3125,6 +3154,19 @@ export const demoApi = {
       });
     }
     return { local_only_mode: state.localOnlyMode };
+  },
+
+  async getMonarchOptions() {
+    return demoOptions(state);
+  },
+
+  async previewMonarch(input: MonarchInput) {
+    return demoMigration(state, input, matchesRule);
+  },
+
+  async commitMonarch(input: MonarchInput, revision: string) {
+    const { summary, created_categories } = demoMigration(state, input, matchesRule, revision);
+    return { summary, created_categories };
   },
 
   async previewImport(content: string, format: ImportPreviewResponse["format"] = "monarch_csv"): Promise<ImportPreviewResponse> {

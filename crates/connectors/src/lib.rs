@@ -645,6 +645,10 @@ pub fn parse_amount_to_cents(raw: &str) -> Result<i64, ConnectorError> {
         )));
     }
 
+    if !whole_str.bytes().all(|b| b.is_ascii_digit()) || !cleaned.bytes().any(|b| b.is_ascii_digit()) {
+        return Err(ConnectorError::Parse("invalid amount".to_string()));
+    }
+
     let whole: i64 = if whole_str.is_empty() {
         0
     } else {
@@ -701,7 +705,7 @@ pub fn parse_flexible_date(raw: &str) -> Result<String, ConnectorError> {
     }
 
     // Strip RFC3339 / ISO timestamp suffix if present (e.g. `2026-11-15T12:00:00Z`)
-    if trimmed.len() >= 10 && trimmed.as_bytes()[4] == b'-' && trimmed.as_bytes()[7] == b'-' {
+    if trimmed.len() >= 10 && trimmed.is_char_boundary(10) && trimmed.as_bytes()[4] == b'-' && trimmed.as_bytes()[7] == b'-' {
         if let Ok(d) = NaiveDate::parse_from_str(&trimmed[..10], "%Y-%m-%d") {
             return Ok(d.format("%Y-%m-%d").to_string());
         }

@@ -528,8 +528,11 @@ async fn run_connection_sync(
     let mut newly_synced_account_ids: Vec<String> = Vec::new();
 
     {
-        let db = state.lock_db()?;
-        let conn = db.conn();
+        let mut db = state.lock_db()?;
+        // Advance the bank cursor only when all snapshots and settlement
+        // updates have succeeded, including any imported-row handoffs.
+        let batch_tx = db.conn_mut().transaction()?;
+        let conn = &batch_tx;
         let mut ext_to_local_acct: HashMap<String, String> = HashMap::new();
 
         // Pre-populate existing external_id -> local account ID mappings so incremental
@@ -609,7 +612,7 @@ async fn run_connection_sync(
             conn.execute(
                 "INSERT INTO account_balances (id, account_id, as_of_date, balance_cents, source)
                  VALUES (?1, ?2, ?3, ?4, 'sync')
-                 ON CONFLICT(account_id, as_of_date) DO UPDATE SET balance_cents = excluded.balance_cents",
+                 ON CONFLICT(account_id, as_of_date) DO UPDATE SET balance_cents = excluded.balance_cents, source = 'sync'",
                 rusqlite::params![
                     format!("bal-{}", Uuid::new_v4()),
                     local_id,
@@ -632,6 +635,11 @@ async fn run_connection_sync(
             }
         }
 
+        if !batch.removed_external_ids.is_empty() {
+            for account in ext_to_local_acct.values() {
+                by_acct.entry(account.clone()).or_default();
+            }
+        }
         let rec_cfg = ReconcileConfig::default();
         for (acct_id, txs) in by_acct {
             let summary = apply_reconciliation_to_db(
@@ -663,6 +671,7 @@ async fn run_connection_sync(
              WHERE id = ?4",
             rusqlite::params![now_str, warning_summary, batch.next_cursor, record.id],
         )?;
+        batch_tx.commit()?;
     }
 
     // Post-sync pipeline: transfer pairing -> rules -> history -> deterministic -> bounded concurrent AI.

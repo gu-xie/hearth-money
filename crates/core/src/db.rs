@@ -11,6 +11,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 const INITIAL_MIGRATION_SQL: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_0002_SQL: &str = include_str!("../migrations/0002_ai_scores.sql");
 const MIGRATION_0003_SQL: &str = include_str!("../migrations/0003_tx_enrichment.sql");
+const MIGRATION_0004_SQL: &str = include_str!("../migrations/0004_monarch.sql");
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -180,6 +181,14 @@ impl Database {
             )?;
         }
 
+        if current_version < 4 {
+            self.conn.execute_batch(MIGRATION_0004_SQL)?;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (4, ?1);",
+                [Utc::now().to_rfc3339()],
+            )?;
+        }
+
         Ok(())
     }
 
@@ -332,7 +341,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_0001_to_0002_upgrades_existing_sqlcipher_db_without_data_loss() {
+    fn upgrades_existing_v1_sqlcipher_db_without_data_loss() {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("legacy_v1.db");
         let key = test_key(0x55);
@@ -369,14 +378,14 @@ mod tests {
             .unwrap();
         }
 
-        // Reopen with Database::open_file -> automatically applies migrations 0002 & 0003.
-        let upgraded = Database::open_file(&db_path, &key).expect("upgrade v1 -> v3");
+        // Reopen with Database::open_file -> automatically applies subsequent migrations.
+        let upgraded = Database::open_file(&db_path, &key).expect("upgrade v1 -> latest");
         let conn = upgraded.conn();
 
         let version: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
 
         // Existing transaction is preserved with NULL AI score & provider enrichment columns.
         struct LegacyRow {

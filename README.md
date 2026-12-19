@@ -19,7 +19,7 @@ Hearth Money is a Rust + React personal and household finance application that k
 
 - **Local-First Architecture & Household Support**: Single-binary Rust (`axum`, `rusqlite`/SQLCipher) backend + React 19 SPA with multi-user household support (`Shared` and `Private` account visibility), keyboard-first triage (`J/K`, `V`, `C`, `T`, `S`, `X`, `Z`, `⌘K`, `P` Privacy Blur), and full `op_log` undo.
 - **Spend Pulse — Consumption & Variance**: Replaces static guilt-driven budget targets with selectable rolling consumption baselines (`vs Last Month`, `vs 3-Mo Avg`, `vs 6-Mo Avg`, `vs Last Year`), day-of-month pace adjustment, inline 6-month SVG sparklines, and merchant-level variance drivers.
-- **Resilient Bank Sync & Monarch Migration**: Unified read-only `FinanceConnector` trait supporting **SimpleFIN Bridge**, **Teller BYO (mTLS)**, **Plaid BYO**, **CSV / OFX / QFX / QIF**, and a dedicated **Monarch Money Migration Importer** — backed by multi-stage pending-to-posted deduplication and a Connection Health dashboard.
+- **Bank sync and [Monarch migration](docs/MONARCH_IMPORT.md)**. Connect with SimpleFIN Bridge, Teller BYO (mTLS) or Plaid BYO. In **Import & Monarch**, combine transaction and balance exports, review overlaps, choose categories and link older history to a live feed. Bank CSV, OFX, QFX and QIF imports are also available.
 - **Deterministic Rules + Own AI (Decision Models & Insights)**:
   - Ordered deterministic rules engine with live dry-run preview runs first.
   - `DecisionProvider` router (`jev`, `jev_compatible` for Clef/Ollama/llama.cpp, `logprob`, `off`, `fallback`, `compare`) handles auto-categorization, duplicate/transfer confirmation, and anomaly scoring.

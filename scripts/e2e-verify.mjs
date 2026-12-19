@@ -18,9 +18,9 @@
  *          segmented active tab WCAG contrast, L -> dark
  *        * URL hash persistence (#/spend-pulse survives reload)
  *        * Command Palette (Ctrl+K / Meta+K) with ArrowDown / ArrowUp / Enter navigation
- *        * Triage Inbox: live AI Decision Breakdown probability bars, A accept AI + Z undo,
+ *        * Triage Inbox: live AI Decision Breakdown probability bars, V review suggestion + Z undo,
  *          inline Merchant Name & Notes edit + Z undo, J/K, V + Z, C + Z, S, P (.privacy-blur),
- *          quick filter chips (is:pending, amount:>100), Delete + Z undo, N NewTransactionModal
+ *          ledger filters (is:pending, amount:>100), Delete + Z undo, N NewTransactionModal
  *        * Spend Pulse: < Month > navigation, 4 baselines, Pace Adjusted toggle, clickable
  *          category & variance-driver drilldowns to Transactions
  *        * Rules: live dry-run preview, create rule, priority up/down reorder,
@@ -28,12 +28,12 @@
  *        * Recurring: price-hike badges + Re-detect Recurring Bills
  *        * Reports: 12-Month Net Worth & Income vs Expense SVG charts, create/click/delete
  *          Saved Report, Top Merchants drilldown
- *        * Import: Load Sample Monarch Export + duplicate detection + commit
+ *        * Import: Monarch mapping, reconciliation, linking, replay and preview-only sample
  *        * Settings: Local-Only Mode pill switch (role="switch"), Test Decision Provider,
  *          What Left My Server network_log, JSON & CSV export endpoints (HTTP 200)
  *      - Mobile (390x844):
  *        * Mobile drawer open/close
- *        * Triage Inspector starts closed, opens on row tap, closes via Close (×) button
+ *        * Transaction drawer opens and closes on row tap
  *        * Zero horizontal overflow (scrollWidth <= 390) across all 9 routes
  *   B) Production Mode (HEARTH_DEMO_MODE=0 on port 18081, HEARTH_MASTER_KEY_FILE + /data):
  *      - Setup Wizard -> empty Dashboard onboarding card (zero Demo Bar, clean empty Sankey)
@@ -47,6 +47,7 @@
  */
 
 import assert from "node:assert/strict";
+import { verifyMonarchImport, verifyMonarchSampleSafety, verifyMonarchPersistence } from "./e2e-monarch.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -662,13 +663,15 @@ async function launchChromePage(chromeBin, allowedOrigins) {
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
+  // Chrome's storage process can finish writing after the main process exits.
+  const clearProfile = () => fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5 });
   const unreg = registerCleanup(() => {
     try {
       chrome.kill("SIGKILL");
     } catch {
       // ignore
     }
-    fs.rmSync(userDataDir, { recursive: true, force: true });
+    clearProfile();
   });
 
   let stderrBuf = "";
@@ -707,7 +710,7 @@ async function launchChromePage(chromeBin, allowedOrigins) {
   const pageTarget = targets.find((t) => t.type === "page");
   if (!pageTarget?.webSocketDebuggerUrl) {
     await waitForChildExit(chrome, 2000);
-    fs.rmSync(userDataDir, { recursive: true, force: true });
+    clearProfile();
     throw new Error(`No CDP page target found: ${JSON.stringify(targets)}`);
   }
 
@@ -723,7 +726,7 @@ async function launchChromePage(chromeBin, allowedOrigins) {
         chrome.kill("SIGTERM");
         await waitForChildExit(chrome, 5000);
       }
-      fs.rmSync(userDataDir, { recursive: true, force: true });
+      clearProfile();
     },
   };
 }
@@ -739,7 +742,45 @@ async function verifySecurityHeaders(baseUrl) {
   logOk("Strict CSP, X-Content-Type-Options, X-Frame-Options, and Referrer-Policy headers verified");
 }
 
-async function runDemoE2E(chromeBin) {
+// Use the actual provider client with no credentials, quota or host service.
+// In Docker, share only the test container's network and publish no ports.
+async function verifyDecisionProvider(cdp, containerId) {
+  const fixture = path.join(__dirname, "e2e-decision.mjs");
+  const name = `hearth-e2e-decision-${crypto.randomUUID()}`;
+  const mock = containerId
+    ? spawn("docker", ["run", "--rm", "--name", name, "--network", "container:" + containerId,
+        "--read-only", "--cap-drop", "ALL", "--user", "node", "-v", fixture + ":/fixture.mjs:ro",
+        "node:22-slim", "node", "/fixture.mjs"], { stdio: ["ignore", "pipe", "inherit"] })
+    : spawn(process.execPath, [fixture], { stdio: ["ignore", "pipe", "inherit"] });
+  const stop = () => {
+    if (containerId) spawnSync("docker", ["rm", "-f", name], { stdio: "ignore" });
+    if (mock.exitCode === null && mock.signalCode === null) mock.kill();
+  };
+  const unregister = registerCleanup(stop);
+  let timeout;
+  try {
+    const port = await new Promise((resolve, reject) => {
+      timeout = setTimeout(() => reject(new Error("Local decision fixture did not start")), 60_000);
+      mock.once("error", reject);
+      mock.once("exit", () => reject(new Error("Local decision fixture exited before listening")));
+      mock.stdout.once("data", (data) => resolve(Number(data.toString().trim())));
+    });
+    assert.ok(Number.isInteger(port) && port > 0 && port <= 65535);
+    await cdp.clickSelector(".ai-advanced summary");
+    await cdp.focusAndType('.ai-advanced input[type="url"]', `http://127.0.0.1:${port}/v1/decide`);
+    await cdp.clickButtonByText("Test Decision Provider", "main");
+    await cdp.waitFor(
+      `document.querySelector(".ai-check-box.is-ok")?.textContent.includes("Coffee & Cafes (97% confidence")`,
+      "Server returned the loopback fixture's classification",
+    );
+  } finally {
+    clearTimeout(timeout);
+    unregister();
+    stop();
+  }
+}
+
+async function runDemoE2E(chromeBin, migration = false) {
   logStep(`Phase A: Demo Mode Interactive UX E2E (HEARTH_DEMO_MODE=1 on port ${DEMO_PORT})`);
   const server = await startServerInstance({
     name: "demo",
@@ -768,7 +809,17 @@ async function runDemoE2E(chromeBin) {
     // Desktop 1440x900 (Dark + Light Themes)
     // -----------------------------------------------------------------------
     await cdp.setViewport(1440, 900, false);
+    await cdp.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-color-scheme", value: "dark" }],
+    });
     await cdp.navigate(`${server.baseUrl}/`);
+
+    if (migration) {
+      await verifyMonarchImport(cdp);
+      cdp.assertCleanTelemetry("Guided Monarch import");
+      logOk("Monarch migration verified in a fresh vault, with no remote requests or browser errors");
+      return;
+    }
 
     // 1. P0-1 regression: .mobile-menu-btn must NOT be visible on desktop
     await cdp.waitFor(
@@ -798,12 +849,16 @@ async function runDemoE2E(chromeBin) {
     logOk(`P0-1 regression verified: all ${mobileBtnsDesktop.length} .mobile-menu-btn buttons hidden on 1440px desktop`);
 
     // 2. Dashboard: NetWorthChart (3M / 6M / 1Y), Connection Health, Ask Hearth AI + PrivacyBadge, Upcoming Bills
+    await cdp.waitFor(
+      `document.querySelector('[data-testid="sankey-chart"] svg path') && document.querySelector(".variance-spike") && document.body.textContent.includes("StreamFlix")`,
+      "Cash flow and recurring bills loaded",
+    );
     const dashChecks = await cdp.eval(`(() => {
       const text = document.body.textContent ?? "";
       const hero = document.querySelector(".hero-figure")?.textContent?.trim() ?? "";
       const nwSvg = document.querySelector('[data-testid="net-worth-chart"] svg');
       const nwWidth = nwSvg ? nwSvg.getBoundingClientRect().width : 0;
-      const sankey = document.querySelector('svg[aria-label="Monthly Cash Flow Sankey diagram"]');
+      const sankey = document.querySelector('svg[aria-label="Cash Flow Sankey diagram"]');
       const sankeyPaths = sankey ? sankey.querySelectorAll("path").length : 0;
       const sankeyRects = sankey ? sankey.querySelectorAll("rect").length : 0;
       const priceHike = document.querySelector(".variance-spike")?.textContent?.trim() ?? "";
@@ -843,12 +898,13 @@ async function runDemoE2E(chromeBin) {
     logOk(`Dashboard NetWorthChart (3M/6M/1Y, ${Math.round(dashChecks.nwWidth)}px wide), Connection Health & price-hike alerts (${dashChecks.priceHike}) verified`);
 
     // Dashboard Ask Hearth AI + PrivacyBadge
-    await cdp.focusAndType('main input[placeholder*="Ask Hearth"]', "How much did we spend on dining?");
+    await cdp.clickSelector('[aria-label="Ask Hearth AI"]');
+    await cdp.focusAndType('.ask-hearth-input', "How much did we spend on dining?");
     const hasPrivacyBadgeOnAsk = await cdp.eval(
-      `Boolean(document.querySelector('main form [data-privacy-scope]'))`,
+      `Boolean(document.querySelector('.ask-hearth-panel [data-privacy-scope]'))`,
     );
     assert.equal(hasPrivacyBadgeOnAsk, true, "PrivacyBadge must render on Ask Hearth bar");
-    await cdp.clickButtonByText("^Ask Hearth$", "main");
+    await cdp.clickButtonByText("^Ask$", ".ask-hearth-form");
     await cdp.waitFor(
       `(() => {
         const text = document.body.textContent ?? "";
@@ -856,11 +912,12 @@ async function runDemoE2E(chromeBin) {
       })()`,
       "Grounded Ask Hearth response rendered",
     );
+    await cdp.clickSelector('[aria-label="Close Ask Hearth"]');
     logOk("Dashboard Ask Hearth AI Q&A + PrivacyBadge verified");
 
     // Interactive SankeyChart click drilldown -> Transactions with category:... & real matching rows
     const sankeyClickedLabel = await cdp.eval(`(() => {
-      const svg = document.querySelector('svg[aria-label="Monthly Cash Flow Sankey diagram"]');
+      const svg = document.querySelector('svg[aria-label="Cash Flow Sankey diagram"]');
       if (!svg) return null;
       const groups = Array.from(svg.querySelectorAll("g")).filter((g) => {
         if (g.style.cursor !== "pointer") return false;
@@ -878,7 +935,7 @@ async function runDemoE2E(chromeBin) {
 
     await cdp.waitFor(
       `window.location.hash === "#/transactions" &&
-       (document.querySelector(".triage-toolbar input.input")?.value ?? "").startsWith("category:") &&
+       (document.querySelector(".triage-toolbar input.input")?.value ?? "").includes("month:") &&
        document.querySelectorAll('[data-testid^="tx-row-"]').length > 0`,
       `Sankey drilldown (${sankeyClickedLabel}) to Transactions with matching rows`,
     );
@@ -966,7 +1023,7 @@ async function runDemoE2E(chromeBin) {
     await cdp.pressKey("l");
     await cdp.waitFor(
       `document.documentElement.getAttribute("data-theme") === "dark" &&
-       window.localStorage.getItem("hearth_theme") === "dark"`,
+       window.localStorage.getItem("hearth_theme") === null`,
       "L key switches theme back to dark",
     );
     logOk(`Theme toggle & localStorage reload persistence verified (Light active tab contrast ${segContrast.toFixed(1)}:1)`);
@@ -1033,55 +1090,41 @@ async function runDemoE2E(chromeBin) {
     );
     logOk(`Command Palette verified (Ctrl+K, Meta+K, ArrowDown/ArrowUp/Enter -> #/transactions)`);
 
-    // 7. Triage Inbox: live AI Decision Breakdown, A + Z, inline Merchant & Notes edit + Z,
-    //    J/K, V + Z, C + Z, S, P (.privacy-blur), quick filter chips, Delete + Z, N modal
-    // Ensure we are on Triage Inbox with empty search
-    await cdp.clickButtonByText("^Triage Inbox$", '[role="tablist"][aria-label="Ledger filter"]');
-    await cdp.eval(`(() => {
-      const clearBtn = Array.from(document.querySelectorAll(".triage-toolbar button")).find((b) => (b.textContent || "").trim() === "Clear");
-      if (clearBtn) clearBtn.click();
-    })()`);
+    // 7. Triage Inbox: live AI Decision Breakdown, V + Z, inline Merchant & Notes edit + Z,
+    //    J/K, V + Z, C + Z, S, P (.privacy-blur), ledger filters, Delete + Z, N modal
+    const inboxSize = await cdp.eval(`fetch("/api/v1/transactions?unreviewed_only=true").then(r => r.json()).then(rows => rows.length)`);
+    assert.ok(inboxSize > 1);
+    const rowCount = (n) => `document.querySelectorAll('[data-testid^="tx-row-"]').length === ${n}`;
+    const openFirst = async () => {
+      if (!(await cdp.eval("!!document.querySelector('.tx-drawer')"))) {
+        await cdp.clickSelector('[data-testid="tx-row-0"]');
+      }
+    };
+    await cdp.clickButtonByText("^Triage Inbox$", '[aria-label="Ledger filter"]');
     await cdp.waitFor(
-      `document.querySelector('[data-testid="tx-row-0"]')?.getAttribute("data-focused") === "true" &&
-       document.querySelectorAll('[data-testid^="tx-row-"]').length === 12`,
-      "Triage Inbox loaded with 12 unreviewed rows",
+      `${rowCount(inboxSize)} && document.querySelector('[data-testid="tx-row-0"]')?.dataset.focused === "true"`,
+      "All unreviewed rows loaded",
     );
-
-    // Live backend AI Decision Breakdown probability bars in Inspector
-    const aiBreakdown = await cdp.waitFor(
+    await openFirst();
+    const bars = await cdp.waitFor(
       `(() => {
-        const box = document.querySelector('[data-testid="ai-breakdown"]');
-        if (!box) return null;
-        const bars = Array.from(box.querySelectorAll(".prob-bar-fill"));
-        if (bars.length < 2) return null;
-        const widths = bars.map((b) => b.style.width);
-        const hasAcceptBtn = Boolean(box.querySelector("button"));
-        return { barCount: bars.length, widths, hasAcceptBtn };
+        const bars = document.querySelectorAll('[data-testid="ai-breakdown"] .prob-bar-fill');
+        return bars.length >= 2 && document.querySelector(".tx-drawer-actions .btn-primary") && bars.length;
       })()`,
-      "Live AI Decision Breakdown probability bars in Inspector",
+      "Decision breakdown and review action in the transaction drawer",
     );
-    assert.ok(aiBreakdown.barCount >= 2, `Expected >=2 AI probability bars, got ${aiBreakdown.barCount}`);
-    assert.equal(aiBreakdown.hasAcceptBtn, true, "Expected Accept AI suggestion button in AI breakdown");
-
-    // A accepts AI suggestion + Z undo
     await cdp.blurActive();
-    await cdp.pressKey("a");
-    await cdp.waitFor(
-      `document.querySelectorAll('[data-testid^="tx-row-"]').length === 11 &&
-       (document.body.textContent ?? "").includes("Accepted AI suggestion")`,
-      "A key accepts AI suggestion (12 -> 11)",
-    );
+    await cdp.pressKey("v");
+    await cdp.waitFor(`${rowCount(inboxSize - 1)} && document.body.textContent.includes("Reviewed ")`, "V reviews the suggestion");
     await cdp.pressKey("z");
-    await cdp.waitFor(
-      `document.querySelectorAll('[data-testid^="tx-row-"]').length === 12`,
-      "Z key undoes AI acceptance (11 -> 12)",
-    );
+    await cdp.waitFor(rowCount(inboxSize), "Undo restores the unreviewed row");
+    await openFirst();
 
     // Inline Merchant Name edit + save + Z undo
     const origMerchant = await cdp.eval(
       `document.querySelector('input[aria-label="Edit merchant name"]')?.value ?? ""`,
     );
-    assert.ok(origMerchant.length > 0, "Expected initial merchant name in Inspector");
+    assert.ok(origMerchant.length > 0, "Expected initial merchant name in transaction drawer");
     await cdp.focusAndType('input[aria-label="Edit merchant name"]', "E2E Renamed Merchant");
     await cdp.pressKey("Enter");
     await cdp.waitFor(
@@ -1098,19 +1141,19 @@ async function runDemoE2E(chromeBin) {
 
     // Inline Notes edit + save + Z undo
     const origNotes = await cdp.eval(
-      `document.querySelector('textarea[aria-label="Edit transaction notes"]')?.value ?? ""`,
+      `document.querySelector('input[aria-label="Transaction note"]')?.value ?? ""`,
     );
-    await cdp.focusAndType('textarea[aria-label="Edit transaction notes"]', "E2E receipt verified");
+    await cdp.focusAndType('input[aria-label="Transaction note"]', "E2E receipt verified");
     await cdp.pressKey("Enter");
     await cdp.waitFor(
-      `document.querySelector('textarea[aria-label="Edit transaction notes"]')?.value === "E2E receipt verified" &&
+      `document.querySelector('input[aria-label="Transaction note"]')?.value === "E2E receipt verified" &&
        (document.body.textContent ?? "").includes("Saved notes")`,
       "Inline notes saved",
     );
     await cdp.blurActive();
     await cdp.pressKey("z");
     await cdp.waitFor(
-      `document.querySelector('textarea[aria-label="Edit transaction notes"]')?.value === ${JSON.stringify(origNotes)}`,
+      `document.querySelector('input[aria-label="Transaction note"]')?.value === ${JSON.stringify(origNotes)}`,
       "Z key undoes inline notes edit",
     );
 
@@ -1127,24 +1170,20 @@ async function runDemoE2E(chromeBin) {
     );
     await cdp.pressKey("v");
     await cdp.waitFor(
-      `document.querySelectorAll('[data-testid^="tx-row-"]').length === 11`,
+      rowCount(inboxSize - 1),
       "V key marks row 0 reviewed",
     );
     await cdp.pressKey("z");
     await cdp.waitFor(
-      `document.querySelectorAll('[data-testid^="tx-row-"]').length === 12`,
+      rowCount(inboxSize),
       "Z key undoes review",
     );
     await cdp.pressKey("c");
-    await cdp.waitFor(
-      `document.querySelector(".triage-inspector")?.textContent?.includes("Assign Category")`,
-      "C key opens Category Picker",
-    );
-    await cdp.clickButtonByText("Groceries", ".triage-inspector");
-    await cdp.waitFor(
-      `!document.querySelector(".triage-inspector")?.textContent?.includes("Assign Category")`,
-      "Inline category assignment closes picker",
-    );
+    const category = '.tx-drawer select[aria-label="Category"]';
+    await cdp.waitFor(`document.activeElement.matches('${category}')`, "C focuses category");
+    const groceries = await cdp.eval(`Array.from(document.activeElement.options).find(o => o.textContent.startsWith("Groceries"))?.value`);
+    assert.ok(groceries, "Groceries is a category option");
+    await cdp.setSelectValue(category, groceries);
     await cdp.blurActive();
     await cdp.pressKey("z");
     await cdp.waitFor(`(document.body.textContent ?? "").includes("Undid:")`, "Z undoes category assignment");
@@ -1176,46 +1215,25 @@ async function runDemoE2E(chromeBin) {
       "P disables .privacy-blur",
     );
 
-    // Quick filter chips (is:pending, amount:>100)
-    await cdp.clickButtonByText("^is:pending$", ".triage-toolbar");
-    await cdp.waitFor(
-      `(document.querySelector(".triage-toolbar input.input")?.value ?? "").includes("is:pending") &&
-       document.querySelectorAll('[data-testid^="tx-row-"]').length > 0 &&
-       document.querySelectorAll('[data-testid^="tx-row-"]').length < 12`,
-      "is:pending quick filter chip filters to pending rows",
-    );
-    await cdp.clickButtonByText("^is:pending$", ".triage-toolbar");
-    await cdp.waitFor(
-      `document.querySelectorAll('[data-testid^="tx-row-"]').length === 12`,
-      "Toggling is:pending off restores 12 rows",
-    );
-
-    await cdp.clickButtonByText("^amount:>100$", ".triage-toolbar");
-    await cdp.waitFor(
-      `(document.querySelector(".triage-toolbar input.input")?.value ?? "").includes("amount:>100") &&
-       document.querySelectorAll('[data-testid^="tx-row-"]').length > 0 &&
-       document.querySelectorAll('[data-testid^="tx-row-"]').length < 12`,
-      "amount:>100 quick filter chip filters high-value rows",
-    );
-    await cdp.clickButtonByText("^Clear$", ".triage-toolbar");
-    await cdp.waitFor(
-      `document.querySelectorAll('[data-testid^="tx-row-"]').length === 12`,
-      "Clear button restores 12 rows",
-    );
-
-    // Delete transaction + Z undo
-    await cdp.clickButtonByText("Delete Transaction", ".triage-inspector");
-    await cdp.waitFor(
-      `document.querySelectorAll('[data-testid^="tx-row-"]').length === 11 &&
-       (document.body.textContent ?? "").includes("Deleted ")`,
-      "Delete Transaction removes row (12 -> 11)",
-    );
+    // The Pending shortcut searches all accounts. Restore the inbox before
+    // testing the amount query, then verify that resetting keeps its scope.
+    const search = 'document.querySelector(".ledger-search-input").value';
+    await cdp.clickButtonByText("^Pending$", ".triage-toolbar");
+    await cdp.waitFor(`${search}.includes("is:pending") && !(${rowCount(0)}) && document.querySelectorAll('[data-testid^="tx-row-"]').length < ${inboxSize}`, "Pending filter");
+    await cdp.clickButtonByText("^Pending$", ".triage-toolbar");
+    await cdp.waitFor(`${search} === "" && document.querySelectorAll('[data-testid^="tx-row-"]').length > ${inboxSize}`, "Pending toggles off");
+    await cdp.clickButtonByText("^Triage Inbox$", '[aria-label="Ledger filter"]');
+    await cdp.waitFor(rowCount(inboxSize), "Restore triage");
+    await cdp.focusAndType(".ledger-search-input", "amount:>100");
+    await cdp.waitFor(`${search} === "amount:>100" && !(${rowCount(0)}) && document.querySelectorAll('[data-testid^="tx-row-"]').length < ${inboxSize}`, "Amount filter");
+    await cdp.clickButtonByText("^Reset filters$", ".triage-toolbar");
+    await cdp.waitFor(rowCount(inboxSize), "Reset restores triage");
+    await openFirst();
+    await cdp.clickButtonByText("Delete Transaction", ".tx-drawer");
+    await cdp.waitFor(`${rowCount(inboxSize - 1)} && document.body.textContent.includes("Deleted ")`, "Delete transaction");
     await cdp.blurActive();
     await cdp.pressKey("z");
-    await cdp.waitFor(
-      `document.querySelectorAll('[data-testid^="tx-row-"]').length === 12`,
-      "Z key undoes Delete Transaction (11 -> 12)",
-    );
+    await cdp.waitFor(rowCount(inboxSize), "Undo restores the deleted row");
 
     // N opens NewTransactionModal and creates a manual transaction
     await cdp.blurActive();
@@ -1249,7 +1267,7 @@ async function runDemoE2E(chromeBin) {
       "Created manual transaction visible in All Transactions ledger",
     );
     logOk(
-      `Triage Inbox verified (AI ${aiBreakdown.barCount} prob bars, A/Z, Merchant & Notes edit/Z, J/K/V/C/S/P, quick chips, Delete/Z, N manual tx)`,
+      `Triage Inbox verified (AI ${bars} prob bars, review/Z, Merchant & Notes edit/Z, J/K/V/C/S/P, quick chips, Delete/Z, N manual tx)`,
     );
 
     // 8. Spend Pulse: < Month > nav, 4 baseline tabs, Pace Adjusted toggle, clickable category & driver drilldowns
@@ -1297,7 +1315,7 @@ async function runDemoE2E(chromeBin) {
     await cdp.clickSelector("main table.data-table tbody tr:not(.table-group-row)", "Spend Pulse category row");
     await cdp.waitFor(
       `window.location.hash === "#/transactions" &&
-       (document.querySelector(".triage-toolbar input.input")?.value ?? "").startsWith("category:") &&
+       (document.querySelector(".triage-toolbar input.input")?.value ?? "").includes("category:") &&
        document.querySelectorAll('[data-testid^="tx-row-"]').length > 0`,
       "Spend Pulse category row drilldown to Transactions",
     );
@@ -1346,7 +1364,7 @@ async function runDemoE2E(chromeBin) {
     await cdp.clickButtonByText("^Save Rule$", "main");
     await cdp.waitFor(
       `(document.body.textContent ?? "").includes("E2E Osteria Rule") &&
-       Boolean(document.querySelector('button[aria-label="Move E2E Osteria Rule up"]'))`,
+       Boolean(document.querySelector('button[aria-label="Move E2E Osteria Rule up"]:enabled'))`,
       "Created E2E Osteria Rule in Ordered Rules table",
     );
 
@@ -1362,7 +1380,7 @@ async function runDemoE2E(chromeBin) {
     const idxBefore = await getRuleRowIndex();
     assert.ok(idxBefore >= 1, `Expected new rule at index >= 1, got ${idxBefore}`);
 
-    await cdp.clickSelector('button[aria-label="Move E2E Osteria Rule up"]', "Move E2E Osteria Rule up");
+    await cdp.clickSelector('button[aria-label="Move E2E Osteria Rule up"]:enabled', "Move E2E Osteria Rule up");
     await cdp.waitFor(
       `(() => {
         const tables = Array.from(document.querySelectorAll("main table.data-table"));
@@ -1373,7 +1391,7 @@ async function runDemoE2E(chromeBin) {
       "Rule moved up in priority",
     );
 
-    await cdp.clickSelector('button[aria-label="Move E2E Osteria Rule down"]', "Move E2E Osteria Rule down");
+    await cdp.clickSelector('button[aria-label="Move E2E Osteria Rule down"]:enabled', "Move E2E Osteria Rule down");
     await cdp.waitFor(
       `(() => {
         const tables = Array.from(document.querySelectorAll("main table.data-table"));
@@ -1394,26 +1412,26 @@ async function runDemoE2E(chromeBin) {
 
     // 10. Recurring: Re-detect Recurring Bills + price-hike badges
     await cdp.clickButtonByText("^Recurring$", ".sidebar-nav");
+    await cdp.clickButtonByText("^List$", "main");
     await cdp.waitFor(
       `(document.body.textContent ?? "").includes("Detected Recurring Series") &&
-       Boolean(document.querySelector("main .variance-spike"))`,
+       Array.from(document.querySelectorAll("main .pill-badge.tone-red")).some(badge => badge.textContent.includes("%"))`,
       "Recurring page with price-hike badge",
     );
     await cdp.clickButtonByText("Re-detect Recurring Bills", "main");
     await cdp.waitFor(
       `/Detected \\d+ recurring/i.test(document.body.textContent ?? "") &&
-       Boolean(document.querySelector("main .variance-spike"))`,
+       Array.from(document.querySelectorAll("main .pill-badge.tone-red")).some(badge => badge.textContent.includes("%"))`,
       "Re-detect Recurring Bills completed with price-hike badges",
     );
     logOk("Recurring verified (Re-detect Recurring Bills + price-hike alerts)");
 
     // 11. Reports: 12-Month Net Worth & Income vs Expense SVG charts, Saved Report CRUD, Top Merchants drilldown
     await cdp.clickButtonByText("^Reports$", ".sidebar-nav");
-    await cdp.waitFor(
-      `document.querySelectorAll('[data-testid="reports-networth-chart"] svg rect').length >= 6 &&
-       document.querySelectorAll('[data-testid="income-expense-chart"] svg rect').length >= 12`,
-      "Reports 12-Month Net Worth & Income vs Expense SVG charts",
-    );
+    await cdp.clickButtonByText("^Net Worth$", "main");
+    await cdp.waitFor(`document.querySelectorAll('[data-testid="reports-networth-chart"] svg rect').length >= 6`, "Net worth bars");
+    await cdp.clickButtonByText("^Trends$", "main");
+    await cdp.waitFor(`document.querySelectorAll('[data-testid="income-expense-chart"] svg rect').length >= 12`, "Income vs expense bars");
 
     // Create + click + delete Saved Report
     await cdp.focusAndType('main input[placeholder="New report name..."]', "Q4 E2E Review");
@@ -1428,13 +1446,15 @@ async function runDemoE2E(chromeBin) {
       "Clicked Saved Report Q4 E2E Review",
     );
     await cdp.clickSelector('button[aria-label="Delete saved report Q4 E2E Review"]', "Delete Q4 E2E Review");
+    await cdp.clickSelector('[aria-label="Confirm delete saved report Q4 E2E Review"]');
     await cdp.waitFor(
       `!document.querySelector('button[aria-label="Delete saved report Q4 E2E Review"]')`,
       "Deleted Saved Report Q4 E2E Review",
     );
 
     // Top Merchants drilldown
-    await cdp.clickSelector("main table.data-table tbody tr", "Top Merchants first row");
+    await cdp.clickButtonByText("^Spending$", "main");
+    await cdp.clickSelector("main .reports-merchant-row", "First merchant");
     await cdp.waitFor(
       `window.location.hash === "#/transactions" &&
        (document.querySelector(".triage-toolbar input.input")?.value ?? "").trim().length > 0 &&
@@ -1443,45 +1463,10 @@ async function runDemoE2E(chromeBin) {
     );
     logOk("Reports verified (Net Worth & Income vs Expense SVG charts, Saved Report create/click/delete, Top Merchants drilldown)");
 
-    // 12. Import & Monarch: Load Sample Monarch Export + duplicate detection + commit
-    await cdp.clickButtonByText("^Import & Monarch$", ".sidebar-nav");
-    await cdp.waitFor(
-      `(document.body.textContent ?? "").includes("Monarch Money Migration Wizard")`,
-      "Import & Monarch page load",
-    );
-    await cdp.clickButtonByText("Load Sample Monarch Export", "main");
-    await cdp.waitFor(
-      `(document.body.textContent ?? "").includes("Import Preview") && (document.body.textContent ?? "").includes("REI Co-op")`,
-      "Sample Monarch preview rendered",
-    );
-    await cdp.clickButtonByText("Commit \\d+ New Rows", "main");
-    await cdp.waitFor(
-      `(document.body.textContent ?? "").includes("Import Committed")`,
-      "Sample Monarch commit completed",
-    );
-
-    const mixedCsv = [
-      "Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags",
-      "2026-12-14,Whole Foods Market,Groceries,Household Sapphire Reserve,WHOLEFDS MKT #10421,Weekly groceries,-142.85,",
-      "2026-12-15,Patagonia,Shopping,Household Sapphire Reserve,PATAGONIA SEATTLE,Rain shell,-129.00,",
-    ].join("\n");
-    await cdp.focusAndType("main textarea", mixedCsv);
-    await cdp.clickButtonByText("Preview & Check Duplicates", "main");
-    await cdp.waitFor(
-      `(document.body.textContent ?? "").includes("1 New") &&
-       (document.body.textContent ?? "").includes("1 Duplicates Detected") &&
-       (document.body.textContent ?? "").includes("Duplicate (Skipped)")`,
-      "Mixed Monarch preview showing 1 New + 1 Duplicate",
-    );
-    await cdp.clickButtonByText("Commit 1 New Rows", "main");
-    await cdp.waitFor(
-      `(document.body.textContent ?? "").includes("Imported 1 new transactions and skipped 1 duplicates")`,
-      "Mixed Monarch commit inserted only the 1 new row",
-    );
-    logOk("Import & Monarch verified (sample export + duplicate detection + new-only commit)");
-
+    // 12. Monarch runs first to keep its imported history isolated from this ledger.
     // 13. Settings: Local-Only pill switch (role="switch"), Test Decision Provider, What Left My Server, JSON/CSV exports
-    await cdp.clickButtonByText("^Privacy & Settings$", ".sidebar-nav");
+    await cdp.clickButtonByText("^Settings$", ".sidebar-nav");
+    await cdp.clickSelector("#settings-tab-privacy");
     await cdp.waitFor(
       `Boolean(document.querySelector('button[role="switch"][aria-label="Toggle Local-Only Mode"]')) &&
        (document.body.textContent ?? "").includes("What Left My Server")`,
@@ -1503,13 +1488,9 @@ async function runDemoE2E(chromeBin) {
       `Local-Only pill switch restored to ${initialSwitchState}`,
     );
 
-    // Test Decision Provider
-    await cdp.clickButtonByText("Test Decision Provider", "main");
-    await cdp.waitFor(
-      `(document.body.textContent ?? "").includes("Test Classification:") &&
-       (document.body.textContent ?? "").includes("ms")`,
-      "Test Decision Provider returned classification result",
-    );
+    await cdp.clickSelector("#settings-tab-ai");
+    await verifyDecisionProvider(cdp, server.containerId);
+    await cdp.clickSelector("#settings-tab-privacy");
 
     // What Left My Server network_log
     const netLogInfo = await cdp.waitFor(
@@ -1529,6 +1510,7 @@ async function runDemoE2E(chromeBin) {
     assert.equal(netLogInfo.hasLocalScope, true, "network_log rows must render PrivacyBadge");
 
     // JSON & CSV export endpoints return HTTP 200
+    await cdp.clickSelector("#settings-tab-data");
     const exportCheck = await cdp.eval(`(async () => {
       const jsonHref = document.querySelector('a[download="hearth-export.json"]')?.getAttribute("href") || "/api/v1/export/json";
       const csvHref = document.querySelector('a[download="hearth-transactions.csv"]')?.getAttribute("href") || "/api/v1/export/csv";
@@ -1577,7 +1559,7 @@ async function runDemoE2E(chromeBin) {
       "Mobile drawer closes cleanly",
     );
 
-    // Triage Inspector starts CLOSED on mobile, opens on tapping a row, closes via Close (×) button
+    // The inline transaction drawer is closed until the first tap
     await cdp.clickSelector('button[aria-label="Open navigation"]', "Open navigation button");
     await cdp.waitFor(`document.querySelector("aside.sidebar")?.classList.contains("open")`, "Drawer open");
     await cdp.clickButtonByText("^Triage & Ledger", ".sidebar-nav");
@@ -1587,36 +1569,12 @@ async function runDemoE2E(chromeBin) {
       "Mobile Triage & Ledger loaded",
     );
 
-    const mobileInspectorInitial = await cdp.eval(`(() => {
-      const el = document.querySelector("aside.triage-inspector");
-      return {
-        exists: Boolean(el),
-        hasClosedClass: el?.classList.contains("closed-mobile") ?? false,
-        display: el ? getComputedStyle(el).display : null,
-      };
-    })()`);
-    assert.equal(mobileInspectorInitial.exists, true, "Triage Inspector must exist in DOM");
-    assert.equal(mobileInspectorInitial.hasClosedClass, true, "Triage Inspector must start with .closed-mobile on 390px");
-    assert.equal(mobileInspectorInitial.display, "none", "Triage Inspector must be hidden (display:none) initially on 390px");
-
-    await cdp.clickSelector('[data-testid="tx-row-0"]', "Tap first transaction row on mobile");
-    await cdp.waitFor(
-      `(() => {
-        const el = document.querySelector("aside.triage-inspector");
-        return Boolean(el) && !el.classList.contains("closed-mobile") && getComputedStyle(el).display !== "none";
-      })()`,
-      "Triage Inspector opens on tapping a row on mobile",
-    );
-
-    await cdp.clickSelector('button[aria-label="Close inspector"]', "Close inspector button (×)");
-    await cdp.waitFor(
-      `(() => {
-        const el = document.querySelector("aside.triage-inspector");
-        return Boolean(el) && el.classList.contains("closed-mobile") && getComputedStyle(el).display === "none";
-      })()`,
-      "Triage Inspector closes via Close (×) button on mobile",
-    );
-    logOk("Mobile 390x844 Triage Inspector verified (starts closed -> opens on row tap -> closes via ×)");
+    assert.equal(await cdp.eval('!!document.querySelector(".tx-drawer")'), false);
+    await openFirst();
+    await cdp.waitFor('document.querySelector(".tx-drawer")?.offsetHeight > 0', "Mobile transaction drawer opens");
+    await cdp.clickSelector('[data-testid="tx-row-0"]');
+    await cdp.waitFor('!document.querySelector(".tx-drawer")', "Mobile transaction drawer closes");
+    logOk("Mobile transaction drawer opens and closes on row tap");
 
     // Check horizontal overflow (scrollWidth <= 390) across all 9 routes
     const mobileRoutes = [
@@ -1628,7 +1586,7 @@ async function runDemoE2E(chromeBin) {
       "Recurring",
       "Reports",
       "Import & Monarch",
-      "Privacy & Settings",
+      "Settings",
     ];
     for (const label of mobileRoutes) {
       await cdp.clickSelector('button[aria-label="Open navigation"]', "Open navigation button");
@@ -1656,8 +1614,11 @@ async function runDemoE2E(chromeBin) {
     cdp.assertCleanTelemetry("Demo Mode");
     logOk("Zero console errors, zero uncaught exceptions, zero external network requests in Demo Mode");
   } finally {
-    if (browser) await browser.close();
-    await server.stop();
+    try {
+      await browser?.close();
+    } finally {
+      await server.stop();
+    }
   }
 }
 
@@ -1730,12 +1691,15 @@ async function runProductionE2E(chromeBin) {
     await cdp.waitFor(
       `Boolean(document.querySelector('section[aria-label="Welcome to Hearth Money"]')) &&
        (document.body.textContent ?? "").includes("Welcome to Hearth Money — Get Started") &&
-       Boolean(document.querySelector('[data-testid="sankey-empty"]')) &&
+       !document.querySelector('[data-testid="sankey-chart"]') &&
        !document.querySelector(".demo-bar") &&
-       (document.body.textContent ?? "").includes("Sign Out")`,
+       !!document.querySelector('[aria-label="Sign Out"]')`,
       "Empty Production Dashboard shows Welcome/Get Started onboarding + clean empty Sankey",
     );
     logOk("Empty Production Dashboard verified (Welcome/Get Started onboarding card, clean empty Sankey, zero Demo Bar)");
+
+    await verifyMonarchSampleSafety(cdp);
+    logOk("Monarch sample is preview-only in an empty production vault");
 
     // 3. Create real manual account via + Add Manual Account modal
     await cdp.clickButtonByText("Add Manual Account", 'section[aria-label="Welcome to Hearth Money"]');
@@ -1766,15 +1730,16 @@ async function runProductionE2E(chromeBin) {
     logOk(`Created manual account "${accountName}" ($12,500.00) via + Add Manual Account modal`);
 
     // 4. Load 12-Month Sample Data (via Settings) -> Sample Data pill, positive Net Worth, 7+ sample accounts, ~600 txs, Spend Pulse, Triage AI bars
-    await cdp.clickButtonByText("^Privacy & Settings$", ".sidebar-nav");
+    await cdp.clickButtonByText("^Settings$", ".sidebar-nav");
+    await cdp.clickSelector("#settings-tab-data");
     await cdp.waitFor(
       `Boolean(document.querySelector('[data-testid="sandbox-settings-card"]'))`,
       "Settings Sample/Sandbox Dataset card rendered",
     );
     await cdp.clickButtonByText("Load 12-Month Sample Data", '[data-testid="sandbox-settings-card"]');
     await cdp.waitFor(
-      `Boolean(document.querySelector(".sample-data-banner")) &&
-       (document.querySelector(".sample-data-banner")?.textContent ?? "").includes("Sample Data") &&
+      `Boolean(document.querySelector(".sidebar-sample-pill")) &&
+       (document.querySelector(".sidebar-sample-pill")?.textContent ?? "").includes("Sample Data") &&
        (document.querySelector('[data-testid="sandbox-settings-card"]')?.textContent ?? "").includes("Sample Data Active")`,
       "Sample Data status pill and active sandbox state appeared",
     );
@@ -1815,6 +1780,7 @@ async function runProductionE2E(chromeBin) {
 
     // Verify Triage AI Decision Breakdown probability bars
     await cdp.clickButtonByText("^Triage & Ledger", ".sidebar-nav");
+    await cdp.clickSelector('[data-testid="tx-row-0"]');
     await cdp.waitFor(
       `document.querySelectorAll('[data-testid="ai-breakdown"] .prob-bar-fill').length >= 2`,
       "Triage AI Decision Breakdown probability bars rendered in Production sandbox",
@@ -1824,9 +1790,9 @@ async function runProductionE2E(chromeBin) {
     );
 
     // 5. Clear Sample Data -> sample removed while Emergency Cash Reserve ($12,500.00) & admin remain intact
-    await cdp.clickButtonByText("^Clear$", ".sample-data-banner");
+    await cdp.clickButtonByText("^Clear$", ".sidebar-sample-pill");
     await cdp.waitFor(
-      `!document.querySelector(".sample-data-banner") &&
+      `!document.querySelector(".sidebar-sample-pill") &&
        (document.body.textContent ?? "").includes("Cleared sample dataset")`,
       "Clear Sample Data removed Sample Data status pill",
     );
@@ -1850,8 +1816,10 @@ async function runProductionE2E(chromeBin) {
     assert.equal(afterClear.transactions, 0, `Expected 0 transactions after clear, got ${afterClear.transactions}`);
     logOk(`Clear Sample Data verified (sample removed cleanly; "${accountName}" $12,500.00 & admin intact)`);
 
+    await verifyMonarchPersistence(cdp, false);
+
     // 6. Sign Out -> restart container on same /data + HEARTH_MASTER_KEY_FILE -> Sign In -> persistence
-    await cdp.clickButtonByText("Sign Out", ".sidebar-footer");
+    await cdp.clickSelector('[aria-label="Sign Out"]');
     await cdp.waitFor(
       `document.querySelector("h1")?.textContent?.includes("Sign In") &&
        !(document.body.textContent ?? "").includes("Initialize Household Vault")`,
@@ -1884,7 +1852,7 @@ async function runProductionE2E(chromeBin) {
     await cdp.focusAndType("#auth-password", adminPass);
     await cdp.clickButtonByText("^Sign In$");
     await cdp.waitFor(
-      `(document.body.textContent ?? "").includes("Sign Out") &&
+      `!!document.querySelector('[aria-label="Sign Out"]') &&
        Boolean(document.querySelector(".sidebar-nav"))`,
       "Logged back in after container restart",
     );
@@ -1896,8 +1864,11 @@ async function runProductionE2E(chromeBin) {
     );
     logOk(`Persisted account "${accountName}" ($12,500.00) verified across container restart`);
 
+    await verifyMonarchPersistence(cdp, true);
+    logOk("Private Monarch history and review decisions survived restart without duplicate rows");
+
     // 7. Verify raw hearth.db on disk is SQLCipher-encrypted
-    await cdp.clickButtonByText("Sign Out", ".sidebar-footer");
+    await cdp.clickSelector('[aria-label="Sign Out"]');
     await cdp.waitFor(`document.querySelector("h1")?.textContent?.includes("Sign In")`, "Signed out cleanly");
 
     await server.stop();
@@ -1907,24 +1878,20 @@ async function runProductionE2E(chromeBin) {
     const dbBytes = fs.readFileSync(dbHostPath);
     assert.ok(dbBytes.length >= 4096, `Expected non-empty SQLCipher DB file, got ${dbBytes.length} bytes`);
     const sqlitePlaintextHeader = Buffer.from("SQLite format 3\0", "utf8");
-    assert.equal(
-      dbBytes.subarray(0, 16).equals(sqlitePlaintextHeader),
-      false,
-      "hearth.db header must NOT match plaintext SQLite format 3\\0",
-    );
-    assert.equal(
-      dbBytes.includes(Buffer.from(accountName, "utf8")),
-      false,
-      "hearth.db on disk must not contain plaintext account name",
-    );
-    assert.equal(
-      dbBytes.includes(Buffer.from(adminEmail, "utf8")),
-      false,
-      "hearth.db on disk must not contain plaintext user email",
-    );
-    logOk(
-      `Raw hearth.db (${dbBytes.length} bytes) verified SQLCipher-encrypted (header != "SQLite format 3\\0", zero plaintext strings)`,
-    );
+    assert.equal(dbBytes.subarray(0, 16).equals(sqlitePlaintextHeader), false, "Plaintext database header");
+    // Docker can exit with uncheckpointed changes in the write-ahead log.
+    // Check the import even when the main database contains only one page.
+    const files = [dbHostPath, dbHostPath + "-wal", dbHostPath + "-journal"].filter(f => fs.existsSync(f));
+    let bytesChecked = 0;
+    for (const file of files) {
+      const data = file === dbHostPath ? dbBytes : fs.readFileSync(file);
+      bytesChecked += data.length;
+      for (const value of [accountName, adminEmail, "Copper Canyon Books", "Quiet library"]) {
+        assert.equal(data.includes(Buffer.from(value)), false, "Unexpected plaintext in " + path.basename(file));
+      }
+    }
+    assert.ok(bytesChecked > 4096, "Expected data pages for the saved import");
+    logOk("SQLCipher database and journals checked for plaintext account and import fields (" + bytesChecked + " bytes)");
 
     // 8. CLI `--seed-sample-data` populates persistent DB cleanly without touching admin user
     const cliSeed = runServerCli({
@@ -1960,8 +1927,8 @@ async function runProductionE2E(chromeBin) {
     await cdp.focusAndType("#auth-password", adminPass);
     await cdp.clickButtonByText("^Sign In$");
     await cdp.waitFor(
-      `Boolean(document.querySelector(".sample-data-banner")) &&
-       (document.querySelector(".sample-data-banner")?.textContent ?? "").includes("Sample Data")`,
+      `Boolean(document.querySelector(".sidebar-sample-pill")) &&
+       (document.querySelector(".sidebar-sample-pill")?.textContent ?? "").includes("Sample Data")`,
       "CLI-seeded Sample Data banner visible after Sign In",
     );
     const cliSeededStats = await cdp.eval(`(async () => {
@@ -1986,9 +1953,12 @@ async function runProductionE2E(chromeBin) {
     logOk("Zero console errors, zero uncaught exceptions, zero external network requests in Production Mode");
   } finally {
     unregTmp();
-    if (browser) await browser.close();
-    if (server) await server.stop();
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    try {
+      await browser?.close();
+    } finally {
+      await server?.stop();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   }
 }
 
@@ -2011,6 +1981,8 @@ async function main() {
     logOk(`Built ${DOCKER_IMAGE}`);
   }
 
+  await runDemoE2E(chromeBin, true);
+  if (process.env.HEARTH_E2E_MONARCH_ONLY === "1") return;
   await runDemoE2E(chromeBin);
   await runProductionE2E(chromeBin);
 

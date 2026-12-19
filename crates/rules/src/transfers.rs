@@ -48,16 +48,22 @@ fn is_likely_transfer_account_pair(a: Option<AccountType>, b: Option<AccountType
             | (Some(AccountType::Savings), Some(AccountType::Checking))
             | (Some(AccountType::Checking), Some(AccountType::Investment))
             | (Some(AccountType::Investment), Some(AccountType::Checking))
-            | (Some(AccountType::Checking), Some(AccountType::Loan | AccountType::Mortgage))
-            | (Some(AccountType::Loan | AccountType::Mortgage), Some(AccountType::Checking))
+            | (
+                Some(AccountType::Checking),
+                Some(AccountType::Loan | AccountType::Mortgage)
+            )
+            | (
+                Some(AccountType::Loan | AccountType::Mortgage),
+                Some(AccountType::Checking)
+            )
     )
 }
 
 /// Detects unpaired internal transfer candidates across different accounts.
 ///
 /// `max_days_apart` defaults to 3 days in standard usage.
-pub fn detect_transfer_pairs(
-    transactions: &[Transaction],
+pub fn detect_transfer_pairs<'a>(
+    transactions: impl IntoIterator<Item = &'a Transaction>,
     accounts: &[Account],
     max_days_apart: i64,
 ) -> Vec<TransferCandidate> {
@@ -67,7 +73,11 @@ pub fn detect_transfer_pairs(
         .collect();
 
     let mut outflows: Vec<(&Transaction, NaiveDate)> = Vec::new();
-    let mut inflows: Vec<(&Transaction, NaiveDate)> = Vec::new();
+    if max_days_apart < 0 {
+        return Vec::new();
+    }
+    // Limit a multi-year search to the same currency, amount and date window.
+    let mut inflows: HashMap<_, Vec<(&Transaction, NaiveDate)>> = HashMap::new();
 
     for tx in transactions {
         if tx.is_hidden || tx.transfer_pair_id.is_some() || tx.amount_cents == 0 {
@@ -79,26 +89,32 @@ pub fn detect_transfer_pairs(
         if tx.amount_cents < 0 {
             outflows.push((tx, date));
         } else {
-            inflows.push((tx, date));
+            inflows
+                .entry((tx.currency.as_str(), tx.amount_cents.unsigned_abs()))
+                .or_default()
+                .push((tx, date));
         }
     }
 
+    for bucket in inflows.values_mut() {
+        bucket.sort_unstable_by_key(|(_, date)| *date);
+    }
     let mut scored: Vec<TransferCandidate> = Vec::new();
     for (out_tx, out_date) in &outflows {
-        for (in_tx, in_date) in &inflows {
+        let Some(bucket) =
+            inflows.get(&(out_tx.currency.as_str(), out_tx.amount_cents.unsigned_abs()))
+        else {
+            continue;
+        };
+        let from =
+            bucket.partition_point(|(_, date)| (*out_date - *date).num_days() > max_days_apart);
+        let to =
+            bucket.partition_point(|(_, date)| (*date - *out_date).num_days() <= max_days_apart);
+        for (in_tx, in_date) in &bucket[from..to] {
             if out_tx.account_id == in_tx.account_id {
                 continue;
             }
-            if out_tx.currency != in_tx.currency {
-                continue;
-            }
-            if -out_tx.amount_cents != in_tx.amount_cents {
-                continue;
-            }
             let diff_days = (*in_date - *out_date).num_days().abs();
-            if diff_days > max_days_apart {
-                continue;
-            }
 
             let mut confidence = 0.72_f64;
             if diff_days == 0 {
@@ -157,10 +173,7 @@ pub fn detect_transfer_pairs(
 /// reciprocally linking `transfer_pair_id` on both transactions.
 ///
 /// Returns the number of pairs linked.
-pub fn link_transfer_pairs(
-    transactions: &mut [Transaction],
-    pairs: &[TransferCandidate],
-) -> usize {
+pub fn link_transfer_pairs(transactions: &mut [Transaction], pairs: &[TransferCandidate]) -> usize {
     let mut idx_by_id: HashMap<String, usize> = HashMap::with_capacity(transactions.len());
     for (idx, tx) in transactions.iter().enumerate() {
         idx_by_id.insert(tx.id.clone(), idx);
@@ -256,7 +269,13 @@ mod tests {
         ];
 
         let mut txs = vec![
-            make_tx("tx-out", "checking", "2026-12-10", "Chase Credit Card Autopay", -125000),
+            make_tx(
+                "tx-out",
+                "checking",
+                "2026-12-10",
+                "Chase Credit Card Autopay",
+                -125000,
+            ),
             make_tx("tx-in", "credit", "2026-12-12", "Payment Thank You", 125000),
             // Same account opposite amounts must NOT pair as cross-account transfer.
             make_tx("tx-same-a", "checking", "2026-12-05", "Refundable", -5000),

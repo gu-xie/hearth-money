@@ -140,6 +140,23 @@ pub async fn dispatch_tunnel_request(
         }
     };
 
+    // The relay receives one base64-encoded WebSocket message per response.
+    // Avoid disconnecting the whole vault if an older client requests a
+    // large uncompressed preview. Leave headroom under the 32 MiB ceiling.
+    if collected.len() > 23 * 1024 * 1024
+        && matches!(
+            frame.path.as_str(),
+            "/api/v1/import/monarch/preview" | "/api/v1/import/preview"
+        )
+    {
+        return TunnelHttpResponseFrame {
+            kind: "http_response".into(),
+            request_id,
+            status: 413,
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+            body_base64: BASE64.encode(r#"{"error":"The preview is too large. Import smaller date ranges or one account at a time."}"#),
+        };
+    }
     TunnelHttpResponseFrame {
         kind: "http_response".to_string(),
         request_id,

@@ -1120,7 +1120,7 @@ export const DashboardPage: React.FC = () => {
                   Import Monarch, CSV, or OFX
                 </div>
                 <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4, lineHeight: 1.45 }}>
-                  Drop a Monarch Money export or bank statement to import years of history
+                  Match Monarch transactions and balances to your banks, or import a statement
                 </div>
               </div>
             </button>

@@ -11,7 +11,7 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use hearth_core::types::{Rule, RuleActions, RuleConditions, RuleDryRunResult, Transaction};
-use hearth_rules::{apply_rules, dry_run_single_rule};
+use hearth_rules::{engine::PreparedRules, dry_run_single_rule};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -246,7 +246,7 @@ async fn apply_rules_retroactively(
     AuthUser(user): AuthUser,
 ) -> ApiResult<Json<ApplyRulesResponse>> {
     let db = state.lock_db()?;
-    let rules = load_all_rules(db.conn())?;
+    let rules = PreparedRules::new(load_all_rules(db.conn())?)?;
     let txs = load_visible_transactions(db.conn(), &user.id)?;
     let now = Utc::now().to_rfc3339();
     let mut before_changed: Vec<Transaction> = Vec::new();
@@ -255,7 +255,7 @@ async fn apply_rules_retroactively(
         if tx.is_hidden {
             continue;
         }
-        let app = apply_rules(&rules, tx)?;
+        let app = rules.apply(tx)?;
         if app.matched_rule_ids.is_empty() {
             continue;
         }

@@ -1,6 +1,8 @@
 //! CSV, OFX/QFX, QIF, and Monarch Money import preview & commit endpoints,
 //! plus 1-click Monarch sample fixture endpoint.
 
+mod monarch;
+
 use crate::auth::AuthUser;
 use crate::db_helpers::load_all_categories;
 use crate::error::{ApiError, ApiResult};
@@ -10,10 +12,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use hearth_connectors::import::{parse_csv, parse_ofx, parse_qif, CsvPreset};
-use hearth_connectors::monarch::{
-    commit_monarch_import, parse_monarch_balances_csv, parse_monarch_transactions_csv,
-    SAMPLE_MONARCH_BALANCES_CSV, SAMPLE_MONARCH_TRANSACTIONS_CSV,
-};
+use hearth_connectors::monarch::{SAMPLE_MONARCH_BALANCES_CSV, SAMPLE_MONARCH_TRANSACTIONS_CSV};
 use hearth_connectors::reconcile::{
     apply_reconciliation_to_db, load_account_transactions, plan_reconciliation, ReconcileAction,
     ReconcileConfig,
@@ -27,12 +26,14 @@ use uuid::Uuid;
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        .merge(monarch::router())
         .route("/import/preview", post(preview_import))
         .route("/import/commit", post(commit_import))
         .route(
             "/import/monarch-sample",
             get(get_monarch_sample).post(commit_monarch_sample),
         )
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +79,12 @@ pub struct ImportPreviewResponse {
     pub duplicate_rows: usize,
     pub missing_categories: Vec<String>,
     pub rows: Vec<ImportPreviewRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    monarch: Option<monarch::CommitRequest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    blockers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,7 +105,50 @@ async fn preview_import(
 
     let parsed_txs: Vec<ConnectorTransaction> = match req.format {
         WireImportFormat::MonarchCsv => {
-            parse_monarch_transactions_csv(req.content.as_bytes())?.transactions
+            let input = monarch::MigrationInput::from_files(vec![monarch::SourceFile {
+                name: "Monarch CSV".into(),
+                content: req.content,
+                account: None,
+            }]);
+            let plan = monarch::prepare(&state, &user.id, &input)?;
+            let mut blockers = plan.blockers;
+            if plan.summary.needs_review != 0 {
+                blockers
+                    .push("Open the guided Monarch importer to review possible duplicates.".into());
+            }
+            let rows = plan
+                .rows
+                .into_iter()
+                .map(|row| ImportPreviewRow {
+                    row_index: row.row_index,
+                    posted_date: row.posted_date,
+                    merchant_name: row.merchant_name,
+                    category_name: row.category_name,
+                    account_name: row.account_name,
+                    amount_cents: row.amount_cents,
+                    tags: row.tags,
+                    status: match row.status {
+                        "new" | "review" | "excluded" => row.status,
+                        _ => "duplicate",
+                    }
+                    .into(),
+                    reason: Some(row.reason.into()),
+                })
+                .collect::<Vec<_>>();
+            return Ok(Json(ImportPreviewResponse {
+                format: req.format,
+                total_rows: rows.len(),
+                new_rows: plan.summary.new_rows,
+                duplicate_rows: plan.summary.matched_rows + plan.summary.repeated_rows,
+                missing_categories: plan.created_categories,
+                rows,
+                blockers,
+                warnings: plan.warnings,
+                monarch: Some(monarch::CommitRequest {
+                    input,
+                    revision: plan.revision,
+                }),
+            }));
         }
         WireImportFormat::Csv => {
             parse_csv(req.content.as_bytes(), &CsvPreset::Auto, "Imported CSV")?.transactions
@@ -106,9 +156,7 @@ async fn preview_import(
         WireImportFormat::Ofx | WireImportFormat::Qfx => {
             parse_ofx(req.content.as_bytes(), "Imported OFX")?.transactions
         }
-        WireImportFormat::Qif => {
-            parse_qif(req.content.as_bytes(), "Imported QIF")?.transactions
-        }
+        WireImportFormat::Qif => parse_qif(req.content.as_bytes(), "Imported QIF")?.transactions,
     };
 
     let db = state.lock_db()?;
@@ -215,6 +263,9 @@ async fn preview_import(
         new_rows,
         duplicate_rows,
         missing_categories: missing_cats_set.into_iter().collect(),
+        monarch: None,
+        blockers: vec![],
+        warnings: vec![],
         rows,
     }))
 }
@@ -224,6 +275,12 @@ async fn commit_import(
     AuthUser(user): AuthUser,
     Json(preview): Json<ImportPreviewResponse>,
 ) -> ApiResult<Json<ImportCommitResponse>> {
+    if preview.format == WireImportFormat::MonarchCsv {
+        let req = preview.monarch.ok_or_else(|| {
+            ApiError::bad_request("Preview the Monarch export again before importing.")
+        })?;
+        return Ok(Json(legacy_summary(monarch::save(&state, &user.id, &req)?)));
+    }
     let db = state.lock_db()?;
     let conn = db.conn();
     let now = Utc::now().to_rfc3339();
@@ -320,7 +377,10 @@ async fn commit_import(
             notes: None,
             tags: row.tags.clone(),
         };
-        by_acct_id.entry(acct_id).or_default().push((conn_tx, cat_id));
+        by_acct_id
+            .entry(acct_id)
+            .or_default()
+            .push((conn_tx, cat_id));
     }
 
     let rec_cfg = ReconcileConfig::default();
@@ -360,9 +420,7 @@ async fn commit_import(
     }))
 }
 
-async fn get_monarch_sample(
-    AuthUser(_user): AuthUser,
-) -> ApiResult<Json<serde_json::Value>> {
+async fn get_monarch_sample(AuthUser(_user): AuthUser) -> ApiResult<Json<serde_json::Value>> {
     Ok(Json(serde_json::json!({
         "transactions_csv": SAMPLE_MONARCH_TRANSACTIONS_CSV,
         "balances_csv": SAMPLE_MONARCH_BALANCES_CSV,
@@ -373,23 +431,36 @@ async fn commit_monarch_sample(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> ApiResult<Json<ImportCommitResponse>> {
-    let txs_import = parse_monarch_transactions_csv(SAMPLE_MONARCH_TRANSACTIONS_CSV.as_bytes())?;
-    let bals_import = parse_monarch_balances_csv(SAMPLE_MONARCH_BALANCES_CSV.as_bytes())?;
-
-    let db = state.lock_db()?;
-    let summary = commit_monarch_import(
-        db.conn(),
+    if !state.demo_mode {
+        return Err(ApiError::forbidden(
+            "Sample imports can only be saved in demo mode.",
+        ));
+    }
+    let input = monarch::MigrationInput::from_files(vec![
+        monarch::SourceFile {
+            name: "transactions.csv".into(),
+            content: SAMPLE_MONARCH_TRANSACTIONS_CSV.into(),
+            account: None,
+        },
+        monarch::SourceFile {
+            name: "balances.csv".into(),
+            content: SAMPLE_MONARCH_BALANCES_CSV.into(),
+            account: None,
+        },
+    ]);
+    let revision = monarch::prepare(&state, &user.id, &input)?.revision;
+    let receipt = monarch::save(
+        &state,
         &user.id,
-        Some(&txs_import),
-        Some(&bals_import),
-        &ReconcileConfig::default(),
+        &monarch::CommitRequest { input, revision },
     )?;
+    Ok(Json(legacy_summary(receipt)))
+}
 
-    Ok(Json(ImportCommitResponse {
-        imported_count: summary.transactions.inserted + summary.transactions.promoted_pending,
-        skipped_duplicates: summary.transactions.skipped_duplicates,
-        created_categories: (0..summary.categories_created)
-            .map(|i| format!("category-{}", i + 1))
-            .collect(),
-    }))
+fn legacy_summary(receipt: monarch::Receipt) -> ImportCommitResponse {
+    ImportCommitResponse {
+        imported_count: receipt.summary.new_rows,
+        skipped_duplicates: receipt.summary.matched_rows + receipt.summary.repeated_rows,
+        created_categories: receipt.created_categories,
+    }
 }

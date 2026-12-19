@@ -68,6 +68,14 @@ pub fn conditions_are_empty(cond: &RuleConditions) -> bool {
 /// An empty condition set matches nothing so unconfigured rules cannot
 /// accidentally mutate the entire ledger.
 pub fn matches_conditions(cond: &RuleConditions, tx: &Transaction) -> Result<bool, RuleError> {
+    matches_prepared(cond, tx, None)
+}
+
+fn matches_prepared(
+    cond: &RuleConditions,
+    tx: &Transaction,
+    compiled: Option<&Regex>,
+) -> Result<bool, RuleError> {
     if conditions_are_empty(cond) {
         return Ok(false);
     }
@@ -93,10 +101,13 @@ pub fn matches_conditions(cond: &RuleConditions, tx: &Transaction) -> Result<boo
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let re = Regex::new(pattern).map_err(|source| RuleError::InvalidRegex {
-            pattern: pattern.to_string(),
-            source,
-        })?;
+        let temporary;
+        let re = if let Some(re) = compiled {
+            re
+        } else {
+            temporary = compile_pattern(pattern)?;
+            &temporary
+        };
         if !re.is_match(&tx.merchant_name) {
             return Ok(false);
         }
@@ -213,69 +224,105 @@ pub fn compute_splits(
 
 /// Applies all enabled rules in priority order to a single transaction.
 pub fn apply_rules(rules: &[Rule], tx: &Transaction) -> Result<RuleApplication, RuleError> {
-    let mut ordered: Vec<&Rule> = rules.iter().filter(|r| r.is_enabled).collect();
-    ordered.sort_by(|a, b| {
-        a.priority
-            .cmp(&b.priority)
-            .then_with(|| a.created_at.cmp(&b.created_at))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    PreparedRules::new(rules.to_vec())?.apply(tx)
+}
 
-    let mut current = tx.clone();
-    let mut matched_rule_ids = Vec::new();
-    let mut splits: Option<Vec<TransactionSplitInput>> = None;
+fn compile_pattern(pattern: &str) -> Result<Regex, RuleError> {
+    Regex::new(pattern).map_err(|source| RuleError::InvalidRegex {
+        pattern: pattern.to_owned(),
+        source,
+    })
+}
 
-    for rule in ordered {
-        if !matches_conditions(&rule.conditions, &current)? {
-            continue;
+/// Sort enabled rules and compile merchant patterns once per batch. A large
+/// migration can evaluate the same conditions tens of thousands of times.
+pub struct PreparedRules(Vec<(Rule, Option<Regex>)>);
+
+impl PreparedRules {
+    pub fn new(mut rules: Vec<Rule>) -> Result<Self, RuleError> {
+        rules.retain(|r| r.is_enabled);
+        rules.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let mut prepared = Vec::with_capacity(rules.len());
+        for rule in rules {
+            let re = rule
+                .conditions
+                .merchant_regex
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(compile_pattern)
+                .transpose()?;
+            prepared.push((rule, re));
         }
-
-        matched_rule_ids.push(rule.id.clone());
-
-        if let Some(cat_id) = rule.actions.set_category_id.as_ref() {
-            if !current.user_locked_category {
-                current.category_id = Some(cat_id.clone());
-            }
-        }
-
-        if let Some(new_merchant) = rule.actions.rename_merchant.as_ref() {
-            current.merchant_name = new_merchant.clone();
-        }
-
-        if let Some(tag_ids) = rule.actions.add_tag_ids.as_ref() {
-            for tag_id in tag_ids {
-                if !current.tag_ids.iter().any(|existing| existing == tag_id) {
-                    current.tag_ids.push(tag_id.clone());
-                }
-            }
-        }
-
-        if let Some(hidden) = rule.actions.set_hidden {
-            current.is_hidden = hidden;
-        }
-
-        if let Some(reviewed) = rule.actions.mark_reviewed {
-            current.is_reviewed = reviewed;
-        }
-
-        if let Some(split_specs) = rule.actions.split_percentages.as_ref() {
-            if !split_specs.is_empty() {
-                splits = Some(compute_splits(current.amount_cents, split_specs)?);
-            }
-        }
-
-        if rule.stop_processing {
-            break;
-        }
+        Ok(Self(prepared))
     }
 
-    let changed = current != *tx || splits.is_some();
-    Ok(RuleApplication {
-        matched_rule_ids,
-        transaction: current,
-        splits,
-        changed,
-    })
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn apply(&self, tx: &Transaction) -> Result<RuleApplication, RuleError> {
+        let mut current = tx.clone();
+        let mut matched_rule_ids = Vec::new();
+        let mut splits: Option<Vec<TransactionSplitInput>> = None;
+
+        for (rule, compiled) in &self.0 {
+            if !matches_prepared(&rule.conditions, &current, compiled.as_ref())? {
+                continue;
+            }
+
+            matched_rule_ids.push(rule.id.clone());
+
+            if let Some(cat_id) = rule.actions.set_category_id.as_ref() {
+                if !current.user_locked_category {
+                    current.category_id = Some(cat_id.clone());
+                }
+            }
+
+            if let Some(new_merchant) = rule.actions.rename_merchant.as_ref() {
+                current.merchant_name = new_merchant.clone();
+            }
+
+            if let Some(tag_ids) = rule.actions.add_tag_ids.as_ref() {
+                for tag_id in tag_ids {
+                    if !current.tag_ids.iter().any(|existing| existing == tag_id) {
+                        current.tag_ids.push(tag_id.clone());
+                    }
+                }
+            }
+
+            if let Some(hidden) = rule.actions.set_hidden {
+                current.is_hidden = hidden;
+            }
+
+            if let Some(reviewed) = rule.actions.mark_reviewed {
+                current.is_reviewed = reviewed;
+            }
+
+            if let Some(split_specs) = rule.actions.split_percentages.as_ref() {
+                if !split_specs.is_empty() {
+                    splits = Some(compute_splits(current.amount_cents, split_specs)?);
+                }
+            }
+
+            if rule.stop_processing {
+                break;
+            }
+        }
+
+        let changed = current != *tx || splits.is_some();
+        Ok(RuleApplication {
+            matched_rule_ids,
+            transaction: current,
+            splits,
+            changed,
+        })
+    }
 }
 
 /// Runs a non-destructive dry-run of `rules` against `transactions`, returning
@@ -288,8 +335,9 @@ pub fn dry_run(
     let mut matched_count = 0usize;
     let mut previews = Vec::new();
 
+    let prepared = PreparedRules::new(rules.to_vec())?;
     for tx in transactions {
-        let app = apply_rules(rules, tx)?;
+        let app = prepared.apply(tx)?;
         if !app.matched_rule_ids.is_empty() {
             matched_count += 1;
             if previews.len() < preview_limit {
@@ -439,12 +487,12 @@ mod tests {
         let app = apply_rules(&[r3, r2, r1], &tx).expect("apply rules");
         assert_eq!(app.matched_rule_ids, vec!["r-high", "r-mid"]);
         assert_eq!(app.transaction.merchant_name, "Blue Bottle Coffee");
-        assert_eq!(
-            app.transaction.category_id.as_deref(),
-            Some("cat-coffee")
-        );
+        assert_eq!(app.transaction.category_id.as_deref(), Some("cat-coffee"));
         assert!(app.transaction.is_reviewed);
-        assert!(!app.transaction.is_hidden, "r3 should be skipped due to stop_processing");
+        assert!(
+            !app.transaction.is_hidden,
+            "r3 should be skipped due to stop_processing"
+        );
         assert_eq!(
             app.transaction.tag_ids,
             vec!["tag-morning".to_string(), "tag-cafe".to_string()]
@@ -537,7 +585,10 @@ mod tests {
         assert_eq!(res.previews.len(), 2);
         assert_eq!(res.previews[0].before_merchant, "Blue Bottle");
         assert_eq!(res.previews[0].after_merchant, "Blue Bottle Coffee");
-        assert_eq!(res.previews[0].after_category_id.as_deref(), Some("cat-coffee"));
+        assert_eq!(
+            res.previews[0].after_category_id.as_deref(),
+            Some("cat-coffee")
+        );
     }
 
     #[test]

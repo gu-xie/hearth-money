@@ -141,7 +141,7 @@ async fn create_account(
     db.conn().execute(
         "INSERT INTO account_balances (id, account_id, as_of_date, balance_cents, source)
          VALUES (?1, ?2, ?3, ?4, 'manual')
-         ON CONFLICT(account_id, as_of_date) DO UPDATE SET balance_cents = excluded.balance_cents",
+         ON CONFLICT(account_id, as_of_date) DO UPDATE SET balance_cents = excluded.balance_cents, source = 'manual'",
         rusqlite::params![
             format!("bal-{}", Uuid::new_v4()),
             account.id,
@@ -233,7 +233,7 @@ async fn update_account(
         db.conn().execute(
             "INSERT INTO account_balances (id, account_id, as_of_date, balance_cents, source)
              VALUES (?1, ?2, ?3, ?4, 'manual')
-             ON CONFLICT(account_id, as_of_date) DO UPDATE SET balance_cents = excluded.balance_cents",
+             ON CONFLICT(account_id, as_of_date) DO UPDATE SET balance_cents = excluded.balance_cents, source = 'manual'",
             rusqlite::params![
                 format!("bal-{}", Uuid::new_v4()),
                 id,
@@ -287,6 +287,8 @@ async fn delete_account(
 #[derive(Debug, Deserialize)]
 struct NetWorthQuery {
     months: Option<usize>,
+    #[serde(default)]
+    all: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -387,7 +389,7 @@ async fn get_net_worth(
         });
     }
 
-    if points.len() > months {
+    if !q.all && points.len() > months {
         points = points.split_off(points.len() - months);
     }
 

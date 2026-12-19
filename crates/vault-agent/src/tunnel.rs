@@ -16,8 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch};
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
 pub type RemoteCommandHandler = Arc<
@@ -354,8 +355,11 @@ async fn run_single_connection(
         );
     }
 
+    // A 16 MiB import request takes just over 21 MiB after base64 framing.
+    // Keep a bounded frame size with room for the verified request headers.
+    let config = WebSocketConfig::default().max_frame_size(Some(24 << 20));
     let (ws_stream, _resp) = tokio::select! {
-        res = connect_async(req) => res?,
+        res = connect_async_with_config(req, Some(config), false) => res?,
         _ = shutdown_rx.changed() => {
             if *shutdown_rx.borrow() {
                 return Ok(());
@@ -427,10 +431,13 @@ async fn run_single_connection(
                 if text.as_str() == "pong" {
                     continue;
                 }
-                let frame_type = serde_json::from_str::<serde_json::Value>(&text)
-                    .ok()
-                    .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_string));
-                match frame_type.as_deref() {
+                // Inspect only the frame kind without copying a large CSV body.
+                #[derive(serde::Deserialize)]
+                struct Kind<'a> {
+                    #[serde(rename = "type")]
+                    name: &'a str,
+                }
+                match serde_json::from_str::<Kind<'_>>(&text).ok().map(|k| k.name) {
                     Some("http_request") => {
                         if let Ok(frame) = serde_json::from_str::<TunnelHttpRequestFrame>(&text) {
                             let r = router.clone();

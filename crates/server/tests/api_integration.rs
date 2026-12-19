@@ -542,6 +542,20 @@ async fn spend_pulse_rules_dry_run_import_ai_and_privacy_endpoints() {
     assert_eq!(status, StatusCode::OK);
     assert!(preview["total_rows"].as_u64().unwrap() > 0);
 
+    // Two SimpleFIN connections just returned the same checking/card labels.
+    // The compatibility endpoint must not write to an arbitrary account.
+    assert!(!preview["blockers"].as_array().unwrap().is_empty());
+    let (status, _, _) = send_json(
+        &app, Method::POST, "/api/v1/import/commit", None, Some(preview),
+    ).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let closed = SAMPLE_MONARCH_TRANSACTIONS_CSV.replace("Joint ", "Closed ");
+    let (status, _, preview) = send_json(
+        &app, Method::POST, "/api/v1/import/preview", None,
+        Some(json!({ "content": closed, "format": "monarch_csv" })),
+    ).await;
+    assert_eq!(status, StatusCode::OK);
     let (status, _, commit) = send_json(
         &app,
         Method::POST,
@@ -560,7 +574,7 @@ async fn spend_pulse_rules_dry_run_import_ai_and_privacy_endpoints() {
         "/api/v1/import/preview",
         None,
         Some(json!({
-            "content": SAMPLE_MONARCH_TRANSACTIONS_CSV,
+            "content": closed,
             "format": "monarch_csv"
         })),
     )
