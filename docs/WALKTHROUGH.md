@@ -85,34 +85,34 @@ Automated via `node scripts/e2e-verify.mjs` using Node's built-in `WebSocket` an
 - **HTTP & Headers**: `/healthz` returned `{"demo_mode":true,"status":"ok"}`; `GET /` verified strict CSP (`default-src 'self'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`.
 - **Desktop (`1440x900`, Dark + Light themes)**:
   - **P0-1 Regression Check**: Verified all `.mobile-menu-btn` triggers have `display: none` and are non-visible on `1440px` desktop.
-  - **Dashboard**: Verified Demo Bar, formatted Net Worth hero figure, full-width responsive `NetWorthChart` SVG (`806px` wide) switching across `3M` (3 points), `6M` (6 points), and `1Y` (12 points), Connection Health cards (`SimpleFIN Bridge`), Upcoming Bills price-hike alerts (`StreamFlix +44% ↑`), grounded `Ask Hearth` AI Q&A with `PrivacyBadge`, and interactive `SankeyChart` click drilldown (`Housing` -> `#/transactions` with `category:Housing` returning `36` live rows).
+  - **Dashboard** checks cover the demo banner, net worth periods, connection health, bill increases, the Ask Hearth dialog and a cash flow drilldown into the correct month and category.
   - **Household User Switch (`Alex` -> `Sam` -> `Alex`)**: `Alex Personal Card` visible as Alex, hidden as Sam while shared accounts remained visible, and restored when switching back to Alex.
   - **Theme Toggle & Persistence**: Verified `L` switches `data-theme="light"` and writes `localStorage.hearth_theme="light"`, full page reload preserves `"light"`, Light-mode segmented active tab achieves `17.6:1` WCAG contrast (`#ffffff` on `#16191e`) distinct from inactive tabs, and `L` switches cleanly back to `"dark"`.
   - **URL Hash Persistence**: Navigated to `#/spend-pulse` and confirmed full page reload preserves `#/spend-pulse` and Spend Pulse view state.
   - **`⌘K` Command Palette**: Verified both `Control+K` and `Meta+K` open the palette, `ArrowDown`/`ArrowUp` move active selection across commands, and `Enter` executes the selected view command (`#/transactions`).
-  - **Triage Inbox**: Verified `12` unreviewed rows, live backend `AI Decision Breakdown` (`3` probability bars) in Inspector, `A` accept AI suggestion + `Z` undo, inline Merchant Name edit + `Z` undo, inline Notes edit + `Z` undo, `J`/`K` navigation, `V` mark reviewed + `Z` undo, `C` inline category picker + `Z` undo, `S` Split Transaction modal open/close, `P` Privacy Blur toggling `.privacy-blur`, quick filter chips (`is:pending`, `amount:>100`, `Clear`), `Delete Transaction` + `Z` undo, and `N` opening `NewTransactionModal` to create a manual transaction (`E2E Artisan Bakery`, `-$18.75`) verified in `All Transactions`.
+  - **Triage Inbox** checks compare the unreviewed count with the API and exercise the transaction drawer, suggestion review, merchant and note edits, category assignment, splits, privacy blur, pending and amount filters, deletion, undo and manual entry.
   - **Spend Pulse**: Verified `< Month >` navigation (`Previous month` / `Next month`), all 4 rolling baseline tabs (`vs Last Month`, `vs 3-Mo Avg`, `vs 6-Mo Avg`, `vs Last Year`), `Pace Adjusted` toggle, clickable category row drilldown (`category:...`), and clickable Variance Driver card drilldown to live Transactions.
   - **Rules & AI**: Verified live Dry-Run preview (`Osteria` -> `Osteria Bella`), creating a new rule (`E2E Osteria Rule`), priority `↑`/`↓` reordering, and **Apply Rules Retroactively**.
   - **Recurring**: Verified price-hike alert badges and **Re-detect Recurring Bills**.
   - **Reports**: Verified 12-Month Net Worth & Income vs Expense SVG charts, creating + clicking + deleting a Saved Report (`Q4 E2E Review`), and Top Merchants drilldown to Transactions.
-  - **Import & Monarch**: Verified `Load Sample Monarch Export` preview (`REI Co-op`) and commit, followed by mixed duplicate/new Monarch CSV preview (`1 New`, `1 Duplicates Detected`, `Duplicate (Skipped)`) and committing only the new row (`Imported 1 new transactions and skipped 1 duplicates`).
-  - **Privacy & Settings**: Verified `Local-Only Mode` pill switch (`role="switch"`, toggling ON/OFF), `Test Decision Provider`, `What Left My Server` table displaying `network_log` rows with `PrivacyBadge` scopes, and live `/api/v1/export/json` & `/api/v1/export/csv` endpoints returning HTTP `200` with complete data.
+  - **[Import & Monarch](MONARCH_IMPORT.md)**. A fresh demo household exercises paired files, account suggestions, debt signs, exact and possible overlaps, category overrides, review status, manual-to-bank consolidation, full net worth history and a no-growth replay. The production run also checks sample isolation and a private import across a server restart.
+  - **Settings** checks exercise local-only mode, the decision provider, the network log and both export formats. The fixture listens on loopback. The Docker run starts a temporary `node:22-slim` container sharing only the test server’s network namespace.
 - **Mobile (`390x844`)**:
   - Verified mobile navigation drawer button opens (`aside.sidebar.open` + `.drawer-backdrop.open`) and closes cleanly.
-  - Verified Triage Inspector starts **closed** (`display: none`, `.closed-mobile`) on mobile, opens as a bottom sheet when tapping a transaction row, and closes cleanly via the Close (`×`) button.
-  - Verified **zero horizontal overflow** (`document.documentElement.scrollWidth <= 390`) across all 9 routes (`Dashboard`, `Triage & Ledger`, `Spend Pulse`, `Accounts`, `Rules & AI`, `Recurring`, `Reports`, `Import & Monarch`, `Privacy & Settings`).
+  - The transaction drawer starts closed, opens on a tap and closes on a second tap.
+  - Verified **zero horizontal overflow** (`document.documentElement.scrollWidth <= 390`) across all 9 routes (`Dashboard`, `Triage & Ledger`, `Spend Pulse`, `Accounts`, `Rules & AI`, `Recurring`, `Reports`, `Import & Monarch`, `Settings`).
 - **Browser Telemetry**: **0** `console.error` messages, **0** uncaught exceptions, **0** external network requests.
 
 ### Phase B: Production Mode (`HEARTH_DEMO_MODE=0` on `http://127.0.0.1:18081` with `HEARTH_MASTER_KEY_FILE` + persistent `/data`)
 
-- **First-Run Setup & Empty Onboarding**: `/api/v1/auth/status` returned `setup_required: true, demo_mode: false, current_user: null`; Setup Wizard rendered with zero Demo Bar; completing setup rendered the authenticated empty Dashboard **Welcome to Hearth Money — Get Started** onboarding card with zero Demo Bar and clean empty Sankey (`[data-testid="sankey-empty"]`).
+- The production setup wizard opens an empty household. The sample Monarch preview leaves the account list empty.
 - **Manual Account Creation**: Created real manual account `Emergency Cash Reserve` (`$12,500.00`) via the `+ Add Manual Account` UI modal and verified it in `Accounts`.
 - **1-Click Reversible Sample Data Lifecycle**:
   - Clicked **Load 12-Month Sample Data** -> verified sidebar `Sample Data` status pill appeared, Net Worth jumped positive (`$400,230.00`), `8` accounts (`Emergency Cash Reserve` + 7 sample accounts) and `620` transactions populated, and Spend Pulse & Triage AI probability bars rendered live.
   - Clicked **Clear Sample Data** -> verified `Sample Data` pill disappeared and all sample accounts/transactions were cleanly removed (`0` transactions remaining) while `Emergency Cash Reserve` (`$12,500.00`) and the admin user remained completely intact.
-- **Sign Out & Restart Persistence**: Signed out, stopped and removed container `prod-1`, started container `prod-2` mounted to the same `/data` directory and `HEARTH_MASTER_KEY_FILE`, confirmed `/api/v1/auth/status` reported `setup_required: false`, reloaded browser, logged back in, and verified `Emergency Cash Reserve` (`$12,500.00`) persisted.
-- **SQLCipher Ciphertext Check**: Inspected raw `hearth.db` on host disk (`>= 4096` bytes): confirmed header bytes `0..16` != `"SQLite format 3\0"` and verified neither the created account name nor admin email appear anywhere in plaintext on disk.
-- **CLI Sandbox Seeder**: Ran `docker run --rm ... hearth-money:e2e --seed-sample-data` against the same encrypted `/data` volume + `HEARTH_MASTER_KEY_FILE`; verified exit code `0`, restarted container `prod-3`, confirmed admin user remained untouched (`setup_required: false`), signed in, and verified `Sample Data` banner + `8` accounts (preserving `Emergency Cash Reserve`) + `620` transactions.
+- The test imports a private account, signs out and restarts the server with the same database and key. After sign-in it checks the manual balance, private sharing, review decision and tag. Replaying the same CSV adds no rows.
+- The test checks the SQLCipher file header and searches the database and any journals for plaintext values from the synthetic household and import.
+- The CLI sample seeder runs against the same encrypted database. A fresh sign-in confirms the existing household and the new sample data are available.
 - **Browser Telemetry**: **0** `console.error` messages, **0** uncaught exceptions, **0** external network requests.
 
 ---
@@ -173,3 +173,30 @@ When exposing Hearth Money over HTTPS (e.g., `tailscale serve` or Caddy/Nginx):
 ### 5. Encrypted Backups
 
 Back up **both** the `hearth_data` Docker volume (`/data/hearth.db`) and `secrets/master.key` (stored separately from the DB volume). Restoring requires both the ciphertext database and the 256-bit master key.
+
+## Reproduce the Monarch migration checks
+
+The [user walkthrough](MONARCH_IMPORT.md) explains the decisions surfaced by the importer. These checks use synthetic data and isolated databases. Run them from the repository root with Chrome or Chromium available.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target/monarch-e2e"
+cargo test --locked -p hearth-server --test monarch
+HEARTH_MONARCH_DST_STEPS=2000 cargo test --locked -p hearth-server --test monarch seeded_migration_simulation
+cargo test --locked -p hearth-vault --test monarch_tunnel
+pnpm exec vitest run src/__tests__/monarchMigration.test.tsx
+pnpm build
+cargo build --locked -p hearth-server
+HEARTH_E2E_BIN="$CARGO_TARGET_DIR/debug/hearth-server" node scripts/e2e-verify.mjs
+```
+
+The seeded simulation compares the database with an independent model after every transition, including cancellations, retries, changed choices and failed writes. The tunnel tests isolate two household members and drive a large import through the actual WebSocket client against a local relay. The browser suite uses the production bundle in both demo and production server modes, including a compressed 1,600-row preview on mobile.
+
+For just the guided import and a local recording, install FFmpeg and run the following after the build. Leave the proof and video variables unset in CI.
+
+```sh
+HEARTH_E2E_BIN="$CARGO_TARGET_DIR/debug/hearth-server" \
+HEARTH_E2E_MONARCH_ONLY=1 HEARTH_MONARCH_PROOF="$PWD/target/monarch-proof" \
+HEARTH_MONARCH_VIDEO=1 node scripts/e2e-verify.mjs
+```
+
+The proof directory contains numbered desktop and phone screenshots plus `monarch-import.mp4`. Only the synthetic desktop session is in the recording.
