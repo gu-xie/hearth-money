@@ -803,7 +803,12 @@ export const TransactionsPage: React.FC = () => {
     () => transactions.filter((t) => !t.is_reviewed && Boolean(t.category_id)).map((t) => t.id),
     [transactions],
   );
-  const needsCategoryCount = transactions.length - autoCategorizedIds.length;
+  const suggestionCount = useMemo(
+    () => transactions.filter((t) => !t.category_id && catById.has(t.ai_suggested_category_id ?? "")).length,
+    [transactions, catById],
+  );
+  const needsCategoryCount = transactions.length - autoCategorizedIds.length - suggestionCount;
+  const retrySuggestions = needsCategoryCount === 0 && suggestionCount > 0;
 
   const handleBulkCategorize = async (categoryId: string | null) => {
     if (!isWritable) {
@@ -905,7 +910,7 @@ export const TransactionsPage: React.FC = () => {
     setCategorizing(true);
     try {
       const res = await api.categorizeTransactions({
-        recategorize_suggested: true,
+        recategorize_suggested: retrySuggestions,
         detect_transfers: true,
       });
       invalidateCache(["transactions:", "accounts", "categories", ...ANALYTICS_CACHE_PREFIXES]);
@@ -1324,25 +1329,36 @@ export const TransactionsPage: React.FC = () => {
                     <span className="tabular-nums">{autoCategorizedIds.length}</span> already categorized
                   </>
                 )}
+                {suggestionCount > 0 && (
+                  <>
+                    {" · "}
+                    <strong>{suggestionCount} {suggestionCount === 1 ? "suggestion" : "suggestions"} to verify</strong>
+                  </>
+                )}
                 {needsCategoryCount > 0 && (
                   <>
                     {" · "}
-                    <span className="tabular-nums">{needsCategoryCount}</span> need a category
+                    <span className="tabular-nums">{needsCategoryCount}</span> {needsCategoryCount === 1 ? "needs" : "need"} a category
                   </>
                 )}
-                {" · "}Rules with “Mark reviewed” skip this inbox.
+                {suggestionCount > 0
+                  ? <>. <span className="tx-row-hide-sm">Use ✓ to confirm. </span>Open a row to review or change the category.</>
+                  : " · Rules with “Mark reviewed” skip this inbox."}
               </span>
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                {needsCategoryCount > 0 && (
+                {(needsCategoryCount > 0 || retrySuggestions) && (
                   <button
                     type="button"
                     className="btn btn-sm"
                     data-testid="auto-categorize-btn"
+                    title={retrySuggestions ? "Run categorization again without marking transactions reviewed" : undefined}
                     disabled={categorizing}
                     onClick={() => void handleAutoCategorize()}
                   >
                     <Icon name="sparkles" size={12} />{" "}
-                    {categorizing ? "Categorizing..." : `Auto-categorize (${needsCategoryCount})`}
+                    {categorizing ? "Categorizing..." : retrySuggestions
+                      ? "Retry suggestions"
+                      : `Auto-categorize (${needsCategoryCount})`}
                   </button>
                 )}
                 {autoCategorizedIds.length > 0 && (
@@ -1484,8 +1500,8 @@ export const TransactionsPage: React.FC = () => {
                         {cat.name}
                       </span>
                     ) : suggested ? (
-                      <span className="badge badge-local" title="AI suggestion">
-                        <Icon name="sparkles" size={10} /> {suggested.name}
+                      <span className="badge badge-local tx-suggestion" title={`Suggested category: ${suggested.name}`}>
+                        <Icon name="sparkles" size={10} /> Suggested · {suggested.name}
                       </span>
                     ) : (
                       <span className="badge" style={{ color: "var(--text-muted)" }}>
@@ -1517,7 +1533,9 @@ export const TransactionsPage: React.FC = () => {
                   <button
                     type="button"
                     className={`btn btn-icon tx-row-hide-sm ${tx.is_reviewed ? "btn-ghost" : ""}`}
-                    title={tx.is_reviewed ? "Reviewed" : "Review & Lock (V)"}
+                    title={tx.is_reviewed ? "Reviewed" : !cat && suggested
+                      ? `Confirm ${suggested.name} and mark reviewed (V)`
+                      : "Review & Lock (V)"}
                     onClick={(e) => {
                       e.stopPropagation();
                       void markReviewed(tx);
@@ -1635,7 +1653,7 @@ export const TransactionsPage: React.FC = () => {
                           className="btn btn-primary btn-sm"
                           onClick={() => void markReviewed(tx)}
                         >
-                          <Icon name="check" size={12} /> {tx.is_reviewed ? "Unreview" : "Review"}{" "}
+                          <Icon name="check" size={12} /> {tx.is_reviewed ? "Unreview" : !cat && suggested ? `Confirm ${suggested.name}` : "Review"}{" "}
                           <KeyboardHint keys="V" />
                         </button>
                         <button

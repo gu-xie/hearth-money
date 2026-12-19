@@ -22,6 +22,50 @@ describe("10x UX: Optimistic Triage, SWR Cache, Bulk Merchant Apply & Live Demo"
     window.location.hash = "";
   });
 
+  it("shows suggestions as awaiting verification and saves the confirmed category", async () => {
+    const [sample] = await demoApi.getTransactions({ unreviewed_only: true });
+    const rows = Array.from({ length: 29 }, (_, i) => ({
+      ...sample, id: `suggestion-${i}`, category_id: null,
+      ai_suggested_category_id: "cat-dining", ai_confidence: 0.65,
+    }));
+    vi.spyOn(api, "getTransactions").mockResolvedValue(rows);
+    const save = vi.spyOn(api, "updateTransaction").mockResolvedValue(rows[0]);
+    render(<App initialRoute="transactions" />);
+
+    const summary = await screen.findByTestId("triage-summary-bar");
+    expect(summary).toHaveTextContent("29 suggestions to verify");
+    expect(summary).toHaveTextContent("Use ✓ to confirm");
+    expect(summary).not.toHaveTextContent("need a category");
+    expect(summary).toHaveTextContent("Retry suggestions");
+    expect(summary).not.toHaveTextContent("Auto-categorize");
+    expect(screen.getByTestId("tx-row-0")).toHaveTextContent("Suggested · Dining");
+    fireEvent.click(screen.getAllByTitle("Confirm Dining and mark reviewed (V)")[0]);
+    expect(save).toHaveBeenCalledWith(expect.any(String), {
+      category_id: "cat-dining", is_reviewed: true, user_locked_category: true,
+    });
+    expect(summary).toHaveTextContent("28 suggestions to verify");
+  });
+
+  it("only requests fresh suggestions for rows missing a category until retry is explicit", async () => {
+    const [sample] = await demoApi.getTransactions({ unreviewed_only: true });
+    const suggested = { ...sample, category_id: null, ai_suggested_category_id: "cat-dining" };
+    const missing = { ...suggested, id: "missing", ai_suggested_category_id: null };
+    const list = vi.spyOn(api, "getTransactions").mockResolvedValue([suggested, missing]);
+    const batch = vi.spyOn(api, "categorizeTransactions").mockResolvedValue({
+      total_examined: 1, transfer_pairs_linked: 0, rule_matched: 0, history_matched: 0,
+      deterministic_categorized: 0, ai_auto_applied: 0, ai_suggested: 1,
+      ai_deduplicated: 0, queued_background: 0, failed: 0,
+    });
+    render(<App initialRoute="transactions" />);
+    const button = await screen.findByTestId("auto-categorize-btn");
+    expect(button).toHaveTextContent("Auto-categorize (1)");
+    list.mockResolvedValue([suggested, { ...missing, ai_suggested_category_id: "cat-dining" }]);
+    fireEvent.click(button);
+    expect(batch).toHaveBeenCalledWith({ recategorize_suggested: false, detect_transfers: true });
+    fireEvent.click(await screen.findByText("Retry suggestions"));
+    expect(batch).toHaveBeenLastCalledWith({ recategorize_suggested: true, detect_transfers: true });
+  });
+
   it("updates Triage optimistically before API resolves, avoids /auth/status storms, and rolls back on failure", async () => {
     setDemoAdapterMode(false);
     let authStatusCalls = 0;
