@@ -16,6 +16,7 @@ argon2.workspace = true
 axum.workspace = true
 chrono.workspace = true
 csv.workspace = true
+flate2 = "1"
 futures-util.workspace = true
 hex.workspace = true
 http.workspace = true

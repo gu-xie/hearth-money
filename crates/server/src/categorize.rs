@@ -25,7 +25,7 @@ use hearth_classify::{
 use hearth_connectors::reconcile::normalize_merchant;
 use hearth_connectors::simplefin::infer_account_type;
 use hearth_core::types::{Account, AccountType, Category, Transaction};
-use hearth_rules::{apply_rules, detect_transfer_pairs};
+use hearth_rules::{detect_transfer_pairs, engine::PreparedRules};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -157,7 +157,7 @@ fn has_cc_payment_hint(tx: &Transaction) -> bool {
     .any(|kw| combined.contains(kw))
 }
 
-fn load_accounts_in_scope(
+pub(crate) fn load_accounts_in_scope(
     conn: &rusqlite::Connection,
     user_id: Option<&str>,
 ) -> ApiResult<Vec<Account>> {
@@ -213,6 +213,40 @@ fn load_all_non_hidden_transactions(
         .into_iter()
         .filter(|tx| allowed_account_ids.contains(&tx.account_id))
         .collect())
+}
+
+/// Only unanimous reviewed or locked choices are safe to reuse for the same merchant and direction.
+pub(crate) fn merchant_history(all_txs: &[Transaction]) -> HashMap<(String, bool), String> {
+    let mut history_votes: HashMap<(String, bool), HashSet<String>> = HashMap::new();
+    for tx in all_txs {
+        if tx.is_hidden {
+            continue;
+        }
+        if !(tx.user_locked_category || tx.is_reviewed) {
+            continue;
+        }
+        let Some(ref cid) = tx.category_id else {
+            continue;
+        };
+        let norm = normalize_merchant(&tx.merchant_name);
+        if norm.is_empty() || is_generic_merchant_key(&norm) {
+            continue;
+        }
+        history_votes
+            .entry((norm, tx.amount_cents < 0))
+            .or_default()
+            .insert(cid.clone());
+    }
+    history_votes
+        .into_iter()
+        .filter_map(|(k, mut set)| {
+            if set.len() == 1 {
+                set.drain().next().map(|cid| (k, cid))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// Runs the full categorization pipeline and persists results to SQLCipher.
@@ -282,7 +316,7 @@ pub async fn run_categorization_pipeline(
             })
             .collect();
 
-        let rules = load_all_rules(conn)?;
+        let rules = PreparedRules::new(load_all_rules(conn)?)?;
         let categories = load_all_categories(conn)?;
         let cat_by_id: HashMap<String, Category> = categories
             .iter()
@@ -291,11 +325,22 @@ pub async fn run_categorization_pipeline(
             .collect();
 
         let mut all_txs = load_all_non_hidden_transactions(conn, &visible_acct_ids)?;
+        // Import review already decided whether each historical row was a
+        // transfer or should be left uncategorized. A future bank sync must
+        // not send those rows to a classifier or pair an unrelated refund.
+        let imported = conn
+            .prepare_cached("SELECT DISTINCT transaction_id FROM monarch_transaction_links")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<HashSet<_>, _>>()?;
+        let from_import = |tx: &Transaction| {
+            imported.contains(tx.parent_transaction_id.as_ref().unwrap_or(&tx.id))
+        };
         let now = Utc::now().to_rfc3339();
 
         // Stage 1: Cross-account internal transfer pairing (±5 days).
         if opts.detect_transfers && all_txs.len() >= 2 {
-            let pairs = detect_transfer_pairs(&all_txs, &accounts, 5);
+            let pairs =
+                detect_transfer_pairs(all_txs.iter().filter(|t| !from_import(t)), &accounts, 5);
             let tx_by_id: HashMap<String, usize> = all_txs
                 .iter()
                 .enumerate()
@@ -385,40 +430,14 @@ pub async fn run_categorization_pipeline(
             }
         }
 
-        // Build unanimous user-locked / reviewed merchant history map: (norm_merchant, is_outflow) -> category_id.
-        let mut history_votes: HashMap<(String, bool), HashSet<String>> = HashMap::new();
-        for tx in &all_txs {
-            if !(tx.user_locked_category || tx.is_reviewed) {
-                continue;
-            }
-            let Some(ref cid) = tx.category_id else {
-                continue;
-            };
-            let norm = normalize_merchant(&tx.merchant_name);
-            if norm.is_empty() || is_generic_merchant_key(&norm) {
-                continue;
-            }
-            history_votes
-                .entry((norm, tx.amount_cents < 0))
-                .or_default()
-                .insert(cid.clone());
-        }
-        let history_map: HashMap<(String, bool), String> = history_votes
-            .into_iter()
-            .filter_map(|(k, mut set)| {
-                if set.len() == 1 {
-                    set.drain().next().map(|cid| (k, cid))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let history_map = merchant_history(&all_txs);
 
         // Collect all uncategorized target transactions in scope (no 100-row cap!).
         let targets: Vec<Transaction> = all_txs
             .into_iter()
             .filter(|tx| {
                 target_acct_ids.contains(&tx.account_id)
+                    && (opts.user_id.is_some() || !from_import(tx))
                     && !tx.user_locked_category
                     && tx.category_id.is_none()
                     && (opts.recategorize_suggested || tx.ai_suggested_category_id.is_none())
@@ -432,7 +451,7 @@ pub async fn run_categorization_pipeline(
 
         for tx in targets {
             // Stage 2: User-defined deterministic rules.
-            let app = apply_rules(&rules, &tx)?;
+            let app = rules.apply(&tx)?;
             if !app.matched_rule_ids.is_empty() {
                 let mark_xfer = app
                     .transaction

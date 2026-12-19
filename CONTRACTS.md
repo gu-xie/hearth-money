@@ -38,7 +38,7 @@ This document is the single source of truth for security invariants, SQLCipher s
 
 ---
 
-## 2. Database & Encryption (`crates/core/migrations/0001_initial.sql`)
+## 2. Database & Encryption (`crates/core/migrations/`)
 
 - Engine: **SQLCipher AES-256** (`rusqlite` with `bundled-sqlcipher-vendored-openssl`).
 - Key derivation: `Argon2id` from user passphrase + 16-byte salt (or 64-char hex `HEARTH_MASTER_KEY`).
@@ -51,6 +51,7 @@ This document is the single source of truth for security invariants, SQLCipher s
   - **Auth & Vault**: `users`, `sessions`, `vault_meta`, `secrets`
   - **Connections & Accounts**: `connections`, `accounts`, `account_balances`
   - **Ledger**: `categories`, `tags`, `transactions`, `transaction_tags`, `transactions_fts` (FTS5 virtual table with `AFTER INSERT`/`UPDATE`/`DELETE` triggers)
+  - **Monarch migration** (`0004_monarch.sql`) uses `monarch_account_links` for per-user account aliases, `monarch_transaction_links` for source identities independent of bank IDs, `monarch_manual_accounts` for eligible merge sources and `monarch_pending_history` for the last known values of unsettled overlaps.
   - **Rules, Analytics & Reports**: `rules`, `category_baselines`, `recurring_series`, `saved_reports`
   - **Undo & Audit**: `op_log`, `network_log`, `schema_migrations`
 
@@ -159,9 +160,9 @@ Base path: `/api/v1`
   - `GET /household/users`, `POST /household/users` (admin)
 - **Accounts & Net Worth**:
   - `GET /accounts`, `POST /accounts`, `PATCH /accounts/:id`, `DELETE /accounts/:id`
-  - `GET /accounts/net-worth?months=12`
+  - `GET /accounts/net-worth?months=12` or `GET /accounts/net-worth?all=true` for the full available monthly series
 - **Transactions & Triage**:
-  - `GET /transactions` (paginated, FTS5 + structured search: `amount:>50 category:dining is:unreviewed`)
+  - `GET /transactions` supports paginated FTS5 and structured search. `is:monarch` includes linked entries and their visible splits. Combine it with `is:uncategorized` to finish reviewing history.
   - `POST /transactions`, `PATCH /transactions/:id`, `DELETE /transactions/:id`
   - `POST /transactions/:id/split`, `POST /transactions/bulk`
   - `POST /undo` (reverts last `op_log` entry for current user)
@@ -176,7 +177,11 @@ Base path: `/api/v1`
   - `GET /connections/plaid/config`, `PUT /connections/plaid/config` (shared BYO Plaid keys stored in SQLCipher)
   - `POST /connections/plaid/link-token` (new BYO item or update-mode re-auth via `connection_id` for BYO/Managed)
   - `POST /connections/plaid/exchange` (BYO `public_token` exchange straight into SQLCipher)
-  - `POST /import/preview`, `POST /import/commit` (CSV, OFX/QFX, QIF, Monarch Money)
+  - `POST /import/preview`, `POST /import/commit` support CSV, OFX/QFX, QIF and single-file Monarch compatibility. Monarch commits require the server preview's input and revision.
+  - `GET /import/monarch` returns accounts in scope, categories and the user's eligible manual account IDs.
+  - `POST /import/monarch/preview` accepts [MonarchInput](src/contracts/monarch.ts) with files and choices, or an `attach` object for one historical account and bank. It returns a read-only plan with a revision, account destinations, balance conflicts, new household label names, category changes, transaction decisions and blockers. The default response is JSON. Clients advertising `Accept: application/gzip, application/json` receive gzip-compressed JSON as `application/gzip` for previews over 256 KiB so larger histories can cross the vault relay.
+  - `POST /import/monarch/commit` accepts `{ input, revision }`. It recomputes the plan for the authenticated user inside an immediate SQL transaction. Stale plans return 409. Unresolved accounts or row decisions return 400. A successful commit applies the whole plan and emits `import_completed`. The request limit is 16 MiB.
+  - `GET /import/monarch-sample` serves synthetic CSV fixtures. `POST /import/monarch-sample` is demo-only. See the [migration walkthrough](docs/MONARCH_IMPORT.md).
 - **Rules**:
   - `GET /rules`, `POST /rules`, `PATCH /rules/:id`, `DELETE /rules/:id`
   - `POST /rules/dry-run`, `POST /rules/apply`

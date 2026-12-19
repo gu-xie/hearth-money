@@ -1,0 +1,788 @@
+//! Reserve durable IDs across the entire batch, then exact matches, then
+//! weaker candidates. An existing charge can be consumed at most once.
+use super::categories::Classifier;
+use super::*;
+use chrono::NaiveDate;
+use hearth_connectors::reconcile::{
+    amount_matches_pending, compute_fingerprint, merchant_similarity, normalize_merchant,
+    ReconcileConfig,
+};
+use uuid::Uuid;
+
+struct Candidate<'a> {
+    index: usize,
+    account: String,
+    key: String,
+    day: NaiveDate,
+    previous: Option<usize>,
+    found: Option<(&'a Transaction, &'static str)>,
+}
+
+struct Index<'a> {
+    by_id: HashMap<&'a str, &'a Transaction>,
+    by_day: HashMap<(String, NaiveDate, i64), Vec<&'a Transaction>>,
+    pending: HashMap<&'a str, Vec<&'a Transaction>>,
+    identified: HashSet<&'a str>,
+    used: HashSet<&'a str>,
+}
+
+impl<'a> Index<'a> {
+    fn new(ledger: &'a Ledger) -> Self {
+        let mut index = Self {
+            by_id: HashMap::new(),
+            by_day: HashMap::new(),
+            pending: HashMap::new(),
+            used: HashSet::new(),
+            identified: ledger
+                .links
+                .iter()
+                .filter(|((_, k), _)| k.starts_with("id:"))
+                .map(|(_, v)| v.as_str())
+                .collect(),
+        };
+        for t in &ledger.existing {
+            if t.parent_transaction_id.is_some() || t.currency != "USD" {
+                continue;
+            }
+            index.by_id.insert(t.id.as_str(), t);
+            if let Ok(day) = NaiveDate::parse_from_str(&t.posted_date, "%Y-%m-%d") {
+                index
+                    .by_day
+                    .entry((t.account_id.clone(), day, t.amount_cents))
+                    .or_default()
+                    .push(t);
+            }
+            if t.is_pending {
+                index.pending.entry(&t.account_id).or_default().push(t);
+            }
+        }
+        index
+    }
+
+    fn eligible(&self, item: &Candidate, t: &Transaction) -> bool {
+        !self.used.contains(t.id.as_str())
+            && !(item.key.starts_with("id:") && self.identified.contains(t.id.as_str()))
+    }
+
+    fn exact(&self, item: &Candidate, inc: &ConnectorTransaction) -> Option<&'a Transaction> {
+        let same_day = self
+            .by_day
+            .get(&(item.account.clone(), item.day, inc.amount_cents))?;
+        same_day
+            .iter()
+            .copied()
+            .filter(|t| self.eligible(item, t) && same_name(t, inc))
+            .min_by_key(|t| (t.is_pending, key(&t.raw_name) != key(&inc.raw_name)))
+    }
+
+    fn possible(&self, item: &Candidate, inc: &ConnectorTransaction) -> Option<&'a Transaction> {
+        let mut candidates = Vec::new();
+        for diff in -3..=3 {
+            let Some(day) = item.day.checked_add_signed(chrono::Duration::days(diff)) else {
+                continue;
+            };
+            if let Some(rows) = self
+                .by_day
+                .get(&(item.account.clone(), day, inc.amount_cents))
+            {
+                for t in rows {
+                    if !self.eligible(item, t) {
+                        continue;
+                    }
+                    let score = similarity(t, inc);
+                    if score >= if diff == 0 { 0.70 } else { 0.85 } {
+                        candidates.push((*t, score, diff.abs()));
+                    }
+                }
+            }
+        }
+        let cfg = ReconcileConfig::default();
+        if let Some(rows) = self.pending.get(item.account.as_str()) {
+            for t in rows {
+                if !self.eligible(item, t)
+                    || !amount_matches_pending(t.amount_cents, inc.amount_cents, &cfg)
+                {
+                    continue;
+                }
+                let Ok(day) = NaiveDate::parse_from_str(&t.posted_date, "%Y-%m-%d") else {
+                    continue;
+                };
+                let days = (day - item.day).num_days().abs();
+                if days > cfg.pending_date_window_days {
+                    continue;
+                }
+                let score = similarity(t, inc);
+                if score >= cfg.min_merchant_similarity {
+                    candidates.push((*t, score, days));
+                }
+            }
+        }
+        candidates
+            .into_iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1).then(b.2.cmp(&a.2)))
+            .map(|(t, _, _)| t)
+    }
+
+    // Renamed merchants sometimes share no text with a bank statement. An
+    // amount and date alone are never enough to automatically link the rows.
+    fn nearby(&self, item: &Candidate, cents: i64) -> Vec<&'a Transaction> {
+        if self.by_day.is_empty() {
+            return Vec::new();
+        }
+        let mut options = Vec::new();
+        for offset in [0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7] {
+            let Some(day) = item.day.checked_add_signed(chrono::Duration::days(offset)) else {
+                continue;
+            };
+            if let Some(entries) = self.by_day.get(&(item.account.clone(), day, cents)) {
+                for &tx in entries {
+                    if !tx.is_hidden && self.eligible(item, tx) {
+                        options.push(tx);
+                        if options.len() == 6 {
+                            return options;
+                        }
+                    }
+                }
+            }
+        }
+        options
+    }
+}
+
+fn comparison(tx: &Transaction, classifier: &Classifier<'_>) -> MatchedRow {
+    MatchedRow {
+        id: tx.id.clone(),
+        date: tx.posted_date.clone(),
+        merchant: tx.merchant_name.clone(),
+        amount_cents: tx.amount_cents,
+        category: classifier.name(tx),
+    }
+}
+
+pub(super) fn same_name(t: &Transaction, inc: &ConnectorTransaction) -> bool {
+    [&t.raw_name, &t.merchant_name].iter().any(|a| {
+        [&inc.raw_name, &inc.merchant_name].iter().any(|b| {
+            let norm = normalize_merchant(a);
+            (!norm.is_empty() && norm == normalize_merchant(b))
+                || (!a.is_empty() && key(a) == key(b))
+        })
+    })
+}
+
+fn similarity(t: &Transaction, inc: &ConnectorTransaction) -> f64 {
+    if same_name(t, inc) {
+        return 1.0;
+    }
+    let mut best = 0.0_f64;
+    for first in [&t.merchant_name, &t.raw_name] {
+        for second in [&inc.merchant_name, &inc.raw_name] {
+            if first.len().max(second.len()) <= 256
+                && !normalize_merchant(first).is_empty()
+                && !normalize_merchant(second).is_empty()
+            {
+                best = best.max(merchant_similarity(first, second));
+            }
+        }
+    }
+    best
+}
+
+fn new_transaction(account: &str, inc: &ConnectorTransaction) -> Transaction {
+    let now = Utc::now().to_rfc3339();
+    Transaction {
+        id: format!("tx-{}", Uuid::new_v4()),
+        account_id: account.into(),
+        external_id: None,
+        fingerprint: compute_fingerprint(
+            account,
+            &inc.posted_date,
+            inc.amount_cents,
+            &inc.merchant_name,
+        ),
+        posted_date: inc.posted_date.clone(),
+        authorized_date: None,
+        amount_cents: inc.amount_cents,
+        currency: inc.currency.clone(),
+        raw_name: inc.raw_name.clone(),
+        merchant_name: inc.merchant_name.clone(),
+        category_id: None,
+        notes: inc.notes.clone().unwrap_or_default(),
+        is_pending: false,
+        is_reviewed: false,
+        is_hidden: false,
+        is_transfer: false,
+        transfer_pair_id: None,
+        parent_transaction_id: None,
+        ai_confidence: None,
+        ai_provider_id: None,
+        ai_suggested_category_id: None,
+        ai_scores: None,
+        ai_privacy_scope: None,
+        ai_latency_ms: None,
+        provider_category: inc.category_hint.clone(),
+        payment_channel: None,
+        user_locked_category: false,
+        tag_ids: vec![],
+        created_at: now.clone(),
+        updated_at: now,
+    }
+}
+
+fn protected(tx: &Transaction, ledger: &Ledger) -> bool {
+    tx.user_locked_category
+        || tx.is_reviewed
+        || tx.is_hidden
+        || tx.transfer_pair_id.is_some()
+        || ledger.split_totals.contains_key(&tx.id)
+}
+
+// Structural edits may move only onto an editable, settled bank entry with
+// the same signed total. The existing bank ID and posting date always survive.
+fn history_decision(
+    old: &Transaction,
+    bank: &Transaction,
+    ledger: &Ledger,
+    index: &Index<'_>,
+) -> Option<&'static str> {
+    if old.external_id.is_some() || bank.is_hidden {
+        return Some("protected_source");
+    }
+    let editable = !protected(bank, ledger)
+        && !bank.is_pending
+        && !old.is_pending
+        && bank.amount_cents == old.amount_cents
+        && bank.currency == old.currency;
+    if let Some(total) = ledger.split_totals.get(&old.id) {
+        return Some(
+            if editable
+                && old.is_hidden
+                && old.transfer_pair_id.is_none()
+                && *total == i128::from(old.amount_cents)
+            {
+                "split_source"
+            } else {
+                "protected_source"
+            },
+        );
+    }
+    if old.is_hidden {
+        return Some("protected_source");
+    }
+    if let Some(peer_id) = old.transfer_pair_id.as_deref() {
+        return Some(
+            if editable
+                && old.is_transfer
+                && index.by_id.get(peer_id).is_some_and(|peer| {
+                    peer.transfer_pair_id.as_deref() == Some(&old.id)
+                        && peer.is_transfer
+                        && peer.account_id != bank.account_id
+                        && peer.account_id != old.account_id
+                        && peer.currency == old.currency
+                        && peer.amount_cents.checked_neg() == Some(old.amount_cents)
+                })
+            {
+                "transfer_source"
+            } else {
+                "protected_source"
+            },
+        );
+    }
+    if old.is_reviewed || old.user_locked_category {
+        return Some(if protected(bank, ledger) || old.category_id.is_none() {
+            "bank_category"
+        } else {
+            "reviewed_source"
+        });
+    }
+    None
+}
+
+fn legacy_base(tx: &ConnectorTransaction) -> String {
+    format!(
+        "row:{}:{}:{}",
+        tx.posted_date,
+        tx.amount_cents,
+        hex::encode(Sha256::digest(key(&tx.raw_name).as_bytes()))
+    )
+}
+
+impl Plan {
+    /// Old and new exports of the same date range can coexist in one batch.
+    /// Supply the modern key to matching, ID-less occurrences in other files.
+    /// Never collapse two different IDs or two identical rows in one file.
+    fn identified_occurrences<'a>(
+        &self,
+        sources: &'a [Incoming],
+        omitted: &BTreeSet<usize>,
+    ) -> HashMap<(String, String), Vec<(usize, &'a str)>> {
+        let mut identified: HashMap<_, Vec<_>> = HashMap::new();
+        if !sources.iter().any(|r| r.tx.external_id.is_none()) {
+            return identified;
+        }
+        let mut seen = HashSet::new();
+        for (i, row) in sources.iter().enumerate() {
+            if omitted.contains(&i) {
+                continue;
+            }
+            let tx = &row.tx;
+            let Some(reference) = tx.external_id.as_deref() else {
+                continue;
+            };
+            let Some((idx, account)) = self.destinations.get(&key(&tx.account_external_id)) else {
+                continue;
+            };
+            if self.preview.accounts[*idx]
+                .before
+                .as_ref()
+                .is_some_and(|cutoff| tx.posted_date >= *cutoff)
+                || !seen.insert((account, reference))
+            {
+                continue;
+            }
+            identified
+                .entry((account.clone(), legacy_base(tx)))
+                .or_default()
+                .push((row.file, reference));
+        }
+        identified
+    }
+
+    pub(super) fn plan_transactions(
+        &mut self,
+        conn: &Connection,
+        ledger: &Ledger,
+        input: &MigrationInput,
+        sources: Vec<Incoming>,
+    ) -> ApiResult<()> {
+        if sources.is_empty() {
+            return Ok(());
+        }
+        let mut index = Index::new(ledger);
+        let classifier = Classifier::new(conn, ledger, input)?;
+        let mut occurrences: HashMap<_, usize> = HashMap::new();
+        let identified = self.identified_occurrences(&sources, &input.omitted_rows);
+        let mut legacy_keys: HashMap<_, Vec<_>> = HashMap::new();
+        let mut seen = HashMap::new();
+        let mut candidates = Vec::new();
+        let mut known_tags: HashMap<_, _> = ledger
+            .tag_names
+            .iter()
+            .map(|(id, name)| (key(name), id.clone()))
+            .collect();
+        let mut original_keys = HashMap::new();
+        if input.attach.is_some() {
+            for ((_, k), tx) in &ledger.links {
+                let entry = original_keys.entry(tx.as_str()).or_insert(k);
+                if k < *entry {
+                    *entry = k;
+                }
+            }
+        }
+        for (i, incoming) in sources.iter().enumerate() {
+            let inc = &incoming.tx;
+            let source = inc.category_hint.as_deref().unwrap_or_default();
+            let mut row = Row {
+                row_index: i,
+                posted_date: inc.posted_date.clone(),
+                merchant_name: inc.merchant_name.clone(),
+                amount_cents: inc.amount_cents,
+                tags: inc.tags.clone(),
+                account_name: inc.account_external_id.clone(),
+                category_name: source.into(),
+                source_category: source.into(),
+                status: "excluded",
+                reason: "account",
+                ..Default::default()
+            };
+            let Some((acct_idx, id)) = self.destinations.get(&key(&inc.account_external_id)) else {
+                self.preview.summary.excluded_rows += 1;
+                self.preview.rows.push(row);
+                continue;
+            };
+            let account = &mut self.preview.accounts[*acct_idx];
+            row.account_name = account.name.clone();
+            if account
+                .before
+                .as_ref()
+                .is_some_and(|d| inc.posted_date >= *d)
+            {
+                row.reason = "cutoff";
+                account.excluded_rows += 1;
+                self.preview.summary.excluded_rows += 1;
+                self.preview.rows.push(row);
+                continue;
+            }
+            if input.omitted_rows.contains(&i) {
+                if inc.external_id.is_none() {
+                    // Preserve occurrence numbers for later identical rows.
+                    *occurrences
+                        .entry((
+                            id,
+                            incoming.file,
+                            key(&inc.account_external_id),
+                            legacy_base(inc),
+                        ))
+                        .or_default() += 1;
+                }
+                row.reason = "omitted";
+                account.excluded_rows += 1;
+                self.preview.summary.excluded_rows += 1;
+                self.preview.rows.push(row);
+                continue;
+            }
+            *self.preview.categories.entry(source.into()).or_default() += 1;
+            // In old exports with no ID the occurrence within each file
+            // distinguishes two identical purchases from two copies of a file.
+            let (source_key, previous) = if let Some(original) = incoming.original_id.as_deref() {
+                (
+                    original_keys
+                        .get(original)
+                        .map(|k| (*k).clone())
+                        .unwrap_or_else(|| format!("manual:{original}")),
+                    None,
+                )
+            } else if let Some(ext) = &inc.external_id {
+                (format!("id:{ext}"), None)
+            } else {
+                let base = legacy_base(inc);
+                let n = occurrences
+                    .entry((
+                        id,
+                        incoming.file,
+                        key(&inc.account_external_id),
+                        base.clone(),
+                    ))
+                    .or_default();
+                *n += 1;
+                let previous = seen.get(&(id, format!("{base}:1"))).copied();
+                let legacy = format!("{base}:{n}");
+                if let Some((_, reference)) = identified
+                    .get(&(id.clone(), base))
+                    .and_then(|v| v.get(*n - 1))
+                    .filter(|(file, _)| *file != incoming.file)
+                {
+                    let k = format!("id:{reference}");
+                    let index = seen.get(&(id, k.clone())).copied().unwrap_or(i);
+                    legacy_keys.entry(index).or_default().push(legacy.clone());
+                    seen.insert((id, legacy), index);
+                    (k, None)
+                } else {
+                    (legacy, previous)
+                }
+            };
+            if let Some(&prior) = seen.get(&(id, source_key.clone())) {
+                let earlier: &Incoming = &sources[prior];
+                row.status = "repeated";
+                row.reason = "file";
+                if earlier.tx.posted_date != inc.posted_date
+                    || earlier.tx.amount_cents != inc.amount_cents
+                {
+                    self.preview.warnings.push(format!(
+                        "Transaction {} repeats an ID with different values. Kept the first row.",
+                        i + 1
+                    ));
+                }
+                self.preview.summary.repeated_rows += 1;
+                account.matched_rows += 1;
+                self.preview.rows.push(row);
+                continue;
+            }
+            seen.insert((id, source_key.clone()), i);
+            let durable = ledger
+                .links
+                .get(&(id.clone(), source_key.clone()))
+                .and_then(|tx| index.by_id.get(tx.as_str()))
+                .copied()
+                .filter(|t| t.account_id == *id);
+            if let Some(t) = durable {
+                if !index.used.insert(&t.id) {
+                    row.status = "repeated";
+                    row.reason = "file";
+                    self.preview.summary.repeated_rows += 1;
+                    account.matched_rows += 1;
+                    self.preview.rows.push(row);
+                    continue;
+                }
+            }
+            candidates.push(Candidate {
+                index: i,
+                account: id.clone(),
+                key: source_key,
+                previous,
+                day: NaiveDate::parse_from_str(&inc.posted_date, "%Y-%m-%d")
+                    .map_err(|_| ApiError::bad_request("Invalid transaction date."))?,
+                found: durable.map(|t| (t, "saved")),
+            });
+            self.preview.rows.push(row);
+        }
+
+        for item in &mut candidates {
+            if item.found.is_some() {
+                continue;
+            }
+            if let Some(tx) = index.exact(item, &sources[item.index].tx) {
+                index.used.insert(&tx.id);
+                item.found = Some((tx, "exact"));
+            }
+        }
+        let mut write_by_row: HashMap<usize, usize> = HashMap::new();
+        for item in candidates {
+            let i = item.index;
+            let incoming = &sources[i];
+            let inc = &incoming.tx;
+            let original = incoming
+                .original_id
+                .as_deref()
+                .map(|id| {
+                    index.by_id.get(id).copied().ok_or_else(|| {
+                        ApiError::bad_request("This historical transaction cannot be moved.")
+                    })
+                })
+                .transpose()?;
+            let mut row = std::mem::take(&mut self.preview.rows[i]);
+            let source_idx = self.destinations[&key(&inc.account_external_id)].0;
+            let mut found = item.found.map(|(t, _)| t);
+            let mut reason = item.found.map(|(_, why)| why).unwrap_or("new");
+            let mut review = false;
+            if found.is_none() {
+                if let Some(t) = index.possible(&item, inc) {
+                    found = Some(t);
+                    reason = "possible";
+                    review = true;
+                } else if let Some(previous) = item.previous {
+                    let prev = &sources[previous].tx;
+                    row.matched = Some(MatchedRow {
+                        id: format!("row-{previous}"),
+                        date: prev.posted_date.clone(),
+                        merchant: prev.merchant_name.clone(),
+                        amount_cents: prev.amount_cents,
+                        category: prev.category_hint.clone(),
+                    });
+                    reason = "identical";
+                    review = true;
+                }
+            }
+            let decision = input.resolutions.get(&i);
+            if found.is_none() && !review && original.is_none() {
+                let nearby = index.nearby(&item, inc.amount_cents);
+                row.nearby = nearby.iter().map(|t| comparison(t, &classifier)).collect();
+                if let Some(choice) = decision.filter(|d| d.action == Resolution::Pick) {
+                    found = nearby.into_iter().find(|t| t.id == choice.match_id);
+                    if found.is_some() {
+                        reason = "picked";
+                        row.resolution = Some(Resolution::Pick);
+                    }
+                }
+            }
+            if let Some(t) = found {
+                row.matched = Some(comparison(t, &classifier));
+                if reason == "saved"
+                    && (inc.amount_cents != t.amount_cents || inc.posted_date != t.posted_date)
+                {
+                    reason = "saved_changed";
+                }
+                if let Some(choice) =
+                    original.and_then(|old| history_decision(old, t, ledger, &index))
+                {
+                    review = true;
+                    reason = choice;
+                }
+            }
+            if !matches!(reason, "saved" | "saved_changed")
+                && decision.is_some_and(|d| {
+                    (d.action == Resolution::Pick && reason != "picked")
+                        || (d.action == Resolution::Match && row.matched.is_none())
+                })
+            {
+                row.reason = "unavailable";
+                row.status = "review";
+                self.preview.summary.needs_review += 1;
+                self.preview.rows[i] = row;
+                continue;
+            }
+            // Exact statement matches default to one transaction, but allow
+            // a user to distinguish two real purchases before the first link.
+            if review || (reason == "exact" && input.resolutions.contains_key(&i)) {
+                let decision = input
+                    .resolutions
+                    .get(&i)
+                    .filter(|d| row.matched.as_ref().is_some_and(|m| m.id == d.match_id));
+                row.resolution = decision.map(|d| d.action);
+                match row.resolution {
+                    Some(Resolution::Separate) => found = None,
+                    Some(Resolution::Match) if reason == "identical" => {
+                        if let Some(w) = item.previous.and_then(|prev| write_by_row.get(&prev)) {
+                            self.writes[*w].extra_keys.push(item.key);
+                            row.status = "repeated";
+                            row.reason = reason;
+                            self.preview.summary.repeated_rows += 1;
+                            self.preview.accounts[source_idx].matched_rows += 1;
+                            self.preview.rows[i] = row;
+                            continue;
+                        }
+                        row.status = "review";
+                        row.reason = reason;
+                        row.resolution = None;
+                        self.preview.summary.needs_review += 1;
+                        self.preview.rows[i] = row;
+                        continue;
+                    }
+                    Some(Resolution::Match) if reason != "protected_source" => {}
+                    _ => {
+                        if let Some(tx) = found {
+                            index.used.insert(&tx.id);
+                        }
+                        row.status = "review";
+                        row.reason = reason;
+                        self.preview.summary.needs_review += 1;
+                        self.preview.rows[i] = row;
+                        continue;
+                    }
+                }
+            }
+            row.reason = reason;
+            if let Some(t) = found {
+                index.used.insert(&t.id);
+                row.status = if t.is_pending { "pending" } else { "matched" };
+                self.preview.summary.pending_rows += usize::from(t.is_pending);
+                self.preview.summary.matched_rows += 1;
+                self.preview.accounts[source_idx].matched_rows += 1;
+            } else {
+                row.status = "new";
+                self.preview.summary.new_rows += 1;
+                self.preview.accounts[source_idx].new_rows += 1;
+            }
+            let mut tx = found
+                .or(original)
+                .cloned()
+                .unwrap_or_else(|| new_transaction(&item.account, inc));
+            let confirmed_merge = match (row.resolution, reason) {
+                (Some(Resolution::Match), "reviewed_source" | "bank_category") => {
+                    Some(HistoryMerge::Category)
+                }
+                (Some(Resolution::Match), "split_source") => Some(HistoryMerge::Split),
+                (Some(Resolution::Match), "transfer_source") => Some(HistoryMerge::Transfer),
+                _ => None,
+            };
+            if confirmed_merge.is_some() && reason != "bank_category" {
+                if let Some(original) = original {
+                    if tx.category_id != original.category_id {
+                        self.preview.summary.recategorized += 1;
+                        categories::clear_prediction(&mut tx);
+                    }
+                    tx.category_id.clone_from(&original.category_id);
+                    tx.is_transfer = original.is_transfer;
+                    tx.transfer_pair_id.clone_from(&original.transfer_pair_id);
+                    tx.user_locked_category = original.user_locked_category;
+                    tx.is_reviewed = original.is_reviewed;
+                }
+            }
+            if found.is_none() && original.is_some() {
+                tx.account_id.clone_from(&item.account);
+                tx.fingerprint = compute_fingerprint(
+                    &item.account,
+                    &tx.posted_date,
+                    tx.amount_cents,
+                    &tx.merchant_name,
+                );
+            }
+            if found.is_none() && original.is_none() && !tx.notes.trim().is_empty() {
+                self.preview.summary.notes_added += 1;
+            } else if found.is_some() && !tx.is_hidden {
+                if let Some(note) = inc.notes.as_deref().filter(|s| !s.trim().is_empty()) {
+                    if tx.notes.trim().is_empty() {
+                        tx.notes = note.to_string();
+                        self.preview.summary.notes_added += 1;
+                    } else if original.is_some() && tx.notes != note {
+                        tx.notes.push('\n');
+                        tx.notes.push_str(note);
+                        self.preview.summary.notes_added += 1;
+                    }
+                }
+            }
+            let mut new_tags = Vec::new();
+            // A merge moves existing household tags even when the preceding
+            // CSV preview was configured to omit new tags.
+            if !tx.is_hidden && (!input.skip_tags || original.is_some()) {
+                for tag in &inc.tags {
+                    let id = known_tags.entry(key(tag)).or_insert_with(|| {
+                        let id = format!("tag-{}", Uuid::new_v4());
+                        self.create_tags.insert(id.clone(), tag.clone());
+                        id
+                    });
+                    if !tx.tag_ids.contains(id) {
+                        new_tags.push(id.clone());
+                        tx.tag_ids.push(id.clone());
+                        self.preview.summary.tags_added += 1;
+                    }
+                }
+            }
+            if confirmed_merge == Some(HistoryMerge::Split) {
+                tx.is_hidden = true;
+                tx.is_reviewed = true;
+            }
+            let preserve = protected(&tx, ledger)
+                || confirmed_merge.is_some()
+                || (original.is_some() && found.is_none());
+            classifier.categorize(self, &mut tx, &mut row, found.is_some(), preserve)?;
+            let changed = found.is_some_and(|t| *t != tx);
+            self.preview.summary.updated_rows += usize::from(changed);
+            self.preview.summary.linked_rows += usize::from(
+                found.is_some()
+                    && !ledger
+                        .links
+                        .contains_key(&(item.account.clone(), item.key.clone())),
+            );
+            self.preview.rows[i] = row;
+            write_by_row.insert(i, self.writes.len());
+            self.writes.push(Write {
+                pending_history: (tx.is_pending && !inc.is_pending)
+                    .then(|| (inc.posted_date.clone(), inc.amount_cents)),
+                tx,
+                insert: found.is_none() && original.is_none(),
+                changed,
+                source_key: item.key,
+                original_id: incoming.original_id.clone(),
+                confirmed_merge,
+                new_tags,
+                extra_keys: legacy_keys.remove(&i).unwrap_or_default(),
+            });
+        }
+        self.preview.created_categories = self
+            .create_categories
+            .values()
+            .map(|c| c.name.clone())
+            .collect();
+        // The database IDs are random. The preview and its revision must be stable.
+        self.preview.created_tags = self.create_tags.values().cloned().collect();
+        self.preview.created_tags.sort();
+        if !self.create_categories.is_empty() || !self.create_tags.is_empty() {
+            let categories: HashSet<_> = self.create_categories.values().map(|c| &c.id).collect();
+            let shared_names = self.writes.iter().any(|write| {
+                self.targets[&write.tx.account_id].account.visibility == AccountVisibility::Private
+                    && (write
+                        .tx
+                        .category_id
+                        .as_ref()
+                        .is_some_and(|id| categories.contains(id))
+                        || write
+                            .new_tags
+                            .iter()
+                            .any(|id| self.create_tags.contains_key(id)))
+            });
+            if shared_names {
+                self.preview.warnings.insert(0, "New category and tag names are visible to your household, even for private accounts. To keep names private, map categories to existing ones or leave them for review, and turn off Monarch tags.".into());
+            }
+        }
+        self.pair_transfers();
+        if input.mark_categorized_reviewed {
+            for write in &mut self.writes {
+                if write.insert && !write.tx.is_pending && write.tx.category_id.is_some() {
+                    write.tx.is_reviewed = true;
+                    self.preview.summary.marked_reviewed += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+}

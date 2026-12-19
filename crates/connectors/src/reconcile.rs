@@ -21,10 +21,10 @@
 use crate::{ConnectorError, ConnectorTransaction};
 use chrono::{NaiveDate, Utc};
 use hearth_core::types::Transaction;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 /// Tunable thresholds for pending-to-posted and cross-connector reconciliation.
@@ -156,7 +156,7 @@ pub fn normalize_merchant(raw: &str) -> String {
     // Replace non-alphanumeric characters with spaces.
     let alnum: String = upper
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect();
 
     let tokens: Vec<&str> = alnum
@@ -180,9 +180,9 @@ pub fn normalize_merchant(raw: &str) -> String {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
-            .to_ascii_lowercase()
+            .to_lowercase()
     } else {
-        tokens.join(" ").to_ascii_lowercase()
+        tokens.join(" ").to_lowercase()
     }
 }
 
@@ -205,9 +205,6 @@ pub fn merchant_similarity(a: &str, b: &str) -> f64 {
     let na = normalize_merchant(a);
     let nb = normalize_merchant(b);
 
-    if na.is_empty() && nb.is_empty() {
-        return 1.0;
-    }
     if na.is_empty() || nb.is_empty() {
         return 0.0;
     }
@@ -261,9 +258,7 @@ fn levenshtein(a: &str, b: &str) -> usize {
         curr[0] = i;
         for j in 1..=n {
             let cost = usize::from(a_chars[i - 1] != b_chars[j - 1]);
-            curr[j] = (prev[j] + 1)
-                .min(curr[j - 1] + 1)
-                .min(prev[j - 1] + cost);
+            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
         }
         std::mem::swap(&mut prev, &mut curr);
     }
@@ -276,7 +271,11 @@ fn days_between(date_a: &str, date_b: &str) -> Option<i64> {
     Some((a - b).num_days().abs())
 }
 
-fn amount_matches_pending(pending_cents: i64, posted_cents: i64, config: &ReconcileConfig) -> bool {
+pub fn amount_matches_pending(
+    pending_cents: i64,
+    posted_cents: i64,
+    config: &ReconcileConfig,
+) -> bool {
     if pending_cents == posted_cents {
         return true;
     }
@@ -305,11 +304,62 @@ pub fn plan_reconciliation(
     incoming: &[ConnectorTransaction],
     config: &ReconcileConfig,
 ) -> ReconcilePlan {
+    plan_with_imports(account_id, existing, incoming, config, &HashSet::new())
+}
+
+fn plan_with_imports(
+    account_id: &str,
+    existing: &[Transaction],
+    incoming: &[ConnectorTransaction],
+    config: &ReconcileConfig,
+    imported: &HashSet<String>,
+) -> ReconcilePlan {
+    // Index once. A bank refresh after importing years of history must not
+    // fingerprint the whole ledger again for every new charge.
+    let mut by_date_amount: HashMap<_, Vec<&Transaction>> = HashMap::new();
+    let mut pending = Vec::new();
+    let mut by_external = HashMap::new();
+    // Providers may repeat IDs across pages or send both added and modified
+    // entries. Only the last version of a provider ID can own a ledger row.
+    let reserved: HashMap<_, _> = incoming
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            t.external_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|s| (s, i))
+        })
+        .collect();
+    for t in existing.iter().filter(|t| t.account_id == account_id) {
+        if let Some(id) = t.external_id.as_deref() {
+            by_external.insert(id, t);
+            if reserved.contains_key(id) {
+                continue;
+            }
+        }
+        by_date_amount
+            .entry((t.posted_date.as_str(), t.amount_cents, t.currency.as_str()))
+            .or_default()
+            .push(t);
+        if t.is_pending {
+            pending.push(t);
+        }
+    }
     let mut decisions = Vec::with_capacity(incoming.len());
     let mut summary = ReconcileSummary::default();
     let mut matched_existing_ids: HashSet<String> = HashSet::new();
 
-    for inc in incoming {
+    for (row, inc) in incoming.iter().enumerate() {
+        if inc
+            .external_id
+            .as_deref()
+            .and_then(|id| reserved.get(id))
+            .is_some_and(|last| *last != row)
+        {
+            summary.skipped_duplicates += 1;
+            continue;
+        }
         let fp = compute_fingerprint(
             account_id,
             &inc.posted_date,
@@ -323,11 +373,7 @@ pub fn plan_reconciliation(
 
         // Stage 1: Exact (account_id, external_id) match.
         if let Some(ext_id) = inc.external_id.as_deref().filter(|s| !s.is_empty()) {
-            if let Some(ex) = existing.iter().find(|t| {
-                t.account_id == account_id
-                    && t.external_id.as_deref() == Some(ext_id)
-                    && !matched_existing_ids.contains(&t.id)
-            }) {
+            if let Some(ex) = by_external.get(ext_id) {
                 matched_existing_ids.insert(ex.id.clone());
                 let changed = ex.is_pending != inc.is_pending
                     || ex.amount_cents != inc.amount_cents
@@ -360,11 +406,8 @@ pub fn plan_reconciliation(
         // ±5 days, exact or tip-tolerant amount, normalized merchant similarity).
         if !inc.is_pending {
             let mut best_pending: Option<(&Transaction, f64, i64)> = None;
-            for ex in existing {
-                if ex.account_id != account_id
-                    || !ex.is_pending
-                    || matched_existing_ids.contains(&ex.id)
-                {
+            for &ex in &pending {
+                if inc.currency != ex.currency || matched_existing_ids.contains(&ex.id) {
                     continue;
                 }
                 let Some(day_diff) = days_between(&ex.posted_date, &inc.posted_date) else {
@@ -387,7 +430,8 @@ pub fn plan_reconciliation(
                 let is_better = match best_pending {
                     None => true,
                     Some((_, best_sim, best_days)) => {
-                        sim > best_sim + 1e-6 || ((sim - best_sim).abs() <= 1e-6 && day_diff < best_days)
+                        sim > best_sim + 1e-6
+                            || ((sim - best_sim).abs() <= 1e-6 && day_diff < best_days)
                     }
                 };
                 if is_better {
@@ -410,14 +454,53 @@ pub fn plan_reconciliation(
         }
 
         // Stage 3a: Exact cross-connector / CSV-overlap fingerprint match.
-        let raw_fp = compute_fingerprint(account_id, &inc.posted_date, inc.amount_cents, &inc.raw_name);
-        if let Some(ex) = existing.iter().find(|t| {
-            t.account_id == account_id
-                && !matched_existing_ids.contains(&t.id)
+        let raw_fp = compute_fingerprint(
+            account_id,
+            &inc.posted_date,
+            inc.amount_cents,
+            &inc.raw_name,
+        );
+        let overlaps = by_date_amount
+            .get(&(
+                inc.posted_date.as_str(),
+                inc.amount_cents,
+                inc.currency.as_str(),
+            ))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|t| {
+                // Once a Monarch charge is claimed by a posted bank ID, a
+                // different bank ID is a different purchase, even at the same shop.
+                !(matched_existing_ids.contains(&t.id)
+                    || (imported.contains(&t.id)
+                        && t.external_id.is_some()
+                        && inc.external_id.is_some()))
+            });
+        let has_merchant = !normalize_merchant(if inc.merchant_name.is_empty() {
+            &inc.raw_name
+        } else {
+            &inc.merchant_name
+        })
+        .is_empty();
+        let has_statement = !normalize_merchant(&inc.raw_name).is_empty();
+        if let Some(ex) = overlaps.clone().find(|t| {
+            (has_merchant
                 && (t.fingerprint == fp
-                    || t.fingerprint == raw_fp
-                    || compute_fingerprint(account_id, &t.posted_date, t.amount_cents, &t.merchant_name) == fp
-                    || compute_fingerprint(account_id, &t.posted_date, t.amount_cents, &t.raw_name) == raw_fp)
+                    || compute_fingerprint(
+                        account_id,
+                        &t.posted_date,
+                        t.amount_cents,
+                        &t.merchant_name,
+                    ) == fp))
+                || (has_statement
+                    && (t.fingerprint == raw_fp
+                        || compute_fingerprint(
+                            account_id,
+                            &t.posted_date,
+                            t.amount_cents,
+                            &t.raw_name,
+                        ) == raw_fp))
         }) {
             matched_existing_ids.insert(ex.id.clone());
             summary.skipped_duplicates += 1;
@@ -433,14 +516,7 @@ pub fn plan_reconciliation(
 
         // Stage 3b: Cross-connector fuzzy overlap (same account, same posted_date, exact amount,
         // high merchant similarity — handles e.g. Plaid vs SimpleFIN slightly different merchant strings).
-        if let Some(ex) = existing.iter().find(|t| {
-            if t.account_id != account_id
-                || matched_existing_ids.contains(&t.id)
-                || t.posted_date != inc.posted_date
-                || t.amount_cents != inc.amount_cents
-            {
-                return false;
-            }
+        if let Some(ex) = overlaps.into_iter().find(|t| {
             let sim = merchant_similarity(&t.merchant_name, &inc.merchant_name)
                 .max(merchant_similarity(&t.raw_name, &inc.raw_name))
                 .max(merchant_similarity(&t.merchant_name, &inc.raw_name));
@@ -456,6 +532,48 @@ pub fn plan_reconciliation(
                 },
             });
             continue;
+        }
+
+        // The CSV can use the purchase date while the bank reports the
+        // settlement date. Require the bank's explicit authorization date,
+        // a unique unclaimed import and identical amount and merchant.
+        if let (Some(_), Some(auth)) = (
+            inc.external_id.as_deref().filter(|s| !s.is_empty()),
+            inc.authorized_date.as_deref(),
+        ) {
+            if !inc.is_pending
+                && auth < inc.posted_date.as_str()
+                && days_between(auth, &inc.posted_date)
+                    .is_some_and(|d| d <= config.pending_date_window_days)
+            {
+                let mut eligible = by_date_amount
+                    .get(&(auth, inc.amount_cents, inc.currency.as_str()))
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|t| {
+                        imported.contains(&t.id)
+                            && t.external_id.is_none()
+                            && !matched_existing_ids.contains(&t.id)
+                            && ((normalize_merchant(&t.merchant_name)
+                                == normalize_merchant(&inc.merchant_name)
+                                && !normalize_merchant(&inc.merchant_name).is_empty())
+                                || (!inc.raw_name.is_empty()
+                                    && t.raw_name.eq_ignore_ascii_case(&inc.raw_name)))
+                    });
+                if let (Some(ex), None) = (eligible.next(), eligible.next()) {
+                    matched_existing_ids.insert(ex.id.clone());
+                    summary.updated_in_place += 1;
+                    decisions.push(ReconcileDecision {
+                        incoming: inc.clone(),
+                        action: ReconcileAction::UpdateInPlace {
+                            existing_id: ex.id.clone(),
+                            fingerprint: fp,
+                        },
+                    });
+                    continue;
+                }
+            }
         }
 
         // No match -> Insert new transaction.
@@ -480,7 +598,13 @@ pub fn apply_reconciliation_to_db(
     config: &ReconcileConfig,
 ) -> Result<ReconcileSummary, ConnectorError> {
     let existing = load_account_transactions(conn, account_id)?;
-    let plan = plan_reconciliation(account_id, &existing, incoming, config);
+    let imported = conn
+        .prepare_cached(
+            "SELECT transaction_id FROM monarch_transaction_links WHERE account_id = ?1",
+        )?
+        .query_map([account_id], |r| r.get(0))?
+        .collect::<Result<HashSet<String>, _>>()?;
+    let plan = plan_with_imports(account_id, &existing, incoming, config, &imported);
     let now = Utc::now().to_rfc3339();
 
     for decision in &plan.decisions {
@@ -531,6 +655,14 @@ pub fn apply_reconciliation_to_db(
                 existing_id,
                 fingerprint,
             } => {
+                // A provider can report a settled ID as pending again. Keep
+                // its last settled values in case it later withdraws that ID.
+                if decision.incoming.is_pending && imported.contains(existing_id) {
+                    conn.prepare_cached(
+                        "INSERT OR IGNORE INTO monarch_pending_history (transaction_id, posted_date, amount_cents)
+                         SELECT id, posted_date, amount_cents FROM transactions WHERE id = ?1 AND account_id = ?2 AND is_pending = 0",
+                    )?.execute(rusqlite::params![existing_id, account_id])?;
+                }
                 // Preserve category_id, notes, tags, splits, is_reviewed, is_hidden,
                 // user_locked_category, and user-edited merchant_name.
                 conn.execute(
@@ -542,7 +674,7 @@ pub fn apply_reconciliation_to_db(
                          is_pending = ?5,
                          fingerprint = ?6,
                          provider_category = COALESCE(?7, provider_category),
-                         updated_at = ?8
+                         updated_at = ?8, external_id = COALESCE(external_id, ?10)
                      WHERE id = ?9",
                     rusqlite::params![
                         decision.incoming.posted_date,
@@ -554,6 +686,7 @@ pub fn apply_reconciliation_to_db(
                         decision.incoming.category_hint,
                         now,
                         existing_id,
+                        decision.incoming.external_id,
                     ],
                 )?;
             }
@@ -589,12 +722,58 @@ pub fn apply_reconciliation_to_db(
                     ],
                 )?;
             }
-            ReconcileAction::SkipDuplicate { .. } => {}
+            ReconcileAction::SkipDuplicate { existing_id, .. } => {
+                if imported.contains(existing_id) {
+                    if let Some(bank_id) = decision
+                        .incoming
+                        .external_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                    {
+                        if decision.incoming.is_pending {
+                            conn.prepare_cached(
+                                "INSERT OR IGNORE INTO monarch_pending_history (transaction_id, posted_date, amount_cents)
+                                 SELECT id, posted_date, amount_cents FROM transactions WHERE id = ?1 AND account_id = ?2 AND external_id IS NULL",
+                            )?.execute(rusqlite::params![existing_id, account_id])?;
+                        }
+                        conn.prepare_cached(
+                            "UPDATE transactions SET external_id = ?1, updated_at = ?2, is_pending = ?5,
+                                authorized_date = COALESCE(?6, authorized_date)
+                             WHERE id = ?3 AND account_id = ?4 AND external_id IS NULL",
+                        )?.execute(rusqlite::params![bank_id, now, existing_id, account_id, decision.incoming.is_pending, decision.incoming.authorized_date])?;
+                    }
+                }
+            }
         }
     }
 
     let mut summary = plan.summary;
     for rem_ext_id in removed_external_ids {
+        let historical = conn
+            .query_row(
+                "SELECT t.id, h.posted_date, h.amount_cents, t.merchant_name
+             FROM transactions t JOIN monarch_pending_history h ON h.transaction_id=t.id
+             WHERE t.account_id=?1 AND t.external_id=?2 AND t.is_pending=1",
+                rusqlite::params![account_id, rem_ext_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((id, date, cents, merchant)) = historical {
+            let fp = compute_fingerprint(account_id, &date, cents, &merchant);
+            conn.execute(
+                "UPDATE transactions SET is_pending=0, external_id=NULL, posted_date=?2,
+                    amount_cents=?3, fingerprint=?4, updated_at=?5 WHERE id=?1",
+                rusqlite::params![id, date, cents, fp, now],
+            )?;
+            continue;
+        }
         // Only delete pending transactions that upstream explicitly removed (never delete
         // posted historical rows or rows with user edits silently if already posted).
         let deleted = conn.execute(
@@ -718,11 +897,20 @@ mod tests {
 
     #[test]
     fn normalizes_merchants_and_scores_similarity() {
-        assert_eq!(normalize_merchant("SQ *BLUE BOTTLE COFFEE #402"), "blue bottle coffee");
-        assert_eq!(normalize_merchant("TST* OSTERIA MOZZA 90210"), "osteria mozza");
+        assert_eq!(
+            normalize_merchant("SQ *BLUE BOTTLE COFFEE #402"),
+            "blue bottle coffee"
+        );
+        assert_eq!(
+            normalize_merchant("TST* OSTERIA MOZZA 90210"),
+            "osteria mozza"
+        );
         assert!(merchant_similarity("SQ *BLUE BOTTLE", "Blue Bottle Coffee SF") >= 0.75);
         assert!(merchant_similarity("Osteria Mozza", "TST* OSTERIA MOZZA") >= 0.99);
         assert!(merchant_similarity("Trader Joe's", "Netflix") < 0.3);
+        assert_eq!(merchant_similarity("", ""), 0.0);
+        assert_eq!(merchant_similarity(".", "***"), 0.0);
+        assert_ne!(normalize_merchant("東京"), normalize_merchant("大阪"));
     }
 
     #[test]
@@ -751,7 +939,11 @@ mod tests {
 
         // 2. User edits category, notes, tags, locks category, and attaches a split child.
         let tx_id: String = conn
-            .query_row("SELECT id FROM transactions WHERE external_id = 'pend-100'", [], |r| r.get(0))
+            .query_row(
+                "SELECT id FROM transactions WHERE external_id = 'pend-100'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         conn.execute(
             "UPDATE transactions
