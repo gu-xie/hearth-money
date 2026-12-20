@@ -4,7 +4,7 @@ import { assetKindOf, assetLabels } from "../../contracts/assets";
 import type { AccountMapping, MonarchAccount, MonarchPreview } from "../../contracts/monarch";
 import { Icon } from "../shared/Icon";
 import { MoneyCell } from "../shared/MoneyCell";
-import { accountBulkStatus, accountTypes, autoFillBadgeText, buildCanonicalAccountLookup, resolveDestinationRoot, typeChoice, type AutoFillBadge } from "./accountReview";
+import { accountBulkStatus, accountTypes, autoFillBadgeText, buildCanonicalAccountLookup, normalizeAccountKey, resolveDestinationRoot, typeChoice, type AutoFillBadge } from "./accountReview";
 import { accountLabel, countLabel } from "./shared";
 import type { Wizard } from "./useMonarch";
 
@@ -57,6 +57,9 @@ export function BulkAccounts({
   const readyCount = enriched.filter((it) => it.status.ready).length;
   const attentionCount = enriched.filter((it) => !it.status.ready).length;
 
+  const accountMap = useMemo(() => new Map(plan.accounts.map((item) => [item.name, item])), [plan.accounts]);
+  const byKey = useMemo(() => buildCanonicalAccountLookup(plan.accounts, w.input.mappings), [plan.accounts, w.input.mappings]);
+
   const query = search.trim().toLowerCase();
   const isFiltered = filter !== "all" || query.length > 0;
   const filtered = enriched.filter(({ a, status }) => {
@@ -64,7 +67,10 @@ export function BulkAccounts({
     if (filter === "attention" && status.ready) return false;
     if (!query) return true;
     const selected = w.options.accounts.find((item) => item.id === a.target);
-    return [a.name, selected?.name ?? "", a.target ?? ""].some((s) => s.toLowerCase().includes(query));
+    const canonicalRoot = a.target?.startsWith("source:")
+      ? resolveDestinationRoot(a.name, accountMap, w.input.mappings, byKey)
+      : "";
+    return [a.name, selected?.name ?? "", a.target ?? "", canonicalRoot].some((s) => s.toLowerCase().includes(query));
   });
   const visibleReadyUnreviewed = filtered.filter((it) => it.status.ready && !it.reviewed).map((it) => it.a);
 
@@ -220,10 +226,12 @@ export function BulkAccounts({
                       );
                     })}
                     {target.startsWith("source:") && (() => {
-                      const accountMap = new Map(plan.accounts.map((item) => [item.name, item]));
-                      const byKey = buildCanonicalAccountLookup(plan.accounts, w.input.mappings);
+                      const direct = target.slice("source:".length);
                       const root = resolveDestinationRoot(a.name, accountMap, w.input.mappings, byKey);
-                      return <option value={target}>Same as {root}</option>;
+                      const label = normalizeAccountKey(root) !== normalizeAccountKey(direct)
+                        ? `Same as ${root} via ${direct}`
+                        : `Same as ${root}`;
+                      return <option value={target}>{label}</option>;
                     })()}
                     {a.reason !== "remembered" && <option value="new">Create a manual account</option>}
                     <option value="skip">Skip this account</option>

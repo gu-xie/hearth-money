@@ -144,17 +144,18 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     autoFilled: autoFilledRef.current,
     clearedFields: clearedFieldsRef.current,
   }), []);
-  const isReviewed = (a: MonarchAccount) => !!a.target && !a.issues?.length && reviewed.get(a.name) === reviewKey(a);
+  const keyFor = (a: MonarchAccount) => reviewKey(a, preview?.accounts, input.mappings);
+  const isReviewed = (a: MonarchAccount) => !!a.target && !a.issues?.length && reviewed.get(a.name) === keyFor(a);
   const accountsReviewed = example || !!input.attach || !!preview?.accounts.every(isReviewed);
   const confirmAccount = (a: MonarchAccount) => {
-    if (!stale && !checking && a.target) setReviewedSync((previous) => new Map(previous).set(a.name, reviewKey(a)));
+    if (!stale && !checking && a.target) setReviewedSync((previous) => new Map(previous).set(a.name, keyFor(a)));
   };
   const confirmAccounts = (accounts: MonarchAccount[]) => {
     if (stale || checking || !accounts.length) return;
     setReviewedSync((previous) => {
       const next = new Map(previous);
       for (const a of accounts) {
-        if (a.bulk_ready === true && a.target && !a.issues?.length) next.set(a.name, reviewKey(a));
+        if (a.bulk_ready === true && a.target && !a.issues?.length) next.set(a.name, keyFor(a));
       }
       return next;
     });
@@ -175,7 +176,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     remaining: preview?.summary.needs_review ?? 0, revision: preview?.revision ?? "",
     account: currentAccount, queue,
     ...(preview ? {
-      accounts_reviewed: preview.accounts.filter((a) => !!a.target && !a.issues?.length && reviewed.get(a.name) === reviewKey(a)).length,
+      accounts_reviewed: preview.accounts.filter((a) => !!a.target && !a.issues?.length && reviewed.get(a.name) === reviewKey(a, preview.accounts, input.mappings)).length,
       accounts_total: preview.accounts.length,
     } : {}),
     ...(Object.keys(autoFilled).length ? { auto_filled: autoFilled } : {}),

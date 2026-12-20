@@ -241,8 +241,25 @@ export function proposedInput(input: MonarchInput, plan: MonarchPreview): Monarc
 }
 
 // Row and category decisions do not change an account's destination. A change
-// to the account, its sharing, or the import scope requires another review.
-export function reviewKey(a: MonarchAccount): string {
-  return JSON.stringify([a.target, a.source_mask, a.visibility, a.account_type, a.asset_kind, a.before, a.closed_on,
-    a.skip_balances, a.invert_balances, a.transactions, a.balances, a.from, a.to]);
+// to the account, its sharing, its resolved destination root, or the import scope
+// requires another review.
+export function reviewKey(
+  a: MonarchAccount,
+  planAccounts?: MonarchAccount[],
+  mappings?: Record<string, AccountMapping>,
+): string {
+  const base: unknown[] = [
+    a.target, a.source_mask, a.visibility, a.account_type, a.asset_kind, a.before, a.closed_on,
+    a.skip_balances, a.invert_balances, a.transactions, a.balances, a.from, a.to,
+  ];
+  if (a.target?.startsWith("source:") && planAccounts) {
+    const accountMap = new Map(planAccounts.map((item) => [item.name, item]));
+    const byKey = buildCanonicalAccountLookup(planAccounts, mappings ?? {});
+    const root = resolveDestinationRoot(a.name, accountMap, mappings ?? {}, byKey);
+    const direct = a.target.slice("source:".length);
+    if (normalizeAccountKey(root) !== normalizeAccountKey(direct)) {
+      base.push("root:" + normalizeAccountKey(root));
+    }
+  }
+  return JSON.stringify(base);
 }

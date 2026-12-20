@@ -110,8 +110,13 @@ function serializeAccount(a: MonarchAccount): string {
   ]);
 }
 
-function isAccountReviewed(a: MonarchAccount, reviewed: ReadonlyMap<string, string>): boolean {
-  return Boolean(a.target && !a.issues?.length && reviewed.get(a.name) === reviewKey(a));
+function isAccountReviewed(
+  a: MonarchAccount,
+  reviewed: ReadonlyMap<string, string>,
+  planAccounts: MonarchAccount[],
+  mappings: Record<string, AccountMapping>,
+): boolean {
+  return Boolean(a.target && !a.issues?.length && reviewed.get(a.name) === reviewKey(a, planAccounts, mappings));
 }
 
 function isValidIsoDate(value: string | null | undefined): value is string {
@@ -167,7 +172,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
         accountKey: serializeAccount(a),
         aliasesKey: serializeDestinationGroup(a.name, liveAccounts, latest.input.mappings),
         reviewedEntry: latest.reviewed.get(a.name),
-        wasReviewed: latest.reviewed.size > 0 ? isAccountReviewed(a, latest.reviewed) : w.isReviewed(a),
+        wasReviewed: latest.reviewed.size > 0 ? isAccountReviewed(a, latest.reviewed, liveAccounts, latest.input.mappings) : w.isReviewed(a),
       });
     }
     baselineRef.current = { filesKey: serializeFiles(latest.input.files), accounts: snap };
@@ -195,9 +200,9 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           if (serializeAccount(a) !== base.accountKey) continue;
           if (serializeDestinationGroup(a.name, liveAccounts, liveInput.mappings) !== base.aliasesKey) continue;
           if (latest.reviewed.get(a.name) !== base.reviewedEntry) continue;
-          if (isAccountReviewed(a, latest.reviewed) !== base.wasReviewed) continue;
+          if (isAccountReviewed(a, latest.reviewed, liveAccounts, liveInput.mappings) !== base.wasReviewed) continue;
         }
-        if (a.target !== "new" || isAccountReviewed(a, latest.reviewed)) continue;
+        if (a.target !== "new" || isAccountReviewed(a, latest.reviewed, liveAccounts, liveInput.mappings)) continue;
         const hadMapping = Object.hasOwn(liveInput.mappings, a.name);
         const existing = hadMapping ? getOwn(liveInput.mappings, a.name) : undefined;
         const questions = questionsFor(a);
@@ -710,7 +715,11 @@ function AccountRow({ w, account: a, plan, advisor, autoFillBadge, onEditAccount
               {a.reason !== "remembered" && (joinable.length > 0 || (combined && !hasCurrentCombinedOption)) && (
                 <optgroup label="Combine with a new manual account">
                   {combined && !hasCurrentCombinedOption && (
-                    <option value={target}>Same as {combinedRoot}</option>
+                    <option value={target}>
+                      {normalizeAccountKey(combinedRoot) !== normalizeAccountKey(combined)
+                        ? `Same as ${combinedRoot} via ${combined}`
+                        : `Same as ${combinedRoot}`}
+                    </option>
                   )}
                   {joinable.map((other) => <option key={other.name} value={"source:" + other.name}>Same as {other.name}</option>)}
                 </optgroup>

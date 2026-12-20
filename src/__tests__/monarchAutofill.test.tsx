@@ -3087,11 +3087,18 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
       </AppProvider>,
     );
 
-    // Chained Leaf Alias selector keeps value "source:Middle Alias" representable and displays canonical root "Ordinary Checking".
+    // Chained Leaf Alias selector keeps value "source:Middle Alias" representable and clearly distinguishes
+    // the indirect choice ("Same as Ordinary Checking via Middle Alias") from direct "Same as Ordinary Checking".
     const leafSelect = screen.getByLabelText("Destination for Leaf Alias") as HTMLSelectElement;
     expect(leafSelect.value).toBe("source:Middle Alias");
-    expect(leafSelect.selectedOptions[0]?.textContent).toBe("Same as Ordinary Checking");
+    expect(leafSelect.selectedOptions[0]?.textContent).toBe("Same as Ordinary Checking via Middle Alias");
     expect(screen.getByText(/One manual account named Ordinary Checking will hold both histories\./)).toBeVisible();
+
+    // Bulk search by canonical root ("Ordinary Checking") includes Ordinary Checking, Middle Alias, and chained Leaf Alias.
+    fireEvent.click(screen.getByRole("button", { name: /Review in bulk/i }));
+    fireEvent.change(screen.getByLabelText("Search bulk accounts"), { target: { value: "Ordinary Checking" } });
+    expect(screen.getByLabelText("Destination for Leaf Alias (bulk)")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
 
     // Auto-fill applies alias-supplied explicit closing date ("2024-03-01") onto Ordinary Checking.
     fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
@@ -3116,5 +3123,89 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     );
     const leafMatches = screen.getAllByText(/→ Ordinary Checking · Combined history/);
     expect(leafMatches).toHaveLength(2);
+  });
+
+  it("Astra R12: redirecting intermediate alias B -> D invalidates downstream C confirmation in useMonarch", async () => {
+    const makeChainAccounts = (bTarget: string): MonarchAccount[] => [
+      makeAccount({ name: "Acct A", target: "new", account_type: "checking", visibility: "shared" }),
+      makeAccount({ name: "Acct D", target: "new", account_type: "checking", visibility: "shared" }),
+      makeAccount({ name: "Acct B", target: bTarget, account_type: "checking", visibility: "shared" }),
+      makeAccount({ name: "Acct C", target: "source:Acct B", account_type: "checking", visibility: "shared" }),
+    ];
+
+    vi.spyOn(api, "getMonarchOptions").mockResolvedValue({
+      accounts: [],
+      categories: [],
+      manual_ids: [],
+      saved_imports: false,
+      session_tags: true,
+    });
+    vi.spyOn(api, "getSyncSettings").mockResolvedValue(null as never);
+    vi.spyOn(api, "getAiStatus").mockResolvedValue({ local_only_mode: true } as never);
+    vi.spyOn(api, "getConnections").mockResolvedValue([]);
+    vi.spyOn(api, "previewMonarch").mockImplementation(async (input) => {
+      const bTarget = input.mappings["Acct B"]?.target ?? "source:Acct A";
+      return {
+        revision: `rev-${bTarget}`,
+        created_categories: [],
+        created_tags: [],
+        files: [{ name: "export.csv", kind: "balances", count: 4, needs_account: false }],
+        accounts: makeChainAccounts(bTarget),
+        categories: {},
+        rows: [],
+        balance_conflicts: [],
+        warnings: [],
+        blockers: [],
+        summary: emptySummary,
+      };
+    });
+
+    const Harness = () => {
+      const w = useMonarch({
+        sample: false,
+        initialFiles: null,
+        onSaving: vi.fn(),
+        onSelection: vi.fn(),
+      });
+      return (
+        <div>
+          <button onClick={() => w.paste("Date,Account,Balance\n2024-06-01,Acct A,100")}>Load</button>
+          <button onClick={() => {
+            if (!w.preview) return;
+            for (const a of w.preview.accounts) w.confirmAccount(a);
+          }}>ConfirmAll</button>
+          <button onClick={() => w.edit({
+            mappings: {
+              ...w.input.mappings,
+              "Acct B": { target: "source:Acct D" },
+              "Acct C": { target: "source:Acct B" },
+            },
+          })}>RedirectB</button>
+          <button onClick={() => {
+            const b = w.preview?.accounts.find((a) => a.name === "Acct B");
+            if (b) w.confirmAccount(b);
+          }}>ConfirmB</button>
+          <span data-testid="c-reviewed">{String(w.preview ? w.isReviewed(w.preview.accounts[3]) : false)}</span>
+          <span data-testid="all-reviewed">{String(w.accountsReviewed)}</span>
+        </div>
+      );
+    };
+
+    render(<AppProvider><Harness /></AppProvider>);
+    fireEvent.click(screen.getByText("Load"));
+    await waitFor(() => expect(screen.getByTestId("all-reviewed")).toHaveTextContent("false"));
+    fireEvent.click(screen.getByText("ConfirmAll"));
+    await waitFor(() => expect(screen.getByTestId("all-reviewed")).toHaveTextContent("true"));
+    expect(screen.getByTestId("c-reviewed")).toHaveTextContent("true");
+
+    // Redirect B -> D; both B and downstream C must become unreviewed!
+    fireEvent.click(screen.getByText("RedirectB"));
+    await waitFor(() => expect(screen.getByTestId("c-reviewed")).toHaveTextContent("false"));
+    expect(screen.getByTestId("all-reviewed")).toHaveTextContent("false");
+
+    // Reconfirming only B must STILL keep C unreviewed and accountsReviewed === false!
+    fireEvent.click(screen.getByText("ConfirmB"));
+    expect(screen.getByTestId("c-reviewed")).toHaveTextContent("false");
+    expect(screen.getByTestId("all-reviewed")).toHaveTextContent("false");
   });
 });
