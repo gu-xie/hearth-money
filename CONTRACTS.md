@@ -53,6 +53,7 @@ This document is the single source of truth for security invariants, SQLCipher s
   - **Ledger**: `categories`, `tags`, `transactions`, `transaction_tags`, `transactions_fts` (FTS5 virtual table with `AFTER INSERT`/`UPDATE`/`DELETE` triggers)
   - **Monarch migration** (`0004_monarch.sql`) uses `monarch_account_links` for per-user account aliases, `monarch_transaction_links` for source identities independent of bank IDs, `monarch_manual_accounts` for eligible merge sources and `monarch_pending_history` for the last known values of unsettled overlaps.
   - **Monarch import history** (`0006_monarch_imports.sql`) scopes checkpoints and receipts to the importing user. `monarch_import_files` holds opt-in encrypted source data separately from mutable choices. `monarch_import_changes` records inserted keys and prior field values inside the commit. Digests protect later changes during a reversal.
+  - **Monarch merchant provenance** (`0007_monarch_provenance.sql`) records transactions whose `merchant_name` came from raw `Original Statement` text (`monarch_statement_merchants`) and backfills matching pre-existing Monarch-linked rows when upgrading from v5 or v6 so Decision API comparisons exclude raw statement text by default.
   - **Rules, Analytics & Reports**: `rules`, `category_baselines`, `recurring_series`, `saved_reports`
   - **Undo & Audit**: `op_log`, `network_log`, `schema_migrations`
 

@@ -11,6 +11,20 @@ use uuid::Uuid;
 
 pub(super) const MAX_BUCKET_CANDIDATES: usize = 32;
 const MAX_PENDING_SCAN: usize = 64;
+const MAX_NEARBY_SCAN: usize = 64;
+
+fn pending_amount_bounds(posted_cents: i64, cfg: &ReconcileConfig) -> (i64, i64) {
+    if posted_cents < 0 {
+        (
+            posted_cents,
+            posted_cents
+                .saturating_add(cfg.tip_tolerance_max_cents)
+                .min(-1),
+        )
+    } else {
+        (posted_cents, posted_cents)
+    }
+}
 
 struct NormNames {
     raw_norm: String,
@@ -94,8 +108,9 @@ struct Index<'a> {
     account_ids: HashMap<&'a str, usize>,
     by_id: HashMap<&'a str, &'a Transaction>,
     by_day: HashMap<(usize, NaiveDate, i64), Vec<LedgerEntry<'a>>>,
+    nearby_by_day: HashMap<(usize, NaiveDate, i64), Vec<&'a Transaction>>,
     by_exact: HashMap<(usize, NaiveDate, i64, String), Vec<usize>>,
-    pending: HashMap<usize, Vec<(NaiveDate, LedgerEntry<'a>)>>,
+    pending: HashMap<(usize, NaiveDate), Vec<LedgerEntry<'a>>>,
     identified: HashSet<&'a str>,
     used: HashSet<&'a str>,
 }
@@ -111,6 +126,7 @@ impl<'a> Index<'a> {
             account_ids: HashMap::new(),
             by_id: HashMap::new(),
             by_day: HashMap::new(),
+            nearby_by_day: HashMap::new(),
             by_exact: HashMap::new(),
             pending: HashMap::new(),
             used: HashSet::new(),
@@ -143,19 +159,25 @@ impl<'a> Index<'a> {
                         .push(entry_idx);
                 }
                 entries.push(LedgerEntry { tx: t, names });
+                if !t.is_hidden {
+                    index
+                        .nearby_by_day
+                        .entry((acct_idx, day, t.amount_cents))
+                        .or_default()
+                        .push(t);
+                }
                 if t.is_pending {
-                    index.pending.entry(acct_idx).or_default().push((
-                        day,
+                    index.pending.entry((acct_idx, day)).or_default().push(
                         LedgerEntry {
                             tx: t,
                             names: NormNames::new(&t.raw_name, &t.merchant_name),
                         },
-                    ));
+                    );
                 }
             }
         }
         for rows in index.pending.values_mut() {
-            rows.sort_by_key(|(day, _)| *day);
+            rows.sort_by_key(|e| e.tx.amount_cents);
         }
         index
     }
@@ -229,16 +251,19 @@ impl<'a> Index<'a> {
         }
         let cfg = ReconcileConfig::default();
         let window = cfg.pending_date_window_days;
-        if let (Some(rows), Some(min_day), Some(max_day)) = (
-            self.pending.get(&item.account_idx),
-            item.day.checked_sub_signed(chrono::Duration::days(window)),
-            item.day.checked_add_signed(chrono::Duration::days(window)),
-        ) {
-            let start = rows.partition_point(|(d, _)| *d < min_day);
-            let mut pending_scanned = 0usize;
-            let mut pending_eligible = 0usize;
-            for (day, e) in &rows[start..] {
-                if *day > max_day {
+        let (min_cents, max_cents) = pending_amount_bounds(inc.amount_cents, &cfg);
+        let mut pending_scanned = 0usize;
+        let mut pending_eligible = 0usize;
+        for diff in -window..=window {
+            let Some(day) = item.day.checked_add_signed(chrono::Duration::days(diff)) else {
+                continue;
+            };
+            let Some(rows) = self.pending.get(&(item.account_idx, day)) else {
+                continue;
+            };
+            let start = rows.partition_point(|e| e.tx.amount_cents < min_cents);
+            for e in &rows[start..] {
+                if e.tx.amount_cents > max_cents {
                     break;
                 }
                 pending_scanned += 1;
@@ -254,10 +279,9 @@ impl<'a> Index<'a> {
                 if pending_eligible > MAX_BUCKET_CANDIDATES {
                     return Possible::Dense;
                 }
-                let days = (*day - item.day).num_days().abs();
                 let score = similarity_fast(e, &item.names, inc);
                 if score >= cfg.min_merchant_similarity {
-                    candidates.push((e.tx, score, days));
+                    candidates.push((e.tx, score, diff.abs()));
                 }
             }
         }
@@ -277,21 +301,79 @@ impl<'a> Index<'a> {
     // Renamed merchants sometimes share no text with a bank statement. An
     // amount and date alone are never enough to automatically link the rows.
     fn nearby(&self, item: &Candidate, cents: i64) -> Vec<&'a Transaction> {
-        if self.by_day.is_empty() {
+        if self.nearby_by_day.is_empty() {
             return Vec::new();
         }
         let mut options = Vec::new();
+        let mut examined = 0usize;
         for offset in [0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7] {
             let Some(day) = item.day.checked_add_signed(chrono::Duration::days(offset)) else {
                 continue;
             };
-            if let Some(entries) = self.by_day.get(&(item.account_idx, day, cents)) {
-                for e in entries {
-                    if !e.tx.is_hidden && self.eligible(item, e.tx) {
-                        options.push(e.tx);
+            if let Some(entries) = self.nearby_by_day.get(&(item.account_idx, day, cents)) {
+                for &tx in entries {
+                    examined += 1;
+                    if self.eligible(item, tx) {
+                        options.push(tx);
                         if options.len() == 6 {
                             return options;
                         }
+                    }
+                    if examined >= MAX_NEARBY_SCAN {
+                        return options;
+                    }
+                }
+            }
+        }
+        options
+    }
+
+    fn nearby_pending(
+        &self,
+        item: &Candidate,
+        cents: i64,
+        limit: usize,
+        exclude: &HashSet<&str>,
+    ) -> Vec<&'a Transaction> {
+        if limit == 0 || self.pending.is_empty() {
+            return Vec::new();
+        }
+        let cfg = ReconcileConfig::default();
+        let window = cfg.pending_date_window_days;
+        let (min_cents, max_cents) = pending_amount_bounds(cents, &cfg);
+        let mut options = Vec::new();
+        let mut examined = 0usize;
+        for abs_offset in 0..=window {
+            let offsets: [Option<i64>; 2] = if abs_offset == 0 {
+                [Some(0), None]
+            } else {
+                [Some(-abs_offset), Some(abs_offset)]
+            };
+            for offset in offsets.into_iter().flatten() {
+                let Some(day) = item.day.checked_add_signed(chrono::Duration::days(offset)) else {
+                    continue;
+                };
+                let Some(rows) = self.pending.get(&(item.account_idx, day)) else {
+                    continue;
+                };
+                let start = rows.partition_point(|e| e.tx.amount_cents < min_cents);
+                for e in &rows[start..] {
+                    if e.tx.amount_cents > max_cents {
+                        break;
+                    }
+                    examined += 1;
+                    if !e.tx.is_hidden
+                        && !exclude.contains(e.tx.id.as_str())
+                        && self.eligible(item, e.tx)
+                        && amount_matches_pending(e.tx.amount_cents, cents, &cfg)
+                    {
+                        options.push(e.tx);
+                        if options.len() >= limit {
+                            return options;
+                        }
+                    }
+                    if examined >= MAX_PENDING_SCAN {
+                        return options;
                     }
                 }
             }
@@ -863,7 +945,17 @@ impl Plan {
             }
             let decision = input.resolutions.get(&i);
             if found.is_none() && (!review || reason == "ambiguous") && original.is_none() {
-                let nearby = index.nearby(&item, inc.amount_cents);
+                let mut nearby = index.nearby(&item, inc.amount_cents);
+                if reason == "ambiguous" && nearby.len() < 6 {
+                    let existing_ids: HashSet<&str> =
+                        nearby.iter().map(|t| t.id.as_str()).collect();
+                    nearby.extend(index.nearby_pending(
+                        &item,
+                        inc.amount_cents,
+                        6 - nearby.len(),
+                        &existing_ids,
+                    ));
+                }
                 for t in &nearby {
                     let mut option = comparison(t, &classifier, ledger);
                     bind_comparison(&mut option, Some(t), original, ledger, "picked")?;

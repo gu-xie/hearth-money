@@ -35,10 +35,3 @@ CREATE TABLE IF NOT EXISTS monarch_import_changes (
     PRIMARY KEY (import_id, entity, key1, key2)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_transactions_pair ON transactions(transfer_pair_id) WHERE transfer_pair_id IS NOT NULL;
-
--- Track transactions whose stored merchant_name came from raw Original Statement
--- text during import so subsequent imports never send raw statement text to a
--- Decision provider as the Hearth-side merchant.
-CREATE TABLE IF NOT EXISTS monarch_statement_merchants (
-    transaction_id TEXT PRIMARY KEY REFERENCES transactions(id) ON DELETE CASCADE
-);

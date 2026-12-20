@@ -1378,23 +1378,45 @@ async fn m7_m8_dense_same_day_bucket_and_pending_scan_stay_bounded() {
 #[tokio::test]
 async fn m6_posted_date_validated_on_create_and_neutralized_on_csv_export() {
     let (state, app) = fixture();
-    // POST /api/v1/transactions must reject invalid/formula-prefixed posted_date.
-    let bad_req = Request::builder()
+    // POST /api/v1/transactions must reject invalid/noncanonical/formula-prefixed posted_date.
+    for bad_date in ["=1+1", "2025- 1-02"] {
+        let bad_req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/transactions")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "account_id": "acct-checking",
+                    "posted_date": bad_date,
+                    "amount_cents": -100,
+                    "merchant_name": "Evil"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+        assert_eq!(
+            bad_resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for posted_date={bad_date:?}"
+        );
+    }
+    let ok_req = Request::builder()
         .method("POST")
         .uri("/api/v1/transactions")
         .header("content-type", "application/json")
         .body(Body::from(
             json!({
                 "account_id": "acct-checking",
-                "posted_date": "=1+1",
+                "posted_date": "2025-01-02",
                 "amount_cents": -100,
-                "merchant_name": "Evil"
+                "merchant_name": "Valid Date Store"
             })
             .to_string(),
         ))
         .unwrap();
-    let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
-    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    let ok_resp = app.clone().oneshot(ok_req).await.unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
 
     // Direct SQLite insert with formula-prefixed posted_date must be neutralized on export.
     state
@@ -1626,4 +1648,272 @@ async fn compare_mode_respects_eight_request_concurrency_budget() {
         "expected concurrent compare requests, got peak={observed_peak}"
     );
     server.abort();
+}
+
+async fn assert_provenance_upgrade_from(through_version: i64) {
+    use hearth_core::config::HearthConfig;
+    use hearth_core::db::{Database, MasterKey};
+    use rusqlite::Connection;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join(format!("legacy_v{through_version}.db"));
+    let key = MasterKey::from_bytes([0x33; 32]);
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let key_pragma = format!("PRAGMA key = \"x'{}'\";", hex::encode(key.as_bytes()));
+        conn.execute_batch(&key_pragma).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        let migrations: &[(i64, &str)] = &[
+            (1, include_str!("../../../core/migrations/0001_initial.sql")),
+            (2, include_str!("../../../core/migrations/0002_ai_scores.sql")),
+            (3, include_str!("../../../core/migrations/0003_tx_enrichment.sql")),
+            (4, include_str!("../../../core/migrations/0004_monarch.sql")),
+            (5, include_str!("../../../core/migrations/0005_asset_links.sql")),
+            (6, include_str!("../../../core/migrations/0006_monarch_imports.sql")),
+        ];
+        for &(ver, sql) in migrations {
+            if ver <= through_version {
+                conn.execute_batch(sql).unwrap();
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, '2025-02-01T00:00:00Z')",
+                    [ver],
+                )
+                .unwrap();
+            }
+        }
+        let table_exists: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='monarch_statement_merchants'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(table_exists, 0, "v{through_version} must not yet have monarch_statement_merchants");
+
+        conn.execute_batch(
+            "INSERT INTO users (id, email, display_name, role, password_hash, created_at, updated_at)
+             VALUES ('user-alex', 'alex@hearth.local', 'Alex', 'admin', 'hash', '2025-02-01T00:00:00Z', '2025-02-01T00:00:00Z');
+             INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, external_id, created_at, updated_at)
+             VALUES ('acct-checking', 'user-alex', 'shared', 'Checking', 'Chase', 'checking', 'USD', 100000, 'sfin-acct-checking', '2025-02-01T00:00:00Z', '2025-02-01T00:00:00Z');
+             INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, raw_name, merchant_name, created_at, updated_at)
+             VALUES
+               ('tx-stmt', 'acct-checking', 'fp-stmt', '2025-02-10', -450, 'RAW POS COFFEE #12', 'RAW POS COFFEE #12', '2025-02-10T00:00:00Z', '2025-02-10T00:00:00Z'),
+               ('tx-clean', 'acct-checking', 'fp-clean', '2025-02-15', -700, 'SQ *BAKERY', 'Bakery', '2025-02-15T00:00:00Z', '2025-02-15T00:00:00Z'),
+               ('tx-unlinked', 'acct-checking', 'fp-unlinked', '2025-02-20', -900, 'UNLINKED STORE', 'UNLINKED STORE', '2025-02-20T00:00:00Z', '2025-02-20T00:00:00Z');
+             INSERT INTO monarch_transaction_links (account_id, source_key, transaction_id)
+             VALUES
+               ('acct-checking', 'row:2025-02-10:-450:legacy-stmt:1', 'tx-stmt'),
+               ('acct-checking', 'row:2025-02-15:-700:legacy-clean:1', 'tx-clean');"
+        )
+        .unwrap();
+    }
+
+    let db = Database::open_file(&db_path, &key).unwrap();
+    let version: i64 = db
+        .conn()
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 7);
+
+    let backfilled: Vec<String> = db
+        .conn()
+        .prepare("SELECT transaction_id FROM monarch_statement_merchants ORDER BY transaction_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(backfilled, vec!["tx-stmt".to_string()]);
+
+    let mut cfg = HearthConfig::default();
+    cfg.server.demo_mode = true;
+    let state = AppState::new(db, &key, cfg, std::path::PathBuf::from("./dist")).unwrap();
+    let app = build_router(state);
+
+    let input = json!({
+        "files":[csv("Date,Account,Merchant,Amount,ID\n2025-02-11,Spending,Raw Pos Coffee,-4.50,new-stmt\n2025-02-16,Spending,Bakery,-7.00,new-clean")],
+        "mappings":{"Spending":{"target":"acct-checking"}}
+    });
+    let plan = preview(&app, &input).await;
+    assert_eq!(plan["rows"][0]["matched"]["id"], "tx-stmt", "{plan}");
+    assert_eq!(
+        plan["rows"][0]["matched"]["merchant_from_statement"], true,
+        "{plan}"
+    );
+    assert_eq!(plan["rows"][1]["matched"]["id"], "tx-clean", "{plan}");
+    assert!(
+        !plan["rows"][1]["matched"]["merchant_from_statement"]
+            .as_bool()
+            .unwrap_or(false),
+        "{plan}"
+    );
+}
+
+#[tokio::test]
+async fn v5_upgrade_creates_provenance_and_backfills_statement_merchants() {
+    assert_provenance_upgrade_from(5).await;
+}
+
+#[tokio::test]
+async fn v6_upgrade_creates_provenance_and_backfills_statement_merchants() {
+    assert_provenance_upgrade_from(6).await;
+}
+
+#[tokio::test]
+async fn pending_density_does_not_hide_valid_tipped_match() {
+    let (state, app) = fixture();
+    {
+        let mut db = state.lock_db().unwrap();
+        let tx = db.conn_mut().transaction().unwrap();
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, raw_name, merchant_name, is_pending, created_at, updated_at)
+                 VALUES (?1, 'acct-checking', ?1, '2025-04-01', ?2, ?3, ?3, 1, '2025-04-01', '2025-04-01')",
+            )
+            .unwrap();
+        for i in 0..64usize {
+            stmt.execute(rusqlite::params![
+                format!("unrelated-pend-{i}"),
+                -(5000 + i as i64 * 100),
+                format!("Unrelated Merchant {i}"),
+            ])
+            .unwrap();
+        }
+        stmt.execute(rusqlite::params!["auth-tip", -1000_i64, "Bistro Cafe"])
+            .unwrap();
+        drop(stmt);
+        tx.commit().unwrap();
+    }
+
+    let input = json!({
+        "files":[csv("Date,Account,Merchant,Amount,ID\n2025-04-02,Spending,Bistro Cafe,-12.00,posted-tip")],
+        "mappings":{"Spending":{"target":"acct-checking"}}
+    });
+    let plan = preview(&app, &input).await;
+    let row = &plan["rows"][0];
+    assert_eq!(row["status"], "review", "{row}");
+    assert_eq!(row["reason"], "possible", "{row}");
+    assert_eq!(row["matched"]["id"], "auth-tip", "{row}");
+    assert!(!row["bulk_eligible"].as_bool().unwrap_or(false), "{row}");
+}
+
+#[tokio::test]
+async fn dense_pending_only_bucket_surfaces_pickable_pending_options() {
+    let (state, app) = fixture();
+    {
+        let mut db = state.lock_db().unwrap();
+        let tx = db.conn_mut().transaction().unwrap();
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, raw_name, merchant_name, is_pending, created_at, updated_at)
+                 VALUES (?1, 'acct-checking', ?1, '2025-04-01', -1000, ?2, ?2, 1, '2025-04-01', '2025-04-01')",
+            )
+            .unwrap();
+        for i in 0..70usize {
+            stmt.execute(rusqlite::params![
+                format!("pend-tip-{i}"),
+                format!("Bistro Cafe {i}"),
+            ])
+            .unwrap();
+        }
+        drop(stmt);
+        tx.commit().unwrap();
+    }
+
+    let mut input = json!({
+        "files":[csv("Date,Account,Merchant,Amount,ID\n2025-04-02,Spending,Bistro Cafe,-12.00,posted-dense-tip")],
+        "mappings":{"Spending":{"target":"acct-checking"}}
+    });
+    let plan = preview(&app, &input).await;
+    let row = &plan["rows"][0];
+    assert_eq!(row["status"], "review", "{row}");
+    assert_eq!(row["reason"], "ambiguous", "{row}");
+    assert!(!row["bulk_eligible"].as_bool().unwrap_or(false), "{row}");
+    let nearby = row["nearby"].as_array().expect("expected pickable pending nearby options");
+    assert!(!nearby.is_empty(), "{row}");
+    assert!(nearby.iter().all(|o| o["amount_cents"] == -1000), "{row}");
+
+    let chosen_id = nearby[0]["id"].as_str().unwrap().to_string();
+    let chosen_rev = nearby[0]["revision"].as_str().unwrap().to_string();
+    input["resolutions"] = json!({
+        "0": {"action": "pick", "match_id": chosen_id, "match_revision": chosen_rev}
+    });
+    let picked = preview(&app, &input).await;
+    assert_eq!(picked["rows"][0]["status"], "pending", "{picked}");
+    assert_eq!(picked["rows"][0]["reason"], "picked", "{picked}");
+    assert_eq!(picked["rows"][0]["matched"]["id"], chosen_id, "{picked}");
+}
+
+#[tokio::test]
+async fn dense_all_ineligible_nearby_scan_stays_bounded() {
+    let (state, app) = fixture();
+    {
+        let mut db = state.lock_db().unwrap();
+        let tx = db.conn_mut().transaction().unwrap();
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, raw_name, merchant_name, is_hidden, created_at, updated_at)
+                 VALUES (?1, 'acct-checking', ?1, '2025-04-01', -1500, ?2, ?2, ?3, '2025-04-01', '2025-04-01')",
+            )
+            .unwrap();
+        for i in 0..500usize {
+            stmt.execute(rusqlite::params![
+                format!("hidden-{i}"),
+                format!("Hidden Merchant {i}"),
+                1_i64,
+            ])
+            .unwrap();
+        }
+        for i in 0..200usize {
+            stmt.execute(rusqlite::params![
+                format!("used-{i}"),
+                format!("UsedExactStore{i}"),
+                0_i64,
+            ])
+            .unwrap();
+        }
+        drop(stmt);
+        tx.commit().unwrap();
+    }
+
+    let mut csv_data = String::from("Date,Account,Merchant,Amount,ID\n");
+    for i in 0..200usize {
+        csv_data.push_str(&format!(
+            "2025-04-01,Spending,UsedExactStore{i},-15.00,match-used-{i}\n"
+        ));
+    }
+    for j in 0..500usize {
+        csv_data.push_str(&format!(
+            "2025-04-01,Spending,UnmatchedRow{j},-15.00,unmatched-{j}\n"
+        ));
+    }
+    let input = json!({
+        "files":[csv(&csv_data)],
+        "mappings":{"Spending":{"target":"acct-checking"}}
+    });
+
+    let t0 = std::time::Instant::now();
+    let plan = preview(&app, &input).await;
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert_eq!(plan["rows"][0]["status"], "matched", "{elapsed_ms}ms");
+    assert_eq!(plan["rows"][199]["status"], "matched", "{elapsed_ms}ms");
+    assert_eq!(plan["rows"][200]["status"], "review", "{elapsed_ms}ms");
+    assert_eq!(plan["rows"][200]["reason"], "ambiguous", "{elapsed_ms}ms");
+    assert!(
+        plan["rows"][200]["nearby"].is_null(),
+        "expected no eligible nearby rows: {}",
+        plan["rows"][200]
+    );
+    assert!(
+        elapsed_ms < 5_000,
+        "dense all-ineligible nearby preview too slow: {elapsed_ms}ms"
+    );
 }
