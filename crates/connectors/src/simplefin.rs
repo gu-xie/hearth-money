@@ -695,6 +695,37 @@ fn looks_like_unmarked_year_in_name(candidate: &str, name: &str) -> bool {
     found_in_name
 }
 
+fn scan_trusted_mask_in_name(name: &str, trailing_only: bool) -> Option<String> {
+    let trimmed = name.trim_end();
+    let target = if trailing_only {
+        trimmed.strip_suffix(')').unwrap_or(trimmed).trim_end()
+    } else {
+        name
+    };
+    let bytes = target.as_bytes();
+    let mut i = bytes.len();
+    let min_end = if trailing_only { bytes.len() } else { 4 };
+    while i >= 4 && i >= min_end {
+        if bytes[i - 4..i].iter().all(|b| b.is_ascii_digit()) {
+            let start = i - 4;
+            let left_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
+            let right_ok = i == bytes.len() || !bytes[i].is_ascii_digit();
+            if left_ok && right_ok {
+                let candidate = &target[start..i];
+                let looks_like_year = (1900..=2099).contains(&candidate.parse::<u16>().unwrap_or(0));
+                if !looks_like_year || has_explicit_mask_prefix(&target[..start]) {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+        if trailing_only {
+            break;
+        }
+        i -= 1;
+    }
+    None
+}
+
 /// Shared strict last-4 mask extractor used by both SimpleFIN ingestion and
 /// cross-connection deduplication. Rejects unmarked 4-digit years such as
 /// `"Target Retirement 2050"` or `"Freedom Index 2050"`.
@@ -708,44 +739,11 @@ pub fn extract_trusted_last4_mask(mask: Option<&str>, name: &str) -> Option<Stri
             }
         }
     }
-    let bytes = name.as_bytes();
-    let mut i = bytes.len();
-    while i >= 4 {
-        if bytes[i - 4..i].iter().all(|b| b.is_ascii_digit()) {
-            let start = i - 4;
-            let left_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
-            let right_ok = i == bytes.len() || !bytes[i].is_ascii_digit();
-            if left_ok && right_ok {
-                let candidate = &name[start..i];
-                let looks_like_year = (1900..=2099).contains(&candidate.parse::<u16>().unwrap_or(0));
-                if !looks_like_year || has_explicit_mask_prefix(&name[..start]) {
-                    return Some(candidate.to_string());
-                }
-            }
-        }
-        i -= 1;
-    }
-    None
+    scan_trusted_mask_in_name(name, false)
 }
 
 pub fn extract_mask_from_name(name: &str) -> Option<String> {
-    // Only extract a trailing 4-digit mask from the end of a provider account name.
-    let trimmed = name.trim_end();
-    let without_paren = trimmed.strip_suffix(')').unwrap_or(trimmed).trim_end();
-    let bytes = without_paren.as_bytes();
-    if bytes.len() < 4 || !bytes[bytes.len() - 4..].iter().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let start = bytes.len() - 4;
-    if start > 0 && bytes[start - 1].is_ascii_digit() {
-        return None;
-    }
-    let candidate = &without_paren[start..];
-    let looks_like_year = (1900..=2099).contains(&candidate.parse::<u16>().unwrap_or(0));
-    if looks_like_year && !has_explicit_mask_prefix(&without_paren[..start]) {
-        return None;
-    }
-    Some(candidate.to_string())
+    scan_trusted_mask_in_name(name, true)
 }
 
 #[cfg(test)]

@@ -1784,6 +1784,32 @@ async fn astra_r3_hidden_private_links_detached_privacy_merge_conflicts_provenan
                                 "transactions": []
                             }]
                         })),
+                        "h19_1" => Json(json!({
+                            "errors": [],
+                            "accounts": [{
+                                "org": { "name": "US Bank", "domain": "usbank.com" },
+                                "id": "h19-ext-1",
+                                "name": "H19 Private Savings (...7171)",
+                                "currency": "USD",
+                                "balance": "1200.00",
+                                "available-balance": "1200.00",
+                                "balance-date": ts,
+                                "transactions": []
+                            }]
+                        })),
+                        "h19_2" => Json(json!({
+                            "errors": [],
+                            "accounts": [{
+                                "org": { "name": "US Bank", "domain": "usbank.com" },
+                                "id": "h19-ext-2",
+                                "name": "H19 Private Savings (...7171)",
+                                "currency": "USD",
+                                "balance": "1200.00",
+                                "available-balance": "1200.00",
+                                "balance-date": ts,
+                                "transactions": []
+                            }]
+                        })),
                         "reset_race" => {
                             cs.notify_one();
                             cc.notified().await;
@@ -2000,7 +2026,9 @@ async fn astra_r3_hidden_private_links_detached_privacy_merge_conflicts_provenan
                  INSERT INTO transactions (id, account_id, parent_transaction_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, created_at, updated_at)
                  VALUES ('t-d-sp-parent', 'a-m2', NULL, 'fp-sp-p', '2025-01-15', -10000, 'USD', 'COSTCO', 'Costco', '', '2025-01-15T00:00:00Z', '2025-01-15T00:00:00Z'),
                         ('t-d-sp-c1', 'a-m2', 't-d-sp-parent', 'fp-sp-1', '2025-01-15', -6000, 'USD', 'COSTCO', 'Costco', '', '2025-01-15T00:00:00Z', '2025-01-15T00:00:00Z'),
-                        ('t-d-sp-c2', 'a-m2', 't-d-sp-parent', 'fp-sp-2', '2025-01-15', -4000, 'USD', 'COSTCO', 'Costco', '', '2025-01-15T00:00:00Z', '2025-01-15T00:00:00Z');
+                        ('t-d-sp-c2', 'a-m2', 't-d-sp-parent', 'fp-sp-2', '2025-01-15', -4000, 'USD', 'COSTCO', 'Costco', '', '2025-01-15T00:00:00Z', '2025-01-15T00:00:00Z'),
+                        ('t-d-sp-gc1', 'a-m2', 't-d-sp-c1', 'fp-sp-gc1', '2025-01-15', -3000, 'USD', 'COSTCO', 'Costco', '', '2025-01-15T00:00:00Z', '2025-01-15T00:00:00Z'),
+                        ('t-d-sp-gc2', 'a-m2', 't-d-sp-c1', 'fp-sp-gc2', '2025-01-15', -3000, 'USD', 'COSTCO', 'Costco', '', '2025-01-15T00:00:00Z', '2025-01-15T00:00:00Z');
                  INSERT INTO account_balances (id, account_id, as_of_date, balance_cents, source)
                  VALUES ('b-p-1', 'a-m1', '2025-01-10', 50000, 'manual'),
                         ('b-d-1', 'a-m2', '2025-01-10', 51000, 'manual');
@@ -2012,7 +2040,9 @@ async fn astra_r3_hidden_private_links_detached_privacy_merge_conflicts_provenan
                  INSERT INTO monarch_transaction_links (account_id, source_key, transaction_id)
                  VALUES ('a-m2', 'src-key-costco', 't-d-sp-parent');
                  INSERT INTO rules (id, name, priority, conditions_json, actions_json, is_enabled, created_at, updated_at)
-                 VALUES ('rule-m2', 'Account Rule', 1, '{{\"account_id\":\"a-m2\"}}', '{{}}', 1, '2025-01-02T00:00:00Z', '2025-01-02T00:00:00Z');"
+                 VALUES ('rule-single', 'Single Account Rule', 1, '{{\"account_ids\":[\"a-m2\"]}}', '{{}}', 1, '2025-01-02T00:00:00Z', '2025-01-02T00:00:00Z'),
+                        ('rule-multi', 'Multi Account Rule', 2, '{{\"account_ids\":[\"a-m2\",\"other-acct\"]}}', '{{}}', 1, '2025-01-02T00:00:00Z', '2025-01-02T00:00:00Z'),
+                        ('rule-both', 'Both Accounts Rule', 3, '{{\"account_ids\":[\"a-m1\",\"a-m2\"]}}', '{{}}', 1, '2025-01-02T00:00:00Z', '2025-01-02T00:00:00Z');"
             ))
             .unwrap();
         (a, s)
@@ -2098,16 +2128,16 @@ async fn astra_r3_hidden_private_links_detached_privacy_merge_conflicts_provenan
     assert_eq!(st, StatusCode::OK, "{merged_ok}");
     {
         let db = state.lock_db().unwrap();
-        // Split parent + BOTH split children moved intact to a-m1!
+        // H21: Split parent + children + NESTED grandchildren ALL moved intact to a-m1!
         let split_cnt: i64 = db
             .conn()
             .query_row(
-                "SELECT COUNT(*) FROM transactions WHERE account_id = 'a-m1' AND (id = 't-d-sp-parent' OR parent_transaction_id = 't-d-sp-parent')",
+                "SELECT COUNT(*) FROM transactions WHERE account_id = 'a-m1' AND id IN ('t-d-sp-parent','t-d-sp-c1','t-d-sp-c2','t-d-sp-gc1','t-d-sp-gc2')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(split_cnt, 3, "split parent and both split children must move intact");
+        assert_eq!(split_cnt, 5, "root, children, and nested split grandchildren must all move intact");
         // Monarch provenance migrated!
         let m_acct: String = db
             .conn()
@@ -2119,13 +2149,215 @@ async fn astra_r3_hidden_private_links_detached_privacy_merge_conflicts_provenan
             .query_row("SELECT account_id FROM monarch_transaction_links WHERE source_key = 'src-key-costco'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(m_tx, "a-m1");
-        // Account-scoped rule migrated!
-        let rule_cond: String = db
-            .conn()
-            .query_row("SELECT conditions_json FROM rules WHERE id = 'rule-m2'", [], |r| r.get(0))
-            .unwrap();
-        assert!(rule_cond.contains("\"a-m1\""), "{rule_cond}");
+        // H22: Typed `account_ids` rules migrated cleanly (single, multi, and deduplicated-both)!
+        let r_single: Value = serde_json::from_str(
+            &db.conn()
+                .query_row::<String, _, _>("SELECT conditions_json FROM rules WHERE id = 'rule-single'", [], |r| r.get(0))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r_single["account_ids"], json!(["a-m1"]));
+        let r_multi: Value = serde_json::from_str(
+            &db.conn()
+                .query_row::<String, _, _>("SELECT conditions_json FROM rules WHERE id = 'rule-multi'", [], |r| r.get(0))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r_multi["account_ids"], json!(["other-acct", "a-m1"]));
+        let r_both: Value = serde_json::from_str(
+            &db.conn()
+                .query_row::<String, _, _>("SELECT conditions_json FROM rules WHERE id = 'rule-both'", [], |r| r.get(0))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r_both["account_ids"], json!(["a-m1"]));
     }
+
+    // --- H19 + H20 + H23 + M19 + M20 + M21 ---
+    // M21: CSV export includes hidden-account transactions (subject to visibility)
+    {
+        let db = state.lock_db().unwrap();
+        db.conn()
+            .execute("UPDATE accounts SET is_hidden = 1 WHERE id = 'a-m1'", [])
+            .unwrap();
+    }
+    let req_csv = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/export/csv")
+        .header(header::COOKIE, &cookie_admin)
+        .body(Body::empty())
+        .unwrap();
+    let resp_csv = app.clone().oneshot(req_csv).await.unwrap();
+    assert_eq!(resp_csv.status(), StatusCode::OK);
+    let csv_bytes = axum::body::to_bytes(resp_csv.into_body(), 10 * 1024 * 1024).await.unwrap();
+    let csv_str = String::from_utf8_lossy(&csv_bytes);
+    assert!(csv_str.contains("Target"), "CSV export must still include hidden-account history: {csv_str}");
+
+    // H20 + M19 + M20: Pending mismatch, hidden mismatch, edited merchant, pending-history conflict,
+    // and duplicate-connection link collision all surface blockers & reject merge with 409!
+    {
+        let db = state.lock_db().unwrap();
+        let a: String = db
+            .conn()
+            .query_row("SELECT id FROM users WHERE email = 'alex@household.test'", [], |r| r.get(0))
+            .unwrap();
+        db.conn()
+            .execute_batch(&format!(
+                "INSERT INTO connections (id, owner_user_id, connector_kind, display_name, status, config_json, created_at, updated_at)
+                 VALUES ('c-r4-1', '{a}', 'simplefin', 'R4-1', 'healthy', '{{}}', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z'),
+                        ('c-r4-2', '{a}', 'simplefin', 'R4-2', 'healthy', '{{}}', '2025-01-02T00:00:00Z', '2025-01-02T00:00:00Z');
+                 INSERT INTO accounts (id, connection_id, owner_user_id, visibility, external_id, name, mask, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, provider_name, created_at, updated_at)
+                 VALUES ('a-r4-1', 'c-r4-1', '{a}', 'shared', 'e-r4-1', 'R4 Checking', '6161', 'Ally Bank', 'checking', 'USD', 40000, 0, 0, 0, 'R4 Checking', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z'),
+                        ('a-r4-2', 'c-r4-2', '{a}', 'shared', 'e-r4-2', 'R4 Checking', '6161', 'Ally Bank', 'checking', 'USD', 40000, 0, 0, 0, 'R4 Checking', '2025-01-02T00:00:00Z', '2025-01-02T00:00:00Z');
+                 INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, is_pending, is_hidden, is_reviewed, created_at, updated_at)
+                 VALUES ('t-r4-p1', 'a-r4-1', 'fp-r4-1', '2025-01-10', -1000, 'USD', 'CAFE', 'Cafe', 1, 0, 0, '2025-01-10T00:00:00Z', '2025-01-10T00:00:00Z'),
+                        ('t-r4-d1', 'a-r4-2', 'fp-r4-1', '2025-01-10', -1000, 'USD', 'CAFE', 'Cafe', 0, 0, 0, '2025-01-10T00:00:00Z', '2025-01-10T00:00:00Z'),
+                        ('t-r4-p2', 'a-r4-1', 'fp-r4-2', '2025-01-11', -2000, 'USD', 'SHOP', 'Shop', 0, 0, 0, '2025-01-11T00:00:00Z', '2025-01-11T00:00:00Z'),
+                        ('t-r4-d2', 'a-r4-2', 'fp-r4-2', '2025-01-11', -2000, 'USD', 'SHOP', 'Custom Shop', 0, 0, 1, '2025-01-11T00:00:00Z', '2025-01-11T00:00:00Z'),
+                        ('t-r4-p3', 'a-r4-1', 'fp-r4-3', '2025-01-12', -3000, 'USD', 'GYM', 'Gym', 0, 0, 0, '2025-01-12T00:00:00Z', '2025-01-12T00:00:00Z'),
+                        ('t-r4-d3', 'a-r4-2', 'fp-r4-3', '2025-01-12', -3000, 'USD', 'GYM', 'Gym', 0, 0, 0, '2025-01-12T00:00:00Z', '2025-01-12T00:00:00Z');
+                 INSERT INTO monarch_pending_history (transaction_id, posted_date, amount_cents)
+                 VALUES ('t-r4-p3', '2025-01-11', -3000),
+                        ('t-r4-d3', '2025-01-10', -2900);
+                 INSERT INTO connection_account_links (connection_id, external_id, account_id, action, match_reason, created_at, updated_at)
+                 VALUES ('c-r4-2', 'e-r4-other', 'a-r4-1', 'linked', 'mask+name', '2025-01-02T00:00:00Z', '2025-01-02T00:00:00Z');"
+            ))
+            .unwrap();
+    }
+    let (_, _, r4_dupes) = send_json(&app, Method::GET, "/api/v1/accounts/duplicates", Some(&cookie_admin), None).await;
+    let r4_sug = r4_dupes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["primary_account_id"] == "a-r4-1" && d["duplicate_account_id"] == "a-r4-2")
+        .unwrap();
+    let r4_blockers = r4_sug["blockers"].to_string();
+    assert!(r4_blockers.contains("settlement state"), "{r4_sug}");
+    assert!(r4_blockers.contains("Conflicting user edits"), "{r4_sug}");
+    assert!(r4_blockers.contains("Monarch pending-history"), "{r4_sug}");
+    assert!(r4_blockers.contains("already links to both accounts"), "{r4_sug}");
+
+    // H19: Purging a private account preserves private scope on surviving same-owner secondary feed!
+    let (_, _, h19_c1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections/simplefin/claim",
+        Some(&cookie_sam),
+        Some(json!({ "setup_token": format!("{base_url}/data/h19_1"), "display_name": "H19 Priv 1", "sync_now": true })),
+    )
+    .await;
+    let h19_conn1 = h19_c1["connection"]["id"].as_str().unwrap().to_string();
+    let (_, _, sam_list_h19) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_sam), None).await;
+    let h19_acct1 = sam_list_h19
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["connection_id"] == h19_conn1)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h19_acct1}"),
+        Some(&cookie_sam),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, h19_c2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections/simplefin/claim",
+        Some(&cookie_sam),
+        Some(json!({ "setup_token": format!("{base_url}/data/h19_2"), "display_name": "H19 Priv 2", "sync_now": true })),
+    )
+    .await;
+    assert_eq!(h19_c2["sync"]["deduplicated_accounts"], 1, "{h19_c2}");
+    let h19_conn2 = h19_c2["connection"]["id"].as_str().unwrap().to_string();
+    // Sam purges H19 Priv 1 -> surviving H19 Priv 2 syncs -> backfilled account MUST stay private!
+    let (_, _, h19_prev) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/connections/{h19_conn1}/purge-preview"),
+        Some(&cookie_sam),
+        None,
+    )
+    .await;
+    let h19_rev = h19_prev["preview_revision"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/connections/{h19_conn1}?purge=true&preview_revision={h19_rev}"),
+        Some(&cookie_sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{h19_conn2}/sync"),
+        Some(&cookie_sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, admin_check_h19) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_admin), None).await;
+    assert!(
+        !admin_check_h19.as_array().unwrap().iter().any(|a| a["connection_id"] == h19_conn2),
+        "purging primary private feed must NEVER resurrect secondary feed as Shared: {admin_check_h19}"
+    );
+    // Direct DELETE /accounts on a private account with a same-owner secondary link also preserves privacy!
+    let (_, _, sam_list_h19b) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_sam), None).await;
+    let h19_acct2 = sam_list_h19b
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["connection_id"] == h19_conn2)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, _, h19_c3) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections/simplefin/claim",
+        Some(&cookie_sam),
+        Some(json!({ "setup_token": format!("{base_url}/data/h19_1"), "display_name": "H19 Priv 3", "sync_now": true })),
+    )
+    .await;
+    assert_eq!(h19_c3["sync"]["deduplicated_accounts"], 1, "{h19_c3}");
+    let h19_conn3 = h19_c3["connection"]["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/accounts/{h19_acct2}"),
+        Some(&cookie_sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{h19_conn3}/sync"),
+        Some(&cookie_sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, admin_check_h19b) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_admin), None).await;
+    assert!(
+        !admin_check_h19b.as_array().unwrap().iter().any(|a| a["connection_id"] == h19_conn3),
+        "direct DELETE /accounts on a private account must NEVER resurrect secondary feed as Shared: {admin_check_h19b}"
+    );
+
+    // H23: Capture vault_generation before reset -> POST /connections with stale expected_vault_generation -> 409!
+    let (_, _, cfg_before_reset) =
+        send_json(&app, Method::GET, "/api/v1/connections/plaid/config", Some(&cookie_admin), None).await;
+    let stale_gen = cfg_before_reset["vault_generation"].as_u64().unwrap();
 
     // --- H7c: In-flight SimpleFIN claim during Reset Vault returns 409 and commits ZERO connections/secrets ---
     let app_bg = app.clone();
@@ -2156,20 +2388,38 @@ async fn astra_r3_hidden_private_links_detached_privacy_merge_conflicts_provenan
 
     let (st, _, claim_race_res) = claim_task.await.unwrap();
     assert_eq!(st, StatusCode::CONFLICT, "in-flight claim across reset must be rejected: {claim_race_res}");
+
+    // H23: Managed Plaid save arriving after Reset Vault with pre-reset generation is rejected with 409!
+    let (st, _, managed_race_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "plaid",
+            "display_name": "Stale Managed Plaid",
+            "credentials": { "access_token": "access-stale-123" },
+            "config": { "managed": true },
+            "expected_vault_generation": stale_gen
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "stale managed Plaid save must be rejected: {managed_race_res}");
+
     let conn_count: i64 = state
         .lock_db()
         .unwrap()
         .conn()
         .query_row("SELECT COUNT(*) FROM connections", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(conn_count, 0, "rejected in-flight claim must leave 0 connections");
+    assert_eq!(conn_count, 0, "rejected in-flight claims must leave 0 connections");
     let sec_count: i64 = state
         .lock_db()
         .unwrap()
         .conn()
         .query_row("SELECT COUNT(*) FROM secrets WHERE key LIKE 'connector.%'", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(sec_count, 0, "rejected in-flight claim must leave 0 connector secrets");
+    assert_eq!(sec_count, 0, "rejected in-flight claims must leave 0 connector secrets");
 
     server_handle.abort();
 }

@@ -3,7 +3,7 @@
 
 use crate::auth::AuthUser;
 use crate::db_helpers::{
-    load_all_categories, load_all_rules, load_visible_transactions,
+    load_all_categories, load_all_rules,
     load_visible_transactions_including_hidden_accounts, require_admin, row_to_account,
     row_to_recurring, row_to_tag, seed_default_categories_if_empty,
 };
@@ -330,7 +330,7 @@ async fn export_csv(
             })?
             .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
 
-        let txs = load_visible_transactions(conn, &user.id)?;
+        let txs = load_visible_transactions_including_hidden_accounts(conn, &user.id)?;
 
         let mut wtr = csv::Writer::from_writer(Vec::new());
         wtr.write_record([

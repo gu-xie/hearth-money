@@ -361,15 +361,15 @@ async fn delete_account(
 ) -> ApiResult<Json<serde_json::Value>> {
     let mut db = state.lock_db()?;
     let tx = db.conn_mut().transaction()?;
-    let owner: Option<String> = tx
+    let target: Option<(String, String)> = tx
         .query_row(
-            "SELECT owner_user_id FROM accounts
+            "SELECT owner_user_id, visibility FROM accounts
              WHERE id = ?1 AND (visibility = 'shared' OR owner_user_id = ?2)",
             rusqlite::params![&id, &user.id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some(owner_id) = owner else {
+    let Some((owner_id, visibility)) = target else {
         return Err(ApiError::not_found(format!("account '{id}' not found")));
     };
     if owner_id != user.id && user.role != UserRole::Admin {
@@ -391,6 +391,19 @@ async fn delete_account(
          )",
         rusqlite::params![&now, &id],
     )?;
+    // If the deleted account was private, convert same-owner surviving secondary links into
+    // detached `user_separated_private` entries BEFORE ON DELETE CASCADE so a subsequent
+    // sync of the surviving feed never resurrects the private account as Shared.
+    if visibility == "private" {
+        tx.execute(
+            "UPDATE connection_account_links
+             SET action = 'separate', account_id = NULL,
+                 match_reason = 'user_separated_private', updated_at = ?1
+             WHERE account_id = ?2 AND action = 'linked'
+               AND connection_id IN (SELECT id FROM connections WHERE owner_user_id = ?3)",
+            rusqlite::params![&now, &id, &owner_id],
+        )?;
+    }
     // Remove recurring series tied to this account inside the same transaction
     // so ON DELETE SET NULL cannot promote private recurring activity to household-visible.
     tx.execute("DELETE FROM recurring_series WHERE account_id = ?1", [&id])?;

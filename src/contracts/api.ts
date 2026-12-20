@@ -82,6 +82,7 @@ const DEFAULT_SSE_EVENTS = [
   "connection_health",
   "privacy_updated",
   "vault_reset",
+  "accounts_updated",
 ] as const;
 
 let forceDemoMode =
