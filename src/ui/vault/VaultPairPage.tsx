@@ -5,6 +5,9 @@ import { useApp } from "../../state/AppContext";
 import { clearDataCache } from "../../state/dataCache";
 import {
   clearPendingPairCode,
+  clearUrlPairCode,
+  isPairCodeManualOnly,
+  markPairCodeManualOnly,
   readPendingPairCode,
   readUrlPairCode,
   savePendingPairCode,
@@ -328,9 +331,7 @@ export const VaultPage: React.FC = () => {
         });
         clearPendingPairCode();
         setIncomingCode("");
-        if (typeof window !== "undefined" && window.location.hash.includes("code=")) {
-          window.location.hash = "#/vault";
-        }
+        clearUrlPairCode();
         setCode("");
         setDeviceName("");
         // Immediately reflect the newly paired primary vault in UI state so the manual
@@ -401,17 +402,19 @@ export const VaultPage: React.FC = () => {
     };
   }, [isManagedCloudVault]);
 
-  // H106: Once an incoming pairing code is observed while an active primary exists, mark it
-  // manual-confirm-only so revoking the primary (in this tab or another tab) never auto-pairs it.
+  // H106/H113: Once an incoming pairing code is observed while an active primary exists,
+  // persist its manual-confirm-only status across remounts/reloads so revoking the primary
+  // (in this tab or another tab) never auto-pairs it.
   useEffect(() => {
     if (incomingCode && activePrimary) {
       manualConfirmOnlyCodesRef.current.add(incomingCode);
+      markPairCodeManualOnly(incomingCode);
     }
   }, [incomingCode, activePrimary]);
 
-  // H93/H106: Streamlined one-click automatic pairing ONLY for unpaired Privacy Vault households
-  // after authoritative vault status has loaded. Replacing an existing primary vault (or any
-  // Managed Cloud Vault household, or a code that was previously presented as a replacement)
+  // H93/H106/H113: Streamlined one-click automatic pairing ONLY for unpaired Privacy Vault
+  // households after authoritative vault status has loaded. Replacing an existing primary vault
+  // (or any Managed Cloud Vault household, or a code previously seen alongside an active primary)
   // must never auto-confirm without explicit administrator approval.
   useEffect(() => {
     if (
@@ -422,6 +425,7 @@ export const VaultPage: React.FC = () => {
       loading ||
       Boolean(activePrimary) ||
       manualConfirmOnlyCodesRef.current.has(incomingCode) ||
+      isPairCodeManualOnly(incomingCode) ||
       autoPairedCodeRef.current === incomingCode
     ) {
       return;
@@ -442,9 +446,7 @@ export const VaultPage: React.FC = () => {
     clearPendingPairCode();
     setIncomingCode("");
     setPairError(null);
-    if (typeof window !== "undefined" && window.location.hash.includes("code=")) {
-      window.location.hash = "#/vault";
-    }
+    clearUrlPairCode();
   };
 
   const handleConfirm = async (e: React.FormEvent) => {
@@ -456,18 +458,17 @@ export const VaultPage: React.FC = () => {
     setRevokingVaultId(vaultId);
     try {
       await api.revokeVault(vaultId);
-      // H106: Revoking the current primary must NEVER authorize a pending replacement code;
-      // clear any pending incoming code and strip `code=` from the URL hash immediately.
+      // H106/H113: Revoking the current primary must NEVER authorize a pending replacement code;
+      // persist its manual-only guard, clear storage, and scrub both `?code=` and hash `code=`.
       if (incomingCode) {
         manualConfirmOnlyCodesRef.current.add(incomingCode);
+        markPairCodeManualOnly(incomingCode);
       }
       clearPendingPairCode();
       setIncomingCode("");
       setCode("");
       setPairError(null);
-      if (typeof window !== "undefined" && window.location.hash.includes("code=")) {
-        window.location.hash = "#/vault";
-      }
+      clearUrlPairCode();
       // M38: Immediately stop any active watchers, clear local active primary, and force a
       // fresh overview fetch (never reusing a stale pre-revocation in-flight request).
       stopVaultConnectionWatch();

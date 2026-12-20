@@ -10730,3 +10730,415 @@ VERSION:102
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn test_astra_round21_h108_to_h112_and_h114() {
+    use hearth_connectors::reconcile::{apply_reconciliation_to_db, ReconcileConfig};
+    use hearth_connectors::ConnectorTransaction;
+
+    let (state, app, cookie_admin, cookie_member) = setup_household_with_two_users().await;
+    let feeds: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_fake_simplefin(Arc::clone(&feeds)).await;
+
+    // --- H108: Detached Private "First National Bank" reconnected via domain "firstnationalbank.com" with 0 tx overlap stays Private ---
+    feeds.lock().unwrap().insert(
+        "h108_feed_1".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h108-old",
+                "name": "Checking 9494",
+                "currency": "USD",
+                "balance": "1500.00",
+                "balance-date": 1739577600,
+                "org": { "name": "First National Bank", "domain": "firstnationalbank.com" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (_, _, c_h108_1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H108 Feed 1",
+            "credentials": { "access_url": format!("{base_url}/feed/h108_feed_1") }
+        })),
+    )
+    .await;
+    let h108_conn1 = c_h108_1["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h108_conn1}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h108_acct1: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h108_conn1], |r| r.get(0))
+        .unwrap();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h108_acct1}"),
+        Some(&cookie_admin),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/connections/{h108_conn1}"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Reconnect under new external ID with blank org.name, domain "firstnationalbank.com", and 0 overlapping txs
+    feeds.lock().unwrap().insert(
+        "h108_feed_2".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h108-new",
+                "name": "Checking 9494",
+                "currency": "USD",
+                "balance": "1475.00",
+                "balance-date": 1739577600,
+                "org": { "name": "", "domain": "firstnationalbank.com" },
+                "transactions": [
+                    { "id": "h108-tx-new", "posted": 1739577600, "amount": "-25.00", "description": "H108 PRIVATE THERAPY" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h108_2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H108 Feed 2",
+            "credentials": { "access_url": format!("{base_url}/feed/h108_feed_2") }
+        })),
+    )
+    .await;
+    let h108_conn2 = c_h108_2["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h108_conn2}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h108_new_vis: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT visibility FROM accounts WHERE connection_id = ?1", [&h108_conn2], |r| r.get(0))
+        .unwrap();
+    assert_eq!(h108_new_vis, "private", "H108: domain fallback reconnect with 0 tx overlap must stay Private");
+    let (_, _, member_txs_h108) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_member), None).await;
+    assert!(!member_txs_h108.to_string().contains("H108 PRIVATE THERAPY"));
+
+    // --- H109: Deleting a preview-duplicate private purchase + flipping account Private->Shared rejects stale commit (409) ---
+    let (st, _, h109_acct) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts",
+        Some(&cookie_admin),
+        Some(json!({
+            "name": "H109 Vault Checking",
+            "institution_name": "H109Bank",
+            "account_type": "checking",
+            "visibility": "private",
+            "current_balance_cents": 20000
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let h109_acct_id = h109_acct["id"].as_str().unwrap().to_string();
+    let (st, _, h109_sens) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/transactions",
+        Some(&cookie_admin),
+        Some(json!({
+            "account_id": h109_acct_id,
+            "posted_date": "2026-04-10",
+            "amount_cents": -7500,
+            "merchant_name": "H109 SENSITIVE TX"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let h109_sens_id = h109_sens["id"].as_str().unwrap().to_string();
+
+    let ofx_h109 = r#"OFXHEADER:100
+DATA:OFXSGML
+VERSION:102
+<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>USD
+<BANKACCTFROM><ACCTID>H109 Vault Checking</BANKACCTFROM>
+<BANKTRANLIST>
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20260410<TRNAMT>-75.00<FITID>H109-1<NAME>H109 SENSITIVE TX</STMTTRN>
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20260411<TRNAMT>-12.00<FITID>H109-2<NAME>H109 ORDINARY COFFEE</STMTTRN>
+</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"#;
+    let (st, _, preview_h109) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/import/preview",
+        Some(&cookie_admin),
+        Some(json!({ "format": "ofx", "content": ofx_h109 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(preview_h109["rows"][0]["status"].as_str(), Some("duplicate"));
+    assert_eq!(preview_h109["rows"][0]["account_visibility"].as_str(), Some("private"));
+
+    // Delete the sensitive purchase (keeping visibility Private first) -> stale duplicate commit MUST fail 409!
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/transactions/{h109_sens_id}"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::POST, "/api/v1/import/commit", Some(&cookie_admin), Some(preview_h109.clone())).await;
+    assert_eq!(st, StatusCode::CONFLICT, "H109: deleting a preview-duplicate tx must reject stale commit (409)");
+
+    // Flip account to Shared without renaming -> commit MUST STILL fail 409 and NOT resurrect!
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h109_acct_id}"),
+        Some(&cookie_admin),
+        Some(json!({ "visibility": "shared" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::POST, "/api/v1/import/commit", Some(&cookie_admin), Some(preview_h109)).await;
+    assert_eq!(st, StatusCode::CONFLICT, "H109: visibility change Private->Shared must reject stale commit (409)");
+    let h109_count: i64 = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT COUNT(*) FROM transactions WHERE account_id = ?1", [&h109_acct_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(h109_count, 0);
+
+    // --- H110: Nested split tree ($100 -> $60 [$35, $25] + $40) rebalances recursively to $120 ---
+    // --- H111: Withdrawn Monarch pending authorization restores BOTH parent and split children ---
+    {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let admin_id: String = conn.query_row("SELECT id FROM users WHERE role = 'admin' LIMIT 1", [], |r| r.get(0)).unwrap();
+        let now = "2026-04-12T00:00:00Z";
+        conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, created_at, updated_at)
+             VALUES ('a-h110', ?1, 'shared', 'H110 Card', 'Chase', 'credit', 'USD', -15000, 0, 0, 0, ?2, ?2)",
+            rusqlite::params![&admin_id, now],
+        )
+        .unwrap();
+        // H110 nested split: root -$100 -> c1 -$60 (gc1 -$35, gc2 -$25) + c2 -$40
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, is_pending, is_reviewed, is_hidden, is_transfer, parent_transaction_id, user_locked_category, created_at, updated_at)
+             VALUES ('p-h110',    'a-h110', 'ext-h110', 'fp-h110',    '2026-04-12', -10000, 'USD', 'NESTED SHOP', 'Nested Shop', '', 0, 1, 1, 0, NULL,      0, ?1, ?1),
+                    ('c1-h110',   'a-h110', NULL,       'fp-h110-c1', '2026-04-12',  -6000, 'USD', 'NESTED SHOP', 'Nested Shop', '', 0, 1, 1, 0, 'p-h110',  0, ?1, ?1),
+                    ('c2-h110',   'a-h110', NULL,       'fp-h110-c2', '2026-04-12',  -4000, 'USD', 'NESTED SHOP', 'Nested Shop', '', 0, 1, 0, 0, 'p-h110',  0, ?1, ?1),
+                    ('gc1-h110',  'a-h110', NULL,       'fp-h110-g1', '2026-04-12',  -3500, 'USD', 'NESTED SHOP', 'Nested Shop', '', 0, 1, 0, 0, 'c1-h110', 0, ?1, ?1),
+                    ('gc2-h110',  'a-h110', NULL,       'fp-h110-g2', '2026-04-12',  -2500, 'USD', 'NESTED SHOP', 'Nested Shop', '', 0, 1, 0, 0, 'c1-h110', 0, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        let mod_h110 = vec![ConnectorTransaction {
+            external_id: Some("ext-h110".to_string()),
+            account_external_id: "plaid-h110".to_string(),
+            posted_date: "2026-04-13".to_string(),
+            authorized_date: None,
+            amount_cents: -12000,
+            currency: "USD".to_string(),
+            raw_name: "NESTED SHOP".to_string(),
+            merchant_name: "Nested Shop".to_string(),
+            is_pending: false,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        }];
+        apply_reconciliation_to_db(conn, "a-h110", &mod_h110, &[], &ReconcileConfig::default()).unwrap();
+        let leaf_sum: i64 = conn
+            .query_row(
+                "SELECT SUM(amount_cents) FROM transactions WHERE id IN ('c2-h110', 'gc1-h110', 'gc2-h110')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let c1_amt: i64 = conn.query_row("SELECT amount_cents FROM transactions WHERE id = 'c1-h110'", [], |r| r.get(0)).unwrap();
+        let gc_sum: i64 = conn
+            .query_row("SELECT SUM(amount_cents) FROM transactions WHERE parent_transaction_id = 'c1-h110'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(c1_amt, -7200);
+        assert_eq!(gc_sum, -7200, "H110: grandchildren must sum to rebalanced intermediate child");
+        assert_eq!(leaf_sum, -12000, "H110: visible leaves must sum to updated root amount");
+
+        // H111: Monarch-backed -$50 split ($30/$20) -> pending auth -> modified to -$60 -> withdrawn -> restores $50 ($30/$20)
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, is_pending, is_reviewed, is_hidden, is_transfer, parent_transaction_id, user_locked_category, created_at, updated_at)
+             VALUES ('p-h111',  'a-h110', NULL, 'fp-h111',   '2026-04-14', -5000, 'USD', 'MONARCH BISTRO', 'Monarch Bistro', '', 0, 1, 1, 0, NULL,     0, ?1, ?1),
+                    ('c1-h111', 'a-h110', NULL, 'fp-h111-1', '2026-04-14', -3000, 'USD', 'MONARCH BISTRO', 'Monarch Bistro', '', 0, 1, 0, 0, 'p-h111', 0, ?1, ?1),
+                    ('c2-h111', 'a-h110', NULL, 'fp-h111-2', '2026-04-14', -2000, 'USD', 'MONARCH BISTRO', 'Monarch Bistro', '', 0, 1, 0, 0, 'p-h111', 0, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO monarch_transaction_links (account_id, source_key, transaction_id)
+             VALUES ('a-h110', 'm-h111', 'p-h111')",
+            [],
+        )
+        .unwrap();
+        // Bind pending bank auth
+        let pend_bind = vec![ConnectorTransaction {
+            external_id: Some("pend-h111".to_string()),
+            account_external_id: "plaid-h110".to_string(),
+            posted_date: "2026-04-14".to_string(),
+            authorized_date: None,
+            amount_cents: -5000,
+            currency: "USD".to_string(),
+            raw_name: "MONARCH BISTRO".to_string(),
+            merchant_name: "Monarch Bistro".to_string(),
+            is_pending: true,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        }];
+        apply_reconciliation_to_db(conn, "a-h110", &pend_bind, &[], &ReconcileConfig::default()).unwrap();
+        // Modify pending auth to -$60 (rebalances children to -$36 / -$24)
+        let pend_mod = vec![ConnectorTransaction {
+            external_id: Some("pend-h111".to_string()),
+            account_external_id: "plaid-h110".to_string(),
+            posted_date: "2026-04-14".to_string(),
+            authorized_date: None,
+            amount_cents: -6000,
+            currency: "USD".to_string(),
+            raw_name: "MONARCH BISTRO".to_string(),
+            merchant_name: "Monarch Bistro".to_string(),
+            is_pending: true,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        }];
+        apply_reconciliation_to_db(conn, "a-h110", &pend_mod, &[], &ReconcileConfig::default()).unwrap();
+        // Withdraw pending auth -> Monarch historical -$50 restored on BOTH parent AND children!
+        apply_reconciliation_to_db(conn, "a-h110", &[], &["pend-h111".to_string()], &ReconcileConfig::default()).unwrap();
+        let p_h111_amt: i64 = conn.query_row("SELECT amount_cents FROM transactions WHERE id = 'p-h111'", [], |r| r.get(0)).unwrap();
+        let c_h111_sum: i64 = conn.query_row("SELECT SUM(amount_cents) FROM transactions WHERE parent_transaction_id = 'p-h111'", [], |r| r.get(0)).unwrap();
+        let c_h111_pend: i64 = conn.query_row("SELECT SUM(is_pending) FROM transactions WHERE parent_transaction_id = 'p-h111'", [], |r| r.get(0)).unwrap();
+        assert_eq!(p_h111_amt, -5000);
+        assert_eq!(c_h111_sum, -5000, "H111: withdrawn pending restoration must rebalance split children back to -$50");
+        assert_eq!(c_h111_pend, 0, "H111: restored split children must have is_pending = 0");
+    }
+
+    // --- H112: "First Bank" and unrelated "First CU" MUST NOT auto-deduplicate ---
+    feeds.lock().unwrap().insert(
+        "h112_feed_a".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h112-a",
+                "name": "Checking 4321",
+                "currency": "USD",
+                "balance": "1200.00",
+                "balance-date": 1739577600,
+                "org": { "name": "First Bank", "domain": "" },
+                "transactions": [
+                    { "id": "h112-tx-a", "posted": 1739491200, "amount": "-11.00", "description": "H112 FIRST BANK TX" }
+                ]
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "h112_feed_b".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h112-b",
+                "name": "Checking 4321",
+                "currency": "USD",
+                "balance": "9400.00",
+                "balance-date": 1739577600,
+                "org": { "name": "First CU", "domain": "" },
+                "transactions": [
+                    { "id": "h112-tx-b", "posted": 1739491200, "amount": "-88.00", "description": "H112 FIRST CU TX" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h112a) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "First Bank",
+            "credentials": { "access_url": format!("{base_url}/feed/h112_feed_a") }
+        })),
+    )
+    .await;
+    let (_, _, c_h112b) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "First CU",
+            "credentials": { "access_url": format!("{base_url}/feed/h112_feed_b") }
+        })),
+    )
+    .await;
+    let h112a_conn = c_h112a["id"].as_str().unwrap().to_string();
+    let h112b_conn = c_h112b["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h112a_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, sync_h112b) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h112b_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        sync_h112b["deduplicated_accounts"].as_u64(),
+        Some(0),
+        "H112: First Bank and First CU must never auto-deduplicate: {sync_h112b}"
+    );
+
+    // --- H114: Statement import of already-posted April 1 purchase must NOT settle unrelated April 2 pending authorization ---
+    {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let admin_id: String = conn.query_row("SELECT id FROM users WHERE role = 'admin' LIMIT 1", [], |r| r.get(0)).unwrap();
+        let now = "2026-04-02T00:00:00Z";
+        conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, created_at, updated_at)
+             VALUES ('a-h114', ?1, 'shared', 'H114 Card', 'Chase', 'credit', 'USD', -1000, 0, 0, 0, ?2, ?2)",
+            rusqlite::params![&admin_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, is_pending, is_reviewed, is_hidden, is_transfer, user_locked_category, created_at, updated_at)
+             VALUES ('t-h114-post', 'a-h114', 'bank-h114-post', 'fp-h114-post', '2026-04-01', -1000, 'USD', 'CORNER COFFEE', 'Corner Coffee', '', 0, 0, 0, 0, 0, ?1, ?1),
+                    ('t-h114-pend', 'a-h114', 'bank-h114-pend', 'fp-h114-pend', '2026-04-02', -1000, 'USD', 'CORNER COFFEE', 'Corner Coffee', '', 1, 0, 0, 0, 0, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+
+        // Statement import contains ONLY the already-posted April 1 purchase (external_id = None)
+        let stmt_import = vec![ConnectorTransaction {
+            external_id: None,
+            account_external_id: "H114 Card".to_string(),
+            posted_date: "2026-04-01".to_string(),
+            authorized_date: None,
+            amount_cents: -1000,
+            currency: "USD".to_string(),
+            raw_name: "CORNER COFFEE".to_string(),
+            merchant_name: "Corner Coffee".to_string(),
+            is_pending: false,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        }];
+        let s_imp = apply_reconciliation_to_db(conn, "a-h114", &stmt_import, &[], &ReconcileConfig::default()).unwrap();
+        assert_eq!(s_imp.skipped_duplicates, 1, "H114: statement row must match bound April 1 posted row: {s_imp:?}");
+        assert_eq!(s_imp.promoted_pending, 0, "H114: must NOT promote unrelated April 2 pending auth: {s_imp:?}");
+
+        // Bank withdraws April 2 authorization -> cleanly deleted, leaving ONLY the 1 settled April 1 purchase
+        let s_rem = apply_reconciliation_to_db(conn, "a-h114", &[], &["bank-h114-pend".to_string()], &ReconcileConfig::default()).unwrap();
+        assert_eq!(s_rem.removed, 1);
+        let remaining_h114: i64 = conn.query_row("SELECT COUNT(*) FROM transactions WHERE account_id = 'a-h114'", [], |r| r.get(0)).unwrap();
+        assert_eq!(remaining_h114, 1);
+    }
+
+    server_handle.abort();
+}

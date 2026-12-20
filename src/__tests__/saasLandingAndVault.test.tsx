@@ -1849,4 +1849,110 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
     expect(screen.queryByTestId("instant-pair-card")).not.toBeInTheDocument();
     expect(window.location.hash).toBe("#/vault");
   });
+
+  it("H113: pending replacement code stays manual-confirm-only across reload after cross-tab revocation and scrubs query-string ?code=", async () => {
+    setDemoAdapterMode(false);
+    window.history.replaceState(null, "", "/?code=RLD1-2345#/vault");
+    const confirmPayloads: Array<unknown> = [];
+    let currentPrimary: {
+      id: string;
+      household_id: string;
+      device_name: string;
+      os: string;
+      app_version: string;
+      is_primary: boolean;
+      last_seen_at: string;
+      revoked_at: string | null;
+      created_at: string;
+      connected: boolean;
+    } | null = {
+      id: "v-h113",
+      household_id: "hh-1",
+      device_name: "TabA Mac",
+      os: "macos",
+      app_version: "0.15.0",
+      is_primary: true,
+      last_seen_at: "2026-12-20T00:00:00Z",
+      revoked_at: null,
+      created_at: "2026-12-20T00:00:00Z",
+      connected: true,
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/auth/status")) {
+          return Promise.resolve(
+            jsonResponse({
+              edition: "saas",
+              auth_mode: "google_oauth",
+              setup_required: false,
+              vault_locked: false,
+              demo_mode: false,
+              household: {
+                id: "hh-1",
+                name: "Privacy Household",
+                storage_mode: "privacy_vault",
+              },
+              current_user: {
+                id: "u1",
+                email: "alex@example.com",
+                display_name: "Alex",
+                role: "admin",
+                platform_role: "user",
+                created_at: "2026-12-01T00:00:00Z",
+                updated_at: "2026-12-01T00:00:00Z",
+              },
+            }),
+          );
+        }
+        if (url.includes("/vaults/pair/confirm") && init?.method === "POST") {
+          confirmPayloads.push(JSON.parse(String(init.body ?? "{}")));
+          return Promise.resolve(jsonResponse({ ok: true, vault: null }));
+        }
+        if (url.includes("/vaults")) {
+          return Promise.resolve(
+            jsonResponse({
+              connected: Boolean(currentPrimary),
+              vaults: currentPrimary ? [currentPrimary] : [],
+            }),
+          );
+        }
+        return Promise.resolve(jsonResponse({}));
+      }),
+    );
+
+    const first = render(
+      <AppProvider initialRoute="vault">
+        <VaultPage />
+      </AppProvider>,
+    );
+
+    // Tab A sees primary vault and replacement prompt (marks RLD1-2345 manual-only in sessionStorage)
+    await waitFor(() =>
+      expect(screen.getByText(/Replace TabA Mac with a new Privacy Vault/i)).toBeInTheDocument(),
+    );
+    expect(confirmPayloads).toEqual([]);
+
+    // Tab B revokes primary, then Tab A reloads with ?code=RLD1-2345 still present
+    currentPrimary = null;
+    first.unmount();
+
+    const reloaded = render(
+      <AppProvider initialRoute="vault">
+        <VaultPage />
+      </AppProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByText(/No Privacy Vault is paired yet/i)).toBeInTheDocument(),
+    );
+    expect(confirmPayloads).toEqual([]);
+    expect(screen.getByTestId("instant-pair-card")).toBeInTheDocument();
+
+    // Dismissing scrubs query-string ?code= as well as hash code=
+    fireEvent.click(screen.getByRole("button", { name: /Use setup guide instead/i }));
+    expect(window.location.search).toBe("");
+    reloaded.unmount();
+  });
 });

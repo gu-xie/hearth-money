@@ -558,13 +558,13 @@ fn plan_with_imports(
                 .then_with(|| a.0.cmp(&b.0))
         });
 
+        // H114: Include ALL unmatched existing rows for this account (both pending and posted,
+        // bound and unbound) so ID-less statement imports (`inc.external_id == None`) evaluate
+        // exact posted overlaps alongside pending rows in the same global matching graph (while
+        // `both_bound` still protects distinct bound active provider IDs from collapsing).
         let mut right_rows: Vec<&Transaction> = existing
             .iter()
-            .filter(|ex| {
-                ex.account_id == account_id
-                    && !matched_existing_ids.contains(&ex.id)
-                    && (ex.is_pending || ex.external_id.is_none())
-            })
+            .filter(|ex| ex.account_id == account_id && !matched_existing_ids.contains(&ex.id))
             .collect();
         right_rows.sort_by(|a, b| a.id.cmp(&b.id));
 
@@ -1099,15 +1099,21 @@ pub fn apply_reconciliation_to_db(
     let mut summary = plan.summary;
     let now = Utc::now().to_rfc3339();
 
-    // H104: Keep split children financially consistent (`SUM(children.amount_cents) ==
-    // parent.amount_cents`) whenever a bank update or pending promotion modifies a split
-    // parent's amount or posted date, preserving each child's category, notes, tags, and splits.
-    let rebalance_split_children = |conn: &Connection,
-                                    parent_id: &str,
-                                    new_parent_amount: i64,
-                                    new_posted_date: &str,
-                                    updated_at: &str|
-     -> Result<(), ConnectorError> {
+    // H104/H110/H111: Recursively rebalance the entire split subtree so leaf transactions
+    // always sum to the parent's `amount_cents` and stay synced on `posted_date` / `is_pending`
+    // across updates, promotions, and withdrawn pending restorations.
+    fn rebalance_split_tree(
+        conn: &Connection,
+        parent_id: &str,
+        new_parent_amount: i64,
+        new_posted_date: &str,
+        new_is_pending: bool,
+        updated_at: &str,
+        visited: &mut HashSet<String>,
+    ) -> Result<(), ConnectorError> {
+        if !visited.insert(parent_id.to_string()) {
+            return Ok(());
+        }
         let children: Vec<(String, i64)> = {
             let mut stmt = conn.prepare_cached(
                 "SELECT id, amount_cents FROM transactions
@@ -1124,12 +1130,24 @@ pub fn apply_reconciliation_to_db(
         }
         let old_sum: i128 = children.iter().map(|(_, amt)| *amt as i128).sum();
         let target: i128 = new_parent_amount as i128;
+        let pend_flag = i32::from(new_is_pending);
         if old_sum == target {
-            for (cid, _) in &children {
+            for (cid, amt) in &children {
                 conn.prepare_cached(
-                    "UPDATE transactions SET posted_date = ?1, updated_at = ?2 WHERE id = ?3",
+                    "UPDATE transactions
+                     SET posted_date = ?1, is_pending = ?2, updated_at = ?3
+                     WHERE id = ?4",
                 )?
-                .execute(rusqlite::params![new_posted_date, updated_at, cid])?;
+                .execute(rusqlite::params![new_posted_date, pend_flag, updated_at, cid])?;
+                rebalance_split_tree(
+                    conn,
+                    cid,
+                    *amt,
+                    new_posted_date,
+                    new_is_pending,
+                    updated_at,
+                    visited,
+                )?;
             }
             return Ok(());
         }
@@ -1148,13 +1166,28 @@ pub fn apply_reconciliation_to_db(
             };
             conn.prepare_cached(
                 "UPDATE transactions
-                 SET amount_cents = ?1, posted_date = ?2, updated_at = ?3
-                 WHERE id = ?4",
+                 SET amount_cents = ?1, posted_date = ?2, is_pending = ?3, updated_at = ?4
+                 WHERE id = ?5",
             )?
-            .execute(rusqlite::params![new_amt, new_posted_date, updated_at, cid])?;
+            .execute(rusqlite::params![
+                new_amt,
+                new_posted_date,
+                pend_flag,
+                updated_at,
+                cid
+            ])?;
+            rebalance_split_tree(
+                conn,
+                cid,
+                new_amt,
+                new_posted_date,
+                new_is_pending,
+                updated_at,
+                visited,
+            )?;
         }
         Ok(())
-    };
+    }
 
     for (decision_idx, decision) in plan.decisions.iter().enumerate() {
         match &decision.action {
@@ -1239,12 +1272,15 @@ pub fn apply_reconciliation_to_db(
                         decision.incoming.external_id,
                     ],
                 )?;
-                rebalance_split_children(
+                let mut visited = HashSet::new();
+                rebalance_split_tree(
                     conn,
                     existing_id,
                     decision.incoming.amount_cents,
                     &decision.incoming.posted_date,
+                    decision.incoming.is_pending,
                     &now,
+                    &mut visited,
                 )?;
                 if decision
                     .incoming
@@ -1291,12 +1327,15 @@ pub fn apply_reconciliation_to_db(
                         existing_id,
                     ],
                 )?;
-                rebalance_split_children(
+                let mut visited = HashSet::new();
+                rebalance_split_tree(
                     conn,
                     existing_id,
                     decision.incoming.amount_cents,
                     &decision.incoming.posted_date,
+                    false,
                     &now,
+                    &mut visited,
                 )?;
                 // H87: Invalidate any manual `create` op on this row once a provider ID is bound
                 // via pending promotion so Undo can never delete a now-bank-backed transaction.
@@ -1408,6 +1447,9 @@ pub fn apply_reconciliation_to_db(
                     amount_cents=?3, fingerprint=?4, updated_at=?5 WHERE id=?1",
                 rusqlite::params![id, date, cents, fp, now],
             )?;
+            // H111: Restore split subtree amounts/dates/pending flags alongside the parent.
+            let mut visited = HashSet::new();
+            rebalance_split_tree(conn, &id, cents, &date, false, &now, &mut visited)?;
             continue;
         }
         // Only delete pending transactions that upstream explicitly removed (never delete

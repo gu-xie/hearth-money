@@ -1214,22 +1214,26 @@ fn normalize_institution_key(raw: &str) -> String {
         }
         _ => {}
     }
-    // H101/H105: Strip leading `www` and trailing DNS TLDs so domain-based fallbacks
-    // (`bankofamerica.com`, `chase.com`, `wellsfargo.com`) normalize identically to bank names,
-    // while keeping distinguishing institutional words (`national`, `financial`, `credit`,
-    // `union`, `services`, `group`) intact so distinct banks like `First National Bank` and
-    // `First Financial Bank` never collapse to the same key.
+    // H101/H105/H112: Only strip leading `www.` and trailing DNS TLDs when the input is
+    // actually domain-shaped (contains `.` and no whitespace, e.g. `bankofamerica.com`,
+    // `firstnationalbank.com`), so ordinary credit-union names like `First CU` are never
+    // truncated to `first`.
+    let raw_trimmed = raw.trim();
+    let looks_like_domain =
+        raw_trimmed.contains('.') && !raw_trimmed.chars().any(char::is_whitespace);
     let mut domain_trimmed: &[&str] = &all_tokens;
-    if domain_trimmed.len() > 1 && domain_trimmed[0] == "www" {
-        domain_trimmed = &domain_trimmed[1..];
-    }
-    if domain_trimmed.len() > 1
-        && matches!(
-            *domain_trimmed.last().unwrap_or(&""),
-            "com" | "org" | "net" | "io" | "co" | "edu" | "gov" | "cu"
-        )
-    {
-        domain_trimmed = &domain_trimmed[..domain_trimmed.len() - 1];
+    if looks_like_domain {
+        if domain_trimmed.len() > 1 && domain_trimmed[0] == "www" {
+            domain_trimmed = &domain_trimmed[1..];
+        }
+        if domain_trimmed.len() > 1
+            && matches!(
+                *domain_trimmed.last().unwrap_or(&""),
+                "com" | "org" | "net" | "io" | "co" | "edu" | "gov" | "cu" | "bank"
+            )
+        {
+            domain_trimmed = &domain_trimmed[..domain_trimmed.len() - 1];
+        }
     }
     let tokens: Vec<&str> = domain_trimmed
         .iter()
@@ -1270,6 +1274,21 @@ fn normalize_institution_key(raw: &str) -> String {
         "citibank" | "citigroup" => "citi".to_string(),
         "usbank" => "usbank".to_string(),
         _ => joined,
+    }
+}
+
+/// Compact alphanumeric institution key for domain-to-name privacy matching (H108):
+/// maps both `"First National Bank"` and `"firstnationalbank.com"` to `"firstnational"`.
+fn compact_institution_key(raw: &str) -> String {
+    let norm = normalize_institution_key(raw);
+    if norm.is_empty() {
+        return String::new();
+    }
+    let compact: String = norm.chars().filter(|c| c.is_alphanumeric()).collect();
+    if compact.len() > 6 && compact.ends_with("bank") {
+        compact[..compact.len() - 4].to_string()
+    } else {
+        compact
     }
 }
 
@@ -1324,17 +1343,19 @@ fn institutions_match(a: &str, b: &str) -> bool {
     if na.is_empty() || nb.is_empty() {
         return false;
     }
-    if na == nb {
-        return true;
-    }
     let set_a: HashSet<&str> = na.split_whitespace().collect();
     let set_b: HashSet<&str> = nb.split_whitespace().collect();
     if set_a.is_empty() || set_b.is_empty() {
         return false;
     }
+    if na == nb {
+        // H112: A lone generic banking token (e.g. `First Bank` -> `first`) is too ambiguous
+        // for automatic cross-connection linking without transaction corroboration.
+        return set_a.len() >= 2 || set_a.iter().any(|t| !is_generic_institution_token(t));
+    }
     // H105: Require whole-token containment (never raw substring like `ally` in `valley`),
     // and require at least one non-generic distinguishing brand token in the matched subset
-    // so `First Bank` / `First National Bank` / `First Financial Bank` never falsely collide.
+    // so `First Bank` / `First CU` / `First National Bank` / `First Financial Bank` never collide.
     let (smaller, larger) = if set_a.len() <= set_b.len() {
         (&set_a, &set_b)
     } else {
@@ -1343,14 +1364,20 @@ fn institutions_match(a: &str, b: &str) -> bool {
     smaller.is_subset(larger) && smaller.iter().any(|t| !is_generic_institution_token(t))
 }
 
-/// Conservative institution compatibility strictly for same-connection privacy evidence
-/// (H82/H90): matches when institutions match normally OR when either side lacks a
-/// non-placeholder institution key (e.g. legacy blank institution upgraded to domain
-/// fallback or synthetic placeholder). Never used for cross-connection automatic linking.
+/// Conservative institution compatibility strictly for same-owner privacy evidence
+/// (H82/H90/H108): matches when institutions match normally, when their compact domain/name
+/// keys agree (e.g. `First National Bank` vs `firstnationalbank.com`), or when either side
+/// lacks a non-placeholder institution key. Never used for cross-connection automatic linking.
 fn same_connection_privacy_inst_matches(existing_inst: &str, incoming_inst: &str) -> bool {
-    institutions_match(existing_inst, incoming_inst)
+    if institutions_match(existing_inst, incoming_inst)
         || normalize_institution_key(existing_inst).is_empty()
         || normalize_institution_key(incoming_inst).is_empty()
+    {
+        return true;
+    }
+    let ca = compact_institution_key(existing_inst);
+    let cb = compact_institution_key(incoming_inst);
+    !ca.is_empty() && ca == cb
 }
 
 fn extract_last4_mask(mask: Option<&str>, name: &str) -> Option<String> {
@@ -1718,13 +1745,7 @@ fn find_cross_connection_duplicate(
         for (marker_conn_id, src_name, src_inst, src_mask) in markers {
             let inst_str = src_inst.as_deref().unwrap_or("");
             let inst_matches = institutions_match(inst_str, &acct.institution_name);
-            let inst_ok = if marker_conn_id == record.id {
-                same_connection_privacy_inst_matches(inst_str, &acct.institution_name)
-            } else {
-                inst_matches
-                    || normalize_institution_key(inst_str).is_empty()
-                    || normalize_institution_key(&acct.institution_name).is_empty()
-            };
+            let inst_ok = same_connection_privacy_inst_matches(inst_str, &acct.institution_name);
             if !inst_ok {
                 continue;
             }

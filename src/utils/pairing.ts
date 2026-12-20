@@ -1,4 +1,5 @@
 const PENDING_PAIR_CODE_KEY = "hearth_pending_pair_code";
+const MANUAL_CONFIRM_PAIR_CODES_KEY = "hearth_manual_confirm_pair_codes";
 
 export function readUrlPairCode(): string {
   if (typeof window === "undefined") return "";
@@ -7,6 +8,64 @@ export function readUrlPairCode(): string {
   if (fromHash?.trim()) return fromHash.trim().toUpperCase();
   const fromSearch = new URLSearchParams(window.location.search).get("code");
   return fromSearch?.trim().toUpperCase() ?? "";
+}
+
+export function clearUrlPairCode(): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (window.location.search && new URLSearchParams(window.location.search).has("code")) {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("code");
+      const cleanedSearch = url.search;
+      window.history.replaceState(
+        window.history.state,
+        "",
+        `${url.pathname}${cleanedSearch}${url.hash}`,
+      );
+    }
+  } catch {
+    // Ignore history API restrictions in non-standard environments
+  }
+  if (window.location.hash.includes("code=")) {
+    window.location.hash = "#/vault";
+  }
+}
+
+export function markPairCodeManualOnly(code: string): void {
+  if (typeof window === "undefined") return;
+  const normalized = code.trim().toUpperCase();
+  if (!normalized) return;
+  try {
+    const raw = window.sessionStorage.getItem(MANUAL_CONFIRM_PAIR_CODES_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    const list = Array.isArray(parsed)
+      ? parsed.filter((v): v is string => typeof v === "string")
+      : [];
+    if (!list.includes(normalized)) {
+      list.push(normalized);
+      // Keep bounded to the most recent 20 codes.
+      window.sessionStorage.setItem(
+        MANUAL_CONFIRM_PAIR_CODES_KEY,
+        JSON.stringify(list.slice(-20)),
+      );
+    }
+  } catch {
+    // Ignore storage access errors in restricted environments
+  }
+}
+
+export function isPairCodeManualOnly(code: string): boolean {
+  if (typeof window === "undefined") return false;
+  const normalized = code.trim().toUpperCase();
+  if (!normalized) return false;
+  try {
+    const raw = window.sessionStorage.getItem(MANUAL_CONFIRM_PAIR_CODES_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) && parsed.includes(normalized);
+  } catch {
+    return false;
+  }
 }
 
 export function savePendingPairCode(code: string): void {
