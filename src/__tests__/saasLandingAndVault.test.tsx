@@ -789,4 +789,162 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
     expect(seenVaultUrls.length).toBeGreaterThan(0);
     expect(seenVaultUrls.every((u) => !u.includes("refresh=1"))).toBe(true);
   });
+
+  it("M33: expires optimistic pairing after 15s even when all follow-up /vaults requests fail", async () => {
+    setDemoAdapterMode(false);
+    window.location.hash = "#/vault/pair?code=FAIL-0001";
+    let confirmed = false;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/auth/status")) {
+          return jsonResponse({
+            edition: "saas",
+            auth_mode: "google_oauth",
+            setup_required: false,
+            vault_locked: false,
+            demo_mode: false,
+            current_user: {
+              id: "u1",
+              email: "alex@example.com",
+              display_name: "Alex",
+              role: "admin",
+              platform_role: "user",
+              created_at: "2026-12-01T00:00:00Z",
+              updated_at: "2026-12-01T00:00:00Z",
+            },
+          });
+        }
+        if (url.endsWith("/vaults/pair/confirm") && init?.method === "POST") {
+          confirmed = true;
+          return jsonResponse({
+            ok: true,
+            vault: {
+              id: "v-fail-ttl",
+              household_id: "hh-1",
+              device_name: "Ephemeral Mini",
+              os: "macos",
+              app_version: "0.14.3",
+              is_primary: true,
+              last_seen_at: null,
+              revoked_at: null,
+              created_at: "2026-12-20T00:00:00Z",
+            },
+          });
+        }
+        if (url.includes("/vaults")) {
+          if (confirmed) {
+            return new Response("gateway error", { status: 502 });
+          }
+          return jsonResponse({ connected: false, vaults: [] });
+        }
+        if (url.endsWith("/household/users")) return jsonResponse([]);
+        if (url.includes("/transactions")) return jsonResponse([]);
+        if (url.endsWith("/sandbox/status")) return jsonResponse({ has_sample_data: false });
+        return jsonResponse({});
+      }),
+    );
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      render(<App />);
+      expect(await screen.findByText("Ephemeral Mini")).toBeInTheDocument();
+
+      // Advance past the 15s optimistic TTL while all /vaults calls keep failing
+      await vi.advanceTimersByTimeAsync(15_500);
+      await waitFor(() => {
+        expect(screen.getByText(/No Privacy Vault is paired yet/)).toBeInTheDocument();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("M34: ignores stale earlier /vaults response that resolves after a newer focus refresh paired", async () => {
+    setDemoAdapterMode(false);
+    window.location.hash = "#/vault";
+
+    let resolveFirstVaultReq: ((res: Response) => void) | null = null;
+    let vaultReqCount = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/auth/status")) {
+          return Promise.resolve(
+            jsonResponse({
+              edition: "saas",
+              auth_mode: "google_oauth",
+              setup_required: false,
+              vault_locked: false,
+              demo_mode: false,
+              current_user: {
+                id: "u1",
+                email: "alex@example.com",
+                display_name: "Alex",
+                role: "admin",
+                platform_role: "user",
+                created_at: "2026-12-01T00:00:00Z",
+                updated_at: "2026-12-01T00:00:00Z",
+              },
+            }),
+          );
+        }
+        if (url.includes("/vaults")) {
+          vaultReqCount += 1;
+          if (vaultReqCount === 1) {
+            // Delay the initial unpaired request until AFTER focus refresh resolves!
+            return new Promise<Response>((resolve) => {
+              resolveFirstVaultReq = resolve;
+            });
+          }
+          return Promise.resolve(
+            jsonResponse({
+              connected: true,
+              vaults: [
+                {
+                  id: "v-newer",
+                  household_id: "hh-1",
+                  device_name: "Fresh Studio",
+                  os: "macos",
+                  app_version: "0.14.3",
+                  is_primary: true,
+                  last_seen_at: "2026-12-20T00:00:00Z",
+                  revoked_at: null,
+                  created_at: "2026-12-20T00:00:00Z",
+                  connected: true,
+                },
+              ],
+            }),
+          );
+        }
+        if (url.endsWith("/household/users")) return Promise.resolve(jsonResponse([]));
+        if (url.includes("/transactions")) return Promise.resolve(jsonResponse([]));
+        if (url.endsWith("/sandbox/status")) {
+          return Promise.resolve(jsonResponse({ has_sample_data: false }));
+        }
+        return Promise.resolve(jsonResponse({}));
+      }),
+    );
+
+    render(<App />);
+
+    // Wait until initial /vaults request is in flight
+    await waitFor(() => {
+      expect(resolveFirstVaultReq).not.toBeNull();
+    });
+
+    // Trigger focus refresh -> resolves immediately with the newer paired vault
+    window.dispatchEvent(new Event("focus"));
+    expect(await screen.findByText("Fresh Studio")).toBeInTheDocument();
+
+    // Now the stale earlier unpaired response finally resolves -> MUST NOT overwrite Fresh Studio!
+    resolveFirstVaultReq!(jsonResponse({ connected: false, vaults: [] }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.getByText("Fresh Studio")).toBeInTheDocument();
+    expect(screen.queryByText(/No Privacy Vault is paired yet/)).not.toBeInTheDocument();
+  });
 });

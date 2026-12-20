@@ -61,71 +61,90 @@ export const VaultPage: React.FC = () => {
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [revokingVaultId, setRevokingVaultId] = useState<string | null>(null);
   const hadInitialOverviewRef = useRef(Boolean(vaultOverview));
-  const hadPrimaryInOverviewRef = useRef(
-    Boolean(vaultOverview?.vaults.some((v) => v.is_primary && !v.revoked_at)),
-  );
   const hadActivePrimaryRef = useRef(
     Boolean(vaultOverview?.vaults.some((v) => v.is_primary && !v.revoked_at)),
   );
-  const loadSeqRef = useRef(0);
-  const loadInFlightRef = useRef(false);
   const confirmedPrimaryRef = useRef<{ vault: CloudVaultInfo; confirmedAt: number } | null>(null);
+  const optimisticTimerRef = useRef<number | null>(null);
+  const lastAuthoritativeRef = useRef<{ vaults: CloudVaultInfo[]; connected: boolean }>({
+    vaults: vaultOverview?.vaults ?? [],
+    connected: vaultOverview?.connected ?? false,
+  });
   const [hasPendingOptimisticPrimary, setHasPendingOptimisticPrimary] = useState(false);
 
   const OPTIMISTIC_PRIMARY_TTL_MS = 15_000;
 
-  const applyVaultList = useCallback((nextVaults: CloudVaultInfo[], nextConnected: boolean) => {
-    const hasPrimary = nextVaults.some((v) => v.is_primary && !v.revoked_at);
-    const pending = confirmedPrimaryRef.current;
-    if (hasPrimary) {
-      confirmedPrimaryRef.current = null;
-      setHasPendingOptimisticPrimary(false);
-      setVaults(nextVaults);
-    } else if (pending) {
-      // M28: Honor authoritative revocation immediately if the server explicitly returns the
-      // confirmed vault as revoked or non-primary, and bound optimistic retention so stale
-      // client state can never mask a deleted/revoked device indefinitely.
-      const authoritativeRow = nextVaults.find((v) => v.id === pending.vault.id);
-      const explicitlyRevoked = Boolean(
-        authoritativeRow && (authoritativeRow.revoked_at || !authoritativeRow.is_primary),
-      );
-      const expired = Date.now() - pending.confirmedAt >= OPTIMISTIC_PRIMARY_TTL_MS;
-      if (explicitlyRevoked || expired) {
-        confirmedPrimaryRef.current = null;
-        setHasPendingOptimisticPrimary(false);
-        setVaults(nextVaults);
-      } else {
-        // Preserve the just-confirmed primary vault briefly if an edge read temporarily returns empty.
-        setVaults([
-          { ...pending.vault, connected: nextConnected },
-          ...nextVaults.filter((v) => v.id !== pending.vault.id),
-        ]);
-      }
-    } else {
-      setVaults(nextVaults);
+  const clearOptimisticPrimary = useCallback(() => {
+    if (optimisticTimerRef.current !== null) {
+      window.clearTimeout(optimisticTimerRef.current);
+      optimisticTimerRef.current = null;
     }
-    setConnected(nextConnected);
+    confirmedPrimaryRef.current = null;
+    setHasPendingOptimisticPrimary(false);
   }, []);
 
+  const applyVaultList = useCallback(
+    (nextVaults: CloudVaultInfo[], nextConnected: boolean) => {
+      lastAuthoritativeRef.current = { vaults: nextVaults, connected: nextConnected };
+      const hasPrimary = nextVaults.some((v) => v.is_primary && !v.revoked_at);
+      const pending = confirmedPrimaryRef.current;
+      if (hasPrimary) {
+        clearOptimisticPrimary();
+        setVaults(nextVaults);
+      } else if (pending) {
+        // M28: Honor authoritative revocation immediately if the server explicitly returns the
+        // confirmed vault as revoked or non-primary, and bound optimistic retention so stale
+        // client state can never mask a deleted/revoked device indefinitely.
+        const authoritativeRow = nextVaults.find((v) => v.id === pending.vault.id);
+        const explicitlyRevoked = Boolean(
+          authoritativeRow && (authoritativeRow.revoked_at || !authoritativeRow.is_primary),
+        );
+        const expired = Date.now() - pending.confirmedAt >= OPTIMISTIC_PRIMARY_TTL_MS;
+        if (explicitlyRevoked || expired) {
+          clearOptimisticPrimary();
+          setVaults(nextVaults);
+        } else {
+          // Preserve the just-confirmed primary vault briefly if an edge read temporarily returns empty.
+          setVaults([
+            { ...pending.vault, connected: nextConnected },
+            ...nextVaults.filter((v) => v.id !== pending.vault.id),
+          ]);
+        }
+      } else {
+        setVaults(nextVaults);
+      }
+      setConnected(nextConnected);
+    },
+    [clearOptimisticPrimary],
+  );
+
+  // Clean up any pending optimistic expiration timer on unmount (M33).
+  useEffect(() => {
+    return () => {
+      if (optimisticTimerRef.current !== null) {
+        window.clearTimeout(optimisticTimerRef.current);
+        optimisticTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // M34: Route all vault list fetches through the shared serialized `refreshVaultOverview`
+  // sequence so local polling, focus refresh, and global overview updates can never race
+  // or overwrite newer state with stale out-of-order responses.
   const loadVaults = useCallback(
-    async (silent = false, forceRefresh = false) => {
-      // M29: Serialize silent background polls so a slow response is never repeatedly
-      // discarded by an overlapping poll timer; explicit non-silent/forced loads preempt.
-      if (silent && !forceRefresh && loadInFlightRef.current) return;
-      const seq = ++loadSeqRef.current;
-      loadInFlightRef.current = true;
+    async (silent = false, forceRefresh = false, forceNew = false) => {
       if (!silent) setLoading(true);
       try {
-        const res = await api.getVaults(forceRefresh ? { refresh: true } : undefined);
-        if (loadSeqRef.current !== seq) return;
-        const list = Array.isArray(res?.vaults) ? res.vaults : [];
+        const res = await refreshVaultOverview({
+          refresh: forceRefresh,
+          force: forceNew || forceRefresh,
+        });
+        if (!res) return;
+        const list = Array.isArray(res.vaults) ? res.vaults : [];
         const foundPrimary = list.find((v) => v.is_primary && !v.revoked_at);
-        const nextConnected = Boolean(res?.connected);
+        const nextConnected = Boolean(res.connected);
         applyVaultList(list, nextConnected);
-        setLatestRelease(res?.latest_release ?? null);
-        if (foundPrimary && !hadPrimaryInOverviewRef.current) {
-          void refreshVaultOverview();
-        }
+        setLatestRelease(res.latest_release ?? null);
         // M27: If another tab confirmed pairing before the tunnel came online, start the
         // connection watcher on this tab too so it transitions online immediately.
         if (foundPrimary && !hadActivePrimaryRef.current && !nextConnected) {
@@ -137,14 +156,11 @@ export const VaultPage: React.FC = () => {
           hadActivePrimaryRef.current = false;
         }
       } catch (err) {
-        if (!silent && loadSeqRef.current === seq) {
+        if (!silent) {
           pushToast(err instanceof Error ? err.message : "Failed to load vaults");
         }
       } finally {
-        if (loadSeqRef.current === seq) {
-          loadInFlightRef.current = false;
-          if (!silent) setLoading(false);
-        }
+        if (!silent) setLoading(false);
       }
     },
     [applyVaultList, beginVaultConnectionWatch, pushToast, refreshVaultOverview],
@@ -154,7 +170,6 @@ export const VaultPage: React.FC = () => {
   useEffect(() => {
     if (!vaultOverview) return;
     const overviewPrimary = vaultOverview.vaults.find((v) => v.is_primary && !v.revoked_at);
-    hadPrimaryInOverviewRef.current = Boolean(overviewPrimary);
     applyVaultList(vaultOverview.vaults, vaultOverview.connected);
     setLatestRelease(vaultOverview.latest_release ?? null);
     setLoading(false);
@@ -182,7 +197,7 @@ export const VaultPage: React.FC = () => {
   const activePrimary = vaults.find((v) => v.is_primary && !v.revoked_at);
 
   // Auto-refresh while unpaired, while relay reports online before vault metadata catches up,
-  // or while an optimistic confirmation is still awaiting authoritative metadata (M28/M29).
+  // or while an optimistic confirmation is still awaiting authoritative metadata (M28/M29/M34).
   // Uses serialized post-completion scheduling and cached release metadata (no `refresh=1`).
   useEffect(() => {
     const needsPoll = !activePrimary || hasPendingOptimisticPrimary;
@@ -212,8 +227,7 @@ export const VaultPage: React.FC = () => {
 
     const onFocusOrVisible = () => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      void loadVaults(true, false);
-      void refreshVaultOverview();
+      void loadVaults(true, false, true);
     };
     window.addEventListener("focus", onFocusOrVisible);
     document.addEventListener("visibilitychange", onFocusOrVisible);
@@ -230,7 +244,6 @@ export const VaultPage: React.FC = () => {
     loading,
     pairing,
     loadVaults,
-    refreshVaultOverview,
   ]);
   const isConnecting = vaultConnectionPhase === "connecting" && !connected;
   const isUpdatingVault =
@@ -285,11 +298,22 @@ export const VaultPage: React.FC = () => {
         // Immediately reflect the newly paired primary vault in UI state so the manual
         // pairing wizard disappears right away without waiting on a follow-up GET.
         if (res?.vault) {
+          clearOptimisticPrimary();
           confirmedPrimaryRef.current = { vault: res.vault, confirmedAt: Date.now() };
           hadActivePrimaryRef.current = true;
           setHasPendingOptimisticPrimary(true);
-          loadSeqRef.current += 1;
-          loadInFlightRef.current = false;
+          // M33: Schedule independent expiration so optimistic pairing cannot outlive its
+          // 15-second budget even if all follow-up /vaults requests fail.
+          optimisticTimerRef.current = window.setTimeout(() => {
+            optimisticTimerRef.current = null;
+            if (!confirmedPrimaryRef.current) return;
+            confirmedPrimaryRef.current = null;
+            setHasPendingOptimisticPrimary(false);
+            const auth = lastAuthoritativeRef.current;
+            setVaults(auth.vaults);
+            setConnected(auth.connected);
+            hadActivePrimaryRef.current = auth.vaults.some((v) => v.is_primary && !v.revoked_at);
+          }, OPTIMISTIC_PRIMARY_TTL_MS);
           setVaults((prev) => [
             res.vault,
             ...prev
@@ -298,7 +322,7 @@ export const VaultPage: React.FC = () => {
           ]);
           setLoading(false);
         }
-        await refreshVaultOverview();
+        await refreshVaultOverview({ refresh: false, force: true });
         // Hand off to AppContext's global background poller so connecting finishes
         // even if the user clicks out to Dashboard or another view.
         beginVaultConnectionWatch(res.vault.device_name);
@@ -309,7 +333,7 @@ export const VaultPage: React.FC = () => {
         if (isAuto) setAutoPairing(false);
       }
     },
-    [beginVaultConnectionWatch, loadVaults, refreshVaultOverview],
+    [beginVaultConnectionWatch, clearOptimisticPrimary, refreshVaultOverview],
   );
 
   // Streamlined one-click pairing: when launched from Hearth Vault with a code in the URL,
@@ -338,9 +362,8 @@ export const VaultPage: React.FC = () => {
     setRevokingVaultId(vaultId);
     try {
       await api.revokeVault(vaultId);
-      confirmedPrimaryRef.current = null;
+      clearOptimisticPrimary();
       hadActivePrimaryRef.current = false;
-      setHasPendingOptimisticPrimary(false);
       setConfirmRevokeId(null);
       clearDataCache();
       pushToast("Vault revoked and disconnected");

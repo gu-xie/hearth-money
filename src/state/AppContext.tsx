@@ -193,7 +193,10 @@ interface AppContextValue {
   connectingVaultName: string | null;
   beginVaultConnectionWatch: (deviceName?: string) => void;
   vaultOverview: VaultListResponse | null;
-  refreshVaultOverview: () => Promise<VaultListResponse | null>;
+  refreshVaultOverview: (options?: {
+    refresh?: boolean;
+    force?: boolean;
+  }) => Promise<VaultListResponse | null>;
   vaultUpdateProgress: VaultUpdateProgress;
   dismissVaultUpdateProgress: () => void;
   triggerVaultUpdate: (vaultId: string) => Promise<void>;
@@ -578,10 +581,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
         auth.current_user &&
         (auth.household?.storage_mode ?? "privacy_vault") === "privacy_vault"
       ) {
+        const seq = ++vaultOverviewSeqRef.current;
         api
           .getVaults()
           .then((res) => {
-            if (!cancelled && res && Array.isArray(res.vaults)) {
+            if (
+              !cancelled &&
+              vaultOverviewSeqRef.current === seq &&
+              res &&
+              Array.isArray(res.vaults)
+            ) {
               setVaultOverview(res);
             }
           })
@@ -589,6 +598,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
             // Silent background check; VaultPage handles explicit errors.
           });
       } else {
+        vaultOverviewSeqRef.current += 1;
         setVaultOverview(null);
       }
     })();
@@ -659,9 +669,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
         if (vaultWatchSeqRef.current !== watchSeq) return;
         attempts += 1;
         try {
+          const ovSeq = ++vaultOverviewSeqRef.current;
           const res = await api.getVaults();
           if (vaultWatchSeqRef.current !== watchSeq) return;
-          if (res && Array.isArray(res.vaults)) {
+          if (res && Array.isArray(res.vaults) && vaultOverviewSeqRef.current === ovSeq) {
             setVaultOverview(res);
           }
           const primary = res.vaults.find((v) => v.is_primary && !v.revoked_at);
@@ -699,18 +710,47 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     [pushToast, triggerRefresh],
   );
 
-  const refreshVaultOverview = useCallback(async (): Promise<VaultListResponse | null> => {
-    try {
-      const res = await api.getVaults();
-      if (res && Array.isArray(res.vaults)) {
-        setVaultOverview(res);
-        return res;
+  const vaultOverviewSeqRef = useRef(0);
+  const vaultOverviewInFlightRef = useRef<Promise<VaultListResponse | null> | null>(null);
+
+  const refreshVaultOverview = useCallback(
+    async (options?: {
+      refresh?: boolean;
+      force?: boolean;
+    }): Promise<VaultListResponse | null> => {
+      const forceRefresh = Boolean(options?.refresh);
+      const forceNew = forceRefresh || Boolean(options?.force);
+      // M34: Share a single serialized in-flight fetch for timer polls, allow explicit focus/
+      // confirm/manual refreshes to preempt, and guard every update with a monotonic sequence
+      // number so out-of-order responses can never overwrite newer vault state.
+      if (!forceNew && vaultOverviewInFlightRef.current) {
+        return vaultOverviewInFlightRef.current;
       }
-      return null;
-    } catch {
-      return null;
-    }
-  }, []);
+      const seq = ++vaultOverviewSeqRef.current;
+      const run = (async () => {
+        try {
+          const res = await api.getVaults(forceRefresh ? { refresh: true } : undefined);
+          if (vaultOverviewSeqRef.current !== seq) {
+            return null;
+          }
+          if (res && Array.isArray(res.vaults)) {
+            setVaultOverview(res);
+            return res;
+          }
+          return null;
+        } catch {
+          return null;
+        } finally {
+          if (vaultOverviewSeqRef.current === seq) {
+            vaultOverviewInFlightRef.current = null;
+          }
+        }
+      })();
+      vaultOverviewInFlightRef.current = run;
+      return run;
+    },
+    [],
+  );
 
   const triggerVaultUpdate = useCallback(
     async (vaultId: string) => {
@@ -770,10 +810,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
           if (vaultUpdateWatchSeqRef.current !== seq) return;
           attempts += 1;
           try {
+            const ovSeq = ++vaultOverviewSeqRef.current;
             const latest = await api.getVaults();
             if (vaultUpdateWatchSeqRef.current !== seq) return;
             if (latest && Array.isArray(latest.vaults)) {
-              setVaultOverview(latest);
+              if (vaultOverviewSeqRef.current === ovSeq) {
+                setVaultOverview(latest);
+              }
               const primary = latest.vaults.find((v) => v.is_primary && !v.revoked_at);
               const reachedTarget =
                 latest.connected &&

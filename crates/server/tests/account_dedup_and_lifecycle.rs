@@ -3855,3 +3855,561 @@ async fn test_astra_round6_h30_to_h35_and_m26() {
 
     server_handle.abort();
 }
+
+/// Regression suite covering Astra Round-7 findings (H36–H40, M30–M32):
+/// - H36: Previously claimed private targets (both replaced external_id and additional matching
+///        external_id) still constrain fallback visibility to Private (never Shared).
+/// - H37: Separate rejects unauthorized modification of detached `retained_private` markers and
+///        preserves `user_separated_private` when separated by the owner.
+/// - H38: Feed promotion & reattachment clear stale provider-scoped `transactions.external_id`
+///        so a promoted feed emitting a colliding ID for a different date/amount never overwrites
+///        an unrelated historical purchase.
+/// - H39: Mixed exact-ID + fuzzy repeated same-day purchases block symmetrically in BOTH orientations.
+/// - H40: Split children ($10 + $20 from one $30 purchase) cannot falsely establish 2-transaction
+///        automatic account overlap for an unrelated bank account.
+/// - M30: Existing v8 DB without `vault_state` upgrades idempotently on `Database::open_file` and
+///        supports `reset-vault` cleanly.
+/// - M31: Deleting an explicitly separated private account preserves `user_separated_private`
+///        instead of downgrading it to `retained_private`.
+/// - M32: Deleting a linked/private account resets BOTH secondary AND original primary cursors.
+#[tokio::test]
+async fn test_astra_round7_h36_to_h40_and_m30_to_m32() {
+    use hearth_core::config::HearthConfig;
+    use hearth_core::db::{Database, MasterKey};
+    use std::path::PathBuf;
+
+    let (state, app, cookie_admin, cookie_sam) = setup_household_with_two_users().await;
+    let feeds: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_fake_simplefin(Arc::clone(&feeds)).await;
+
+    let alex_id: String = {
+        let db = state.lock_db().unwrap();
+        db.conn()
+            .query_row("SELECT id FROM users WHERE email = 'alex@household.test'", [], |r| r.get(0))
+            .unwrap()
+    };
+
+    // --- H36: Previously claimed private target constrains fallback visibility on replaced/extra external_id ---
+    feeds.lock().unwrap().insert(
+        "h36_a".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h36-a",
+                "name": "Sam Private Card 6060",
+                "currency": "USD",
+                "balance": "-400.00",
+                "balance-date": 1735689600,
+                "org": { "name": "Discover", "domain": "discover.com" },
+                "transactions": []
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "h36_b".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h36-b-v1",
+                "name": "Sam Private Card 6060",
+                "currency": "USD",
+                "balance": "-400.00",
+                "balance-date": 1735689600,
+                "org": { "name": "Discover", "domain": "discover.com" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (_, _, h36_c1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_sam),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Sam H36 A",
+            "credentials": { "access_url": format!("{base_url}/feed/h36_a") }
+        })),
+    )
+    .await;
+    let h36_conn1 = h36_c1["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h36_conn1}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, sam_h36) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_sam), None).await;
+    let h36_acct = sam_h36
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["connection_id"] == h36_conn1)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h36_acct}"),
+        Some(&cookie_sam),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (_, _, h36_c2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_sam),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Sam H36 B",
+            "credentials": { "access_url": format!("{base_url}/feed/h36_b") }
+        })),
+    )
+    .await;
+    let h36_conn2 = h36_c2["id"].as_str().unwrap().to_string();
+    let (st, _, h36_s2) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h36_conn2}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h36_s2["deduplicated_accounts"], 1);
+
+    // Case 1: Provider replaces external_id (v1 -> v2) while v1 link still claims h36_acct.
+    // Case 2: Provider emits an additional matching external_id (v3) alongside v1.
+    feeds.lock().unwrap().insert(
+        "h36_b".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [
+                {
+                    "id": "sf-h36-b-v2",
+                    "name": "Sam Private Card 6060",
+                    "currency": "USD",
+                    "balance": "-400.00",
+                    "balance-date": 1735689600,
+                    "org": { "name": "Discover", "domain": "discover.com" },
+                    "transactions": [{
+                        "id": "tx-h36-replaced",
+                        "posted": 1735603200,
+                        "amount": "-55.00",
+                        "description": "PRIVATE REPLACED ID"
+                    }]
+                },
+                {
+                    "id": "sf-h36-b-v3",
+                    "name": "Sam Private Card 6060",
+                    "currency": "USD",
+                    "balance": "-400.00",
+                    "balance-date": 1735689600,
+                    "org": { "name": "Discover", "domain": "discover.com" },
+                    "transactions": [{
+                        "id": "tx-h36-extra",
+                        "posted": 1735603200,
+                        "amount": "-66.00",
+                        "description": "PRIVATE EXTRA ID"
+                    }]
+                }
+            ]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h36_conn2}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, admin_h36) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_admin), None).await;
+    assert!(
+        !admin_h36.as_array().unwrap().iter().any(|a| a["connection_id"] == h36_conn2),
+        "H36: previously claimed private target MUST constrain fallback visibility to Private: {admin_h36}"
+    );
+    let (_, _, admin_txs_h36) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_admin), None).await;
+    assert!(!admin_txs_h36.to_string().contains("PRIVATE REPLACED ID"));
+    assert!(!admin_txs_h36.to_string().contains("PRIVATE EXTRA ID"));
+
+    // --- H37 + M31 + M32: Separate on detached `retained_private`, explicit separation retention on delete, and primary cursor reset ---
+    // Put a non-null cursor on h36_conn1 before deleting h36_acct to verify M32 resets it!
+    {
+        let db = state.lock_db().unwrap();
+        db.conn()
+            .execute(
+                "UPDATE connections SET cursor_json = '{\"last_sync\":1735689600}' WHERE id = ?1",
+                [&h36_conn1],
+            )
+            .unwrap();
+    }
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/accounts/{h36_acct}"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    // M32: Original primary connection's cursor MUST be reset to NULL!
+    let orig_cursor: Option<String> = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT cursor_json FROM connections WHERE id = ?1", [&h36_conn1], |r| r.get(0))
+        .unwrap();
+    assert!(orig_cursor.is_none(), "M32: deleting private/linked account must reset original primary cursor");
+
+    // H37a: Admin CANNOT separate Sam's detached `retained_private` marker!
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{h36_conn1}/links/separate"),
+        Some(&cookie_admin),
+        Some(json!({ "external_id": "sf-h36-a" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "H37: admin must not modify another member's detached retained_private marker");
+
+    // H37b: Sam separating their own detached `retained_private` marker MUST preserve `user_separated_private`!
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{h36_conn1}/links/separate"),
+        Some(&cookie_sam),
+        Some(json!({ "external_id": "sf-h36-a" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let reason_after_sep: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT match_reason FROM connection_account_links WHERE connection_id = ?1 AND external_id = 'sf-h36-a'",
+            [&h36_conn1],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(reason_after_sep, "user_separated_private", "H37: Separate must not strip private marker");
+
+    // M31: Sync to materialize explicitly separated private account, delete it, and verify `user_separated_private` is preserved!
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h36_conn1}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, admin_h37) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_admin), None).await;
+    assert!(!admin_h37.as_array().unwrap().iter().any(|a| a["connection_id"] == h36_conn1));
+    let (_, _, sam_m31) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_sam), None).await;
+    let m31_acct = sam_m31
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["connection_id"] == h36_conn1)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/accounts/{m31_acct}"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let reason_after_del: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT match_reason FROM connection_account_links WHERE connection_id = ?1 AND external_id = 'sf-h36-a'",
+            [&h36_conn1],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        reason_after_del, "user_separated_private",
+        "M31: deleting an explicitly separated private account must preserve user_separated_private"
+    );
+
+    // --- H38: Feed promotion clears stale provider external_ids so colliding IDs never overwrite distinct purchases ---
+    feeds.lock().unwrap().insert(
+        "h38_a".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h38-a",
+                "name": "H38 Joint Checking 4455",
+                "currency": "USD",
+                "balance": "1000.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Chase", "domain": "chase.com" },
+                "transactions": [{
+                    "id": "123",
+                    "posted": 1739145600,
+                    "amount": "-10.00",
+                    "description": "CORNER BAKERY"
+                }]
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "h38_b".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h38-b",
+                "name": "H38 Joint Checking 4455",
+                "currency": "USD",
+                "balance": "1000.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Chase", "domain": "chase.com" },
+                "transactions": [
+                    {
+                        "id": "999",
+                        "posted": 1739145600,
+                        "amount": "-10.00",
+                        "description": "CORNER BAKERY"
+                    },
+                    {
+                        "id": "123",
+                        "posted": 1739491200,
+                        "amount": "-99.00",
+                        "description": "HARDWARE STORE"
+                    }
+                ]
+            }]
+        }),
+    );
+    let (_, _, h38_c1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H38 Feed A",
+            "credentials": { "access_url": format!("{base_url}/feed/h38_a") }
+        })),
+    )
+    .await;
+    let h38_conn1 = h38_c1["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h38_conn1}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, h38_c2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_sam),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H38 Feed B",
+            "credentials": { "access_url": format!("{base_url}/feed/h38_b") }
+        })),
+    )
+    .await;
+    let h38_conn2 = h38_c2["id"].as_str().unwrap().to_string();
+    let (st, _, h38_s2) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h38_conn2}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h38_s2["deduplicated_accounts"], 1);
+    // Disconnect Feed A without purging -> promotes Feed B!
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/connections/{h38_conn1}"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    // Sync promoted Feed B -> MUST keep BOTH the -$10 Corner Bakery purchase AND the -$99 Hardware Store purchase!
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h38_conn2}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h38_txs: Vec<(i64, String)> = {
+        let db = state.lock_db().unwrap();
+        let mut stmt = db
+            .conn()
+            .prepare(
+                "SELECT t.amount_cents, t.raw_name
+                 FROM transactions t
+                 JOIN accounts a ON a.id = t.account_id
+                 WHERE a.connection_id = ?1
+                 ORDER BY t.amount_cents ASC",
+            )
+            .unwrap();
+        stmt.query_map([&h38_conn2], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        h38_txs,
+        vec![
+            (-9900, "HARDWARE STORE".to_string()),
+            (-1000, "CORNER BAKERY".to_string()),
+        ],
+        "H38: promoted feed colliding external_id '123' MUST NOT overwrite original -$10 purchase: {h38_txs:?}"
+    );
+
+    // --- H39: Mixed exact-ID + fuzzy repeated purchases block symmetrically in BOTH orientations ---
+    {
+        let db = state.lock_db().unwrap();
+        db.conn()
+            .execute_batch(&format!(
+                "INSERT INTO connections (id, owner_user_id, connector_kind, display_name, status, config_json, created_at, updated_at)
+                 VALUES ('c-h39-1', '{alex_id}', 'simplefin', 'H39-1', 'healthy', '{{}}', '2025-02-01T00:00:00Z', '2025-02-01T00:00:00Z'),
+                        ('c-h39-2', '{alex_id}', 'simplefin', 'H39-2', 'healthy', '{{}}', '2025-02-02T00:00:00Z', '2025-02-02T00:00:00Z'),
+                        ('c-h39-3', '{alex_id}', 'simplefin', 'H39-3', 'healthy', '{{}}', '2025-02-01T00:00:00Z', '2025-02-01T00:00:00Z'),
+                        ('c-h39-4', '{alex_id}', 'simplefin', 'H39-4', 'healthy', '{{}}', '2025-02-02T00:00:00Z', '2025-02-02T00:00:00Z');
+                 -- Orientation 1: Primary has [id=123, id=456], Duplicate has [id=123]
+                 INSERT INTO accounts (id, connection_id, owner_user_id, visibility, external_id, name, mask, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, provider_name, created_at, updated_at)
+                 VALUES ('a-h39a-p', 'c-h39-1', '{alex_id}', 'shared', 'e-h39a-p', 'H39A Card', '5151', 'Chase', 'credit', 'USD', -1000, 0, 0, 0, 'H39A Card', '2025-02-01T00:00:00Z', '2025-02-01T00:00:00Z'),
+                        ('a-h39a-d', 'c-h39-2', '{alex_id}', 'shared', 'e-h39a-d', 'H39A Card', '5151', 'Chase', 'credit', 'USD', -1000, 0, 0, 0, 'H39A Card', '2025-02-02T00:00:00Z', '2025-02-02T00:00:00Z');
+                 INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, is_pending, is_hidden, is_reviewed, created_at, updated_at)
+                 VALUES ('t-h39a-p1', 'a-h39a-p', '123', 'fp-39a-p1', '2025-02-11', -500, 'USD', 'COFFEE', 'Coffee', 0, 0, 0, '2025-02-11T00:00:00Z', '2025-02-11T00:00:00Z'),
+                        ('t-h39a-p2', 'a-h39a-p', '456', 'fp-39a-p2', '2025-02-11', -500, 'USD', 'COFFEE', 'Coffee', 0, 0, 0, '2025-02-11T00:00:00Z', '2025-02-11T00:00:00Z'),
+                        ('t-h39a-d1', 'a-h39a-d', '123', 'fp-39a-d1', '2025-02-11', -500, 'USD', 'COFFEE', 'Coffee', 0, 0, 0, '2025-02-11T00:00:00Z', '2025-02-11T00:00:00Z');
+                 -- Orientation 2: Primary has [id=123], Duplicate has [id=123, id=456]
+                 INSERT INTO accounts (id, connection_id, owner_user_id, visibility, external_id, name, mask, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, provider_name, created_at, updated_at)
+                 VALUES ('a-h39b-p', 'c-h39-3', '{alex_id}', 'shared', 'e-h39b-p', 'H39B Card', '5252', 'Citi', 'credit', 'USD', -1000, 0, 0, 0, 'H39B Card', '2025-02-01T00:00:00Z', '2025-02-01T00:00:00Z'),
+                        ('a-h39b-d', 'c-h39-4', '{alex_id}', 'shared', 'e-h39b-d', 'H39B Card', '5252', 'Citi', 'credit', 'USD', -1000, 0, 0, 0, 'H39B Card', '2025-02-02T00:00:00Z', '2025-02-02T00:00:00Z');
+                 INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, is_pending, is_hidden, is_reviewed, created_at, updated_at)
+                 VALUES ('t-h39b-p1', 'a-h39b-p', '123', 'fp-39b-p1', '2025-02-11', -500, 'USD', 'COFFEE', 'Coffee', 0, 0, 0, '2025-02-11T00:00:00Z', '2025-02-11T00:00:00Z'),
+                        ('t-h39b-d1', 'a-h39b-d', '123', 'fp-39b-d1', '2025-02-11', -500, 'USD', 'COFFEE', 'Coffee', 0, 0, 0, '2025-02-11T00:00:00Z', '2025-02-11T00:00:00Z'),
+                        ('t-h39b-d2', 'a-h39b-d', '456', 'fp-39b-d2', '2025-02-11', -500, 'USD', 'COFFEE', 'Coffee', 0, 0, 0, '2025-02-11T00:00:00Z', '2025-02-11T00:00:00Z');"
+            ))
+            .unwrap();
+    }
+    let (_, _, h39_dupes) = send_json(&app, Method::GET, "/api/v1/accounts/duplicates", Some(&cookie_admin), None).await;
+    for (p_id, d_id) in [("a-h39a-p", "a-h39a-d"), ("a-h39b-p", "a-h39b-d")] {
+        let sug = h39_dupes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["primary_account_id"] == p_id && d["duplicate_account_id"] == d_id)
+            .expect("H39 duplicate suggestion should exist");
+        assert!(
+            sug["blockers"].to_string().contains("Ambiguous"),
+            "H39: mixed exact+fuzzy repeated purchases must block symmetrically for ({p_id}, {d_id}): {sug}"
+        );
+    }
+
+    // --- H40: Split children ($10 + $20 from one $30 purchase) cannot falsely establish 2-tx auto-dedup ---
+    feeds.lock().unwrap().insert(
+        "h40_a".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h40-a",
+                "name": "Primary Checking",
+                "currency": "USD",
+                "balance": "500.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Wells Fargo", "domain": "wellsfargo.com" },
+                "transactions": [{
+                    "id": "tx-h40-parent",
+                    "posted": 1739145600,
+                    "amount": "-30.00",
+                    "description": "SUPERMARKET"
+                }]
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "h40_b".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h40-b",
+                "name": "Secondary Checking",
+                "currency": "USD",
+                "balance": "1200.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Wells Fargo", "domain": "wellsfargo.com" },
+                "transactions": [
+                    {
+                        "id": "tx-h40-b1",
+                        "posted": 1739145600,
+                        "amount": "-10.00",
+                        "description": "SUPERMARKET"
+                    },
+                    {
+                        "id": "tx-h40-b2",
+                        "posted": 1739145600,
+                        "amount": "-20.00",
+                        "description": "SUPERMARKET"
+                    }
+                ]
+            }]
+        }),
+    );
+    let (_, _, h40_c1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H40 Feed A",
+            "credentials": { "access_url": format!("{base_url}/feed/h40_a") }
+        })),
+    )
+    .await;
+    let h40_conn1 = h40_c1["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h40_conn1}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    // Split the -$30 Supermarket transaction into -$10 and -$20 children
+    let parent_tx_id: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT t.id FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE a.connection_id = ?1",
+            [&h40_conn1],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/transactions/{parent_tx_id}/split"),
+        Some(&cookie_admin),
+        Some(json!({
+            "splits": [
+                { "amount_cents": -1000, "merchant_name": "Supermarket", "tag_ids": [] },
+                { "amount_cents": -2000, "merchant_name": "Supermarket", "tag_ids": [] }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Sync distinct unmasked account B with two genuine -$10 and -$20 purchases -> MUST NOT auto-link!
+    let (_, _, h40_c2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H40 Feed B",
+            "credentials": { "access_url": format!("{base_url}/feed/h40_b") }
+        })),
+    )
+    .await;
+    let h40_conn2 = h40_c2["id"].as_str().unwrap().to_string();
+    let (st, _, h40_s2) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h40_conn2}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        h40_s2["deduplicated_accounts"], 0,
+        "H40: split children must NOT establish automatic account overlap: {h40_s2}"
+    );
+
+    // --- M30: Pre-existing v8 database without `vault_state` upgrades idempotently and supports reset-vault ---
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("hearth_m30.db");
+    let mk = MasterKey::from_bytes([0x66; 32]);
+    {
+        let db = Database::open_file(&db_path, &mk).unwrap();
+        // Simulate an earlier PR build that reached schema_migrations version 8 before vault_state existed
+        db.conn().execute("DROP TABLE vault_state", []).unwrap();
+    }
+    {
+        let db2 = Database::open_file(&db_path, &mk).unwrap();
+        let st2 = AppState::new(db2, &mk, HearthConfig::default(), PathBuf::from("./dist")).unwrap();
+        let app2 = build_router(st2);
+        let (st, hdrs, _) = send_json(
+            &app2,
+            Method::POST,
+            "/api/v1/auth/setup",
+            None,
+            Some(json!({
+                "email": "m30@household.test",
+                "display_name": "M30 Admin",
+                "password": "CorrectHorseBattery1!"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let ck = extract_cookie(&hdrs);
+        let (st, _, res) = send_json(
+            &app2,
+            Method::POST,
+            "/api/v1/privacy/reset-vault",
+            Some(&ck),
+            Some(json!({ "confirm_phrase": "RESET VAULT", "acknowledge_permanent": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "M30: upgraded v8 DB must reset cleanly: {res}");
+    }
+
+    server_handle.abort();
+}

@@ -241,6 +241,14 @@ impl Database {
             )?;
         }
 
+        // Ensure `vault_state` exists unconditionally (including on pre-existing v8 dev DBs).
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vault_state (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );",
+        )?;
+
         Ok(())
     }
 

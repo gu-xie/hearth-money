@@ -214,19 +214,24 @@ impl AppState {
         }
 
         let persisted_gen: u64 = {
+            use rusqlite::OptionalExtension;
             let guard = db
                 .lock()
                 .map_err(|_| anyhow::anyhow!("database lock poisoned during startup"))?;
-            guard
+            match guard
                 .conn()
                 .query_row(
                     "SELECT value FROM vault_state WHERE key = 'vault_generation'",
                     [],
                     |r| r.get::<_, String>(0),
                 )
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0)
+                .optional()?
+            {
+                Some(raw) => raw.parse::<u64>().map_err(|err| {
+                    anyhow::anyhow!("invalid persisted vault_generation '{raw}': {err}")
+                })?,
+                None => 0,
+            }
         };
 
         let decision_provider =

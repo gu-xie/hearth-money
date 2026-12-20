@@ -423,8 +423,14 @@ async fn delete_account(
 
     let now = Utc::now().to_rfc3339();
     // Reset sync cursors on any secondary connections deduplicated into this account
-    // BEFORE ON DELETE CASCADE removes connection_account_links, so those feeds perform
-    // a full lookback/backfill instead of skipping history on their next sync.
+    // BEFORE ON DELETE CASCADE removes connection_account_links, AND reset the account's
+    // own primary connection cursor when deleting a private or linked account so either
+    // sync order performs a full lookback/backfill and retains overlap evidence (M32).
+    let had_linked_secondaries: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM connection_account_links WHERE account_id = ?1 AND action = 'linked')",
+        [&id],
+        |r| r.get(0),
+    )?;
     tx.execute(
         "UPDATE connections
          SET cursor_json = NULL, updated_at = ?1
@@ -434,11 +440,20 @@ async fn delete_account(
          )",
         rusqlite::params![&now, &id],
     )?;
+    if meta.visibility == "private" || had_linked_secondaries {
+        if let Some(ref conn_id) = meta.connection_id {
+            tx.execute(
+                "UPDATE connections SET cursor_json = NULL, updated_at = ?1 WHERE id = ?2",
+                rusqlite::params![&now, conn_id],
+            )?;
+        }
+    }
     // If the deleted account was private, preserve detached `retained_private`
     // privacy markers for BOTH surviving same-owner secondary links AND the account's own
     // primary `(connection_id, external_id)` so syncing either feed later never resurrects
-    // the deleted private account as Shared, while still allowing the same-owner feeds to
-    // re-link cleanly when rematerialized.
+    // the deleted private account as Shared, while preserving any existing explicit
+    // `user_separated_private` user override (M31) and allowing previously linked feeds to
+    // re-link cleanly when rematerialized (M26).
     if meta.visibility == "private" {
         tx.execute(
             "UPDATE connection_account_links
@@ -457,7 +472,11 @@ async fn delete_account(
                  ON CONFLICT(connection_id, external_id) DO UPDATE SET
                     account_id = NULL,
                     action = 'separate',
-                    match_reason = 'retained_private',
+                    match_reason = CASE
+                        WHEN connection_account_links.match_reason = 'user_separated_private'
+                            THEN 'user_separated_private'
+                        ELSE 'retained_private'
+                    END,
                     updated_at = excluded.updated_at",
                 rusqlite::params![
                     conn_id,

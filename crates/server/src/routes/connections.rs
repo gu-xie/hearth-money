@@ -525,16 +525,18 @@ async fn separate_connection_link(
                 "Cannot separate a link to another household member's private account.",
             ));
         }
-        if prev_reason.as_deref() == Some("user_separated_private")
-            && existing.owner_user_id != user.id
-        {
+        let prev_is_private = matches!(
+            prev_reason.as_deref(),
+            Some("user_separated_private") | Some("retained_private")
+        );
+        if prev_is_private && existing.owner_user_id != user.id {
             return Err(ApiError::forbidden(
                 "Cannot modify another household member's private link.",
             ));
         }
         let next_reason = if target_vis.as_deref() == Some("private")
             || mat_vis.as_deref() == Some("private")
-            || prev_reason.as_deref() == Some("user_separated_private")
+            || prev_is_private
         {
             "user_separated_private"
         } else {
@@ -729,6 +731,14 @@ async fn delete_connection(
 
         let now = Utc::now().to_rfc3339();
         for (acct_id, visibility, owner_user_id) in accts {
+            // H38: Clear old provider-scoped transaction external_ids whenever an account leaves
+            // this connection (via promotion or detachment) so a promoted or later-reattached
+            // feed can never match unrelated historical purchases by colliding external_id.
+            tx.execute(
+                "UPDATE transactions SET external_id = NULL, updated_at = ?1
+                 WHERE account_id = ?2 AND external_id IS NOT NULL",
+                rusqlite::params![&now, &acct_id],
+            )?;
             let secondary: Option<(String, String)> = tx
                 .query_row(
                     "SELECT l.connection_id, l.external_id
@@ -1217,14 +1227,16 @@ fn count_overlapping_transactions(
     if incoming_txs.is_empty() {
         return 0;
     }
+    // H40: Match only original bank root transactions (exclude split children so one
+    // split purchase can never supply multiple independent overlaps) and enforce currency.
     let Ok(mut stmt) = conn.prepare(
-        "SELECT id, posted_date, amount_cents, merchant_name, raw_name
+        "SELECT id, posted_date, amount_cents, merchant_name, raw_name, currency
          FROM transactions
-         WHERE account_id = ?1 AND is_hidden = 0",
+         WHERE account_id = ?1 AND parent_transaction_id IS NULL",
     ) else {
         return 0;
     };
-    let existing: Vec<(String, String, i64, String, String)> = match stmt.query_map(
+    let existing: Vec<(String, String, i64, String, String, String)> = match stmt.query_map(
         [candidate_id],
         |r| {
             Ok((
@@ -1233,6 +1245,7 @@ fn count_overlapping_transactions(
                 r.get::<_, i64>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
             ))
         },
     ) {
@@ -1242,8 +1255,9 @@ fn count_overlapping_transactions(
     let mut used_ids: HashSet<String> = HashSet::new();
     let mut matches = 0usize;
     for inc in incoming_txs {
-        if let Some((ex_id, _, _, _, _)) = existing.iter().find(|(ex_id, date, amt, merch, raw)| {
+        if let Some((ex_id, _, _, _, _, _)) = existing.iter().find(|(ex_id, date, amt, merch, raw, curr)| {
             !used_ids.contains(ex_id)
+                && curr.eq_ignore_ascii_case(&inc.currency)
                 && date == &inc.posted_date
                 && *amt == inc.amount_cents
                 && merchant_similarity(merch, &inc.merchant_name)
@@ -1309,11 +1323,10 @@ fn find_cross_connection_duplicate(
     let inc_label = normalize_account_label(&acct.name);
     let inc_type = acct.account_type.as_str();
 
-    let mut matched: Vec<(DedupCandidate, &'static str)> = Vec::new();
+    let mut unclaimed_matches: Vec<(DedupCandidate, &'static str)> = Vec::new();
+    let mut any_matched_private = false;
+    let mut total_matches = 0usize;
     for cand in candidates {
-        if claimed_targets.contains(&cand.id) {
-            continue;
-        }
         if private_only && (cand.visibility != "private" || cand.owner_user_id != record.owner_user_id) {
             continue;
         }
@@ -1358,21 +1371,26 @@ fn find_cross_connection_duplicate(
         };
 
         if let Some(r) = reason {
-            matched.push((cand, r));
+            total_matches += 1;
+            if cand.visibility == "private" && cand.owner_user_id == record.owner_user_id {
+                any_matched_private = true;
+            }
+            if !claimed_targets.contains(&cand.id) {
+                unclaimed_matches.push((cand, r));
+            }
         }
     }
 
-    // Require an unambiguous unique match so two distinct accounts at the same bank
-    // can never be mistakenly merged. Preserve whether any candidate is a same-owner
-    // private account so ambiguous matches never materialize as Shared (H30).
-    if matched.len() == 1 {
-        let (cand, reason) = matched.into_iter().next().unwrap();
+    // Require an unambiguous unique match across ALL matching targets (claimed or unclaimed)
+    // so previously claimed private accounts (e.g. provider replaced external_id or emitted
+    // a second matching external_id) still constrain fallback visibility to Private (H30/H36).
+    if total_matches == 1 && unclaimed_matches.len() == 1 {
+        let (cand, reason) = unclaimed_matches.into_iter().next().unwrap();
         Ok(DedupLookupResult::Unique(Box::new(cand), reason))
-    } else if matched.len() > 1 {
-        let any_private = matched
-            .iter()
-            .any(|(c, _)| c.visibility == "private" && c.owner_user_id == record.owner_user_id);
-        Ok(DedupLookupResult::Ambiguous { any_private })
+    } else if total_matches > 0 {
+        Ok(DedupLookupResult::Ambiguous {
+            any_private: any_matched_private,
+        })
     } else {
         Ok(DedupLookupResult::None)
     }
@@ -1883,6 +1901,13 @@ async fn run_connection_sync(
                                     continue;
                                 } else {
                                     // Disconnected bank account with no active feed: re-attach directly!
+                                    // H38: Clear any stale external_ids from the previous disconnected feed
+                                    // before reconciling incoming rows from this new connection.
+                                    conn.execute(
+                                        "UPDATE transactions SET external_id = NULL, updated_at = ?1
+                                         WHERE account_id = ?2 AND external_id IS NOT NULL",
+                                        rusqlite::params![now_str, &cand.id],
+                                    )?;
                                     conn.execute(
                                         "UPDATE accounts
                                          SET connection_id = ?1, external_id = ?2,
@@ -2422,52 +2447,44 @@ fn plan_duplicate_merge(
         .filter(|d| d.parent_transaction_id.is_none())
         .collect();
 
-    // Bidirectional, order-independent candidate matching (H31 + H32):
-    // 1. Treat external IDs as provider-scoped: equal external_id / fingerprint only qualifies as
-    //    an exact match when currency, posted_date, AND amount_cents all agree. Conflicting
-    //    external IDs remain unmatched and fail the M23a/H31 external-ID collision check (409).
-    // 2. Build the full candidate graph across ALL root transactions BEFORE consuming any match
-    //    so both 1-to-2 and 2-to-1 repeated same-day purchases are flagged symmetrically (H32).
+    // Complete bidirectional, order-independent candidate matching (H31 + H32 + H39):
+    // 1. Treat external IDs as provider-scoped: equal external_id / fingerprint only qualifies
+    //    when currency, posted_date, AND amount_cents all agree. Conflicting external IDs remain
+    //    unmatched and fail the M23a/H31 external-ID collision check (409).
+    // 2. Build the COMPLETE plausible candidate graph across ALL root transactions (both exact
+    //    and fuzzy candidates together, never short-circuiting on exact_id alone) so mixed exact
+    //    and fuzzy repeated same-day purchases are always flagged symmetrically in both
+    //    orientations (H32 + H39).
     let mut dup_candidates: HashMap<&str, Vec<(&MergeTxRow, bool)>> = HashMap::new();
     let mut prim_candidates: HashMap<&str, Vec<&str>> = HashMap::new();
 
     for d in &dup_roots {
-        let exact_cands: Vec<&MergeTxRow> = prim_roots
+        let edges: Vec<(&MergeTxRow, bool)> = prim_roots
             .iter()
             .copied()
-            .filter(|p| {
-                p.currency.eq_ignore_ascii_case(&d.currency)
-                    && p.posted_date == d.posted_date
-                    && p.amount_cents == d.amount_cents
-                    && (p.fingerprint == d.fingerprint
-                        || (p.external_id.is_some() && p.external_id == d.external_id))
+            .filter_map(|p| {
+                if !p.currency.eq_ignore_ascii_case(&d.currency)
+                    || p.posted_date != d.posted_date
+                    || p.amount_cents != d.amount_cents
+                {
+                    return None;
+                }
+                let exact_id = p.fingerprint == d.fingerprint
+                    || (p.external_id.is_some() && p.external_id == d.external_id);
+                let sim = merchant_similarity(&p.merchant_name, &d.merchant_name)
+                    .max(merchant_similarity(&p.raw_name, &d.raw_name))
+                    .max(merchant_similarity(&p.merchant_name, &d.raw_name))
+                    .max(merchant_similarity(&p.raw_name, &d.merchant_name));
+                if !exact_id && sim < 0.70 {
+                    return None;
+                }
+                let exact_name_eq =
+                    p.merchant_name.trim().eq_ignore_ascii_case(d.merchant_name.trim())
+                        && p.raw_name.trim().eq_ignore_ascii_case(d.raw_name.trim());
+                let is_weak_fuzzy = !exact_id && !exact_name_eq;
+                Some((p, is_weak_fuzzy))
             })
             .collect();
-
-        let edges: Vec<(&MergeTxRow, bool)> = if !exact_cands.is_empty() {
-            exact_cands.into_iter().map(|p| (p, false)).collect()
-        } else {
-            prim_roots
-                .iter()
-                .copied()
-                .filter(|p| {
-                    p.currency.eq_ignore_ascii_case(&d.currency)
-                        && p.posted_date == d.posted_date
-                        && p.amount_cents == d.amount_cents
-                        && merchant_similarity(&p.merchant_name, &d.merchant_name)
-                            .max(merchant_similarity(&p.raw_name, &d.raw_name))
-                            .max(merchant_similarity(&p.merchant_name, &d.raw_name))
-                            .max(merchant_similarity(&p.raw_name, &d.merchant_name))
-                            >= 0.70
-                })
-                .map(|p| {
-                    let exact_name_eq =
-                        p.merchant_name.trim().eq_ignore_ascii_case(d.merchant_name.trim())
-                            && p.raw_name.trim().eq_ignore_ascii_case(d.raw_name.trim());
-                    (p, !exact_name_eq)
-                })
-                .collect()
-        };
 
         for (p, _) in &edges {
             prim_candidates
@@ -3065,7 +3082,7 @@ async fn merge_duplicate_account(
                      UNION ALL
                      SELECT t.id FROM transactions t JOIN tree ON t.parent_transaction_id = tree.id
                  )
-                 UPDATE transactions SET account_id = ?1, updated_at = ?2
+                 UPDATE transactions SET account_id = ?1, external_id = NULL, updated_at = ?2
                  WHERE id IN (SELECT id FROM tree)",
                 rusqlite::params![&primary_id, &now, root_id],
             )?;
