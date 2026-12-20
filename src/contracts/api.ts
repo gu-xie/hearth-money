@@ -22,12 +22,15 @@ import type {
   CheckAiProviderInput,
   CloudVaultInfo,
   Connection,
+  ConnectionAccountLinkInfo,
+  ConnectionPurgePreview,
   ConnectionWithSyncResponse,
   ConnectorHealth,
   ConnectorKind,
   CreateTransactionInput,
   DecisionRequest,
   DecisionResponse,
+  DeleteConnectionResult,
   DraftRuleResponse,
   HouseholdInvite,
   HouseholdInvitesResponse,
@@ -43,6 +46,7 @@ import type {
   PlaidLinkTokenResponse,
   PrivacyScope,
   RecurringSeries,
+  ResetVaultResult,
   Rule,
   RuleDryRunResult,
   SandboxClearSummary,
@@ -58,6 +62,7 @@ import type {
   TriggerVaultUpdateResponse,
   UpdateAiConfig,
   User,
+  VaultResetSummary,
   UserRole,
   VaultListResponse,
   VaultPlaidConfig,
@@ -346,7 +351,9 @@ export const api = {
 
   updateAccount: (
     id: string,
-    patch: Partial<Pick<Account, "name" | "visibility" | "is_hidden" | "current_balance_cents">>,
+    patch: Partial<Pick<Account, "name" | "visibility" | "is_hidden" | "current_balance_cents">> & {
+      reset_name?: boolean;
+    },
   ): Promise<Account> =>
     withFallback(
       () => fetchJson<Account>(`/accounts/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
@@ -492,12 +499,39 @@ export const api = {
       () => demoApi.checkConnectionHealth(id),
     ),
 
-  deleteConnection: (id: string): Promise<void> =>
+  getConnectionPurgePreview: (id: string): Promise<ConnectionPurgePreview> =>
     withFallback(
-      async () => {
-        await fetchJson(`/connections/${id}`, { method: "DELETE" });
-      },
-      () => demoApi.deleteConnection(id),
+      () => fetchJson<ConnectionPurgePreview>(`/connections/${id}/purge-preview`),
+      () => demoApi.getConnectionPurgePreview(id),
+    ),
+
+  getConnectionLinks: (id: string): Promise<ConnectionAccountLinkInfo[]> =>
+    withFallback(
+      () => fetchJson<ConnectionAccountLinkInfo[]>(`/connections/${id}/links`),
+      () => demoApi.getConnectionLinks(id),
+    ),
+
+  separateConnectionLink: (
+    id: string,
+    external_id: string,
+  ): Promise<{ separated: boolean; connection_id: string; external_id: string }> =>
+    withFallback(
+      () =>
+        fetchJson<{ separated: boolean; connection_id: string; external_id: string }>(
+          `/connections/${id}/links/separate`,
+          { method: "POST", body: JSON.stringify({ external_id }) },
+        ),
+      () => demoApi.separateConnectionLink(id, external_id),
+    ),
+
+  deleteConnection: (id: string, opts?: { purge?: boolean }): Promise<DeleteConnectionResult> =>
+    withFallback(
+      () =>
+        fetchJson<DeleteConnectionResult>(
+          `/connections/${id}${opts?.purge ? "?purge=true" : ""}`,
+          { method: "DELETE" },
+        ),
+      () => demoApi.deleteConnection(id, opts),
     ),
 
   getSyncSettings: (): Promise<SyncSettings> =>
@@ -787,6 +821,26 @@ export const api = {
     withFallback(
       () => fetchJson<{ local_only_mode: boolean }>("/privacy/local-only", { method: "PATCH", body: JSON.stringify({ local_only_mode: enabled }) }),
       () => demoApi.setLocalOnlyMode(enabled),
+    ),
+
+  getVaultSummary: (): Promise<VaultResetSummary> =>
+    withFallback(
+      () => fetchJson<VaultResetSummary>("/privacy/vault-summary"),
+      () => demoApi.getVaultSummary(),
+    ),
+
+  resetVault: (payload: {
+    confirm_phrase: string;
+    acknowledge_permanent: boolean;
+    clear_ai_keys?: boolean;
+  }): Promise<ResetVaultResult> =>
+    withFallback(
+      () =>
+        fetchJson<ResetVaultResult>("/privacy/reset-vault", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }),
+      () => demoApi.resetVault(payload),
     ),
 
   getMonarchOptions: (): Promise<MonarchOptions> =>

@@ -1456,10 +1456,45 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
                 {success.sync
                   ? success.providerLabel === "Local File Import"
                     ? ` · +${success.sync.added} new ${success.sync.added === 1 ? "transaction" : "transactions"}`
-                    : ` · ${success.sync.updated_accounts} ${success.sync.updated_accounts === 1 ? "account" : "accounts"} · +${success.sync.added} new ${success.sync.added === 1 ? "transaction" : "transactions"}`
+                    : ` · ${success.sync.updated_accounts} ${success.sync.updated_accounts === 1 ? "account" : "accounts"} · +${success.sync.added} new ${success.sync.added === 1 ? "transaction" : "transactions"}${
+                        success.sync.deduplicated_accounts
+                          ? ` · ${success.sync.deduplicated_accounts} joint ${success.sync.deduplicated_accounts === 1 ? "account" : "accounts"} deduplicated`
+                          : ""
+                      }`
                   : ""}
               </div>
             </div>
+            {(success.sync?.deduplicated_accounts ?? 0) > 0 && (
+              <div
+                style={{
+                  width: "100%",
+                  textAlign: "left",
+                  padding: "10px 12px",
+                  borderRadius: "var(--radius-md)",
+                  border: "1px solid var(--border-subtle)",
+                  background: "var(--bg-well)",
+                  fontSize: 12,
+                }}
+                data-testid="dedup-sync-summary"
+              >
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                  Automatically deduplicated {success.sync!.deduplicated_accounts} joint{" "}
+                  {success.sync!.deduplicated_accounts === 1 ? "account" : "accounts"}
+                </div>
+                <div style={{ color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                  Already synced through another household feed — skipped duplicate balances and transactions:
+                </div>
+                {success.sync?.deduplicated_details?.length ? (
+                  <ul style={{ margin: "6px 0 0 16px", padding: 0, color: "var(--text-primary)" }}>
+                    {success.sync.deduplicated_details.map((d) => (
+                      <li key={d.external_id} style={{ marginBottom: 2 }}>
+                        {d.source_name} → <strong>{d.linked_account_name}</strong>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            )}
             {success.syncError && (
               <div className="auth-alert" style={{ width: "100%", textAlign: "left" }}>
                 Connection saved, but initial sync reported: {success.syncError}

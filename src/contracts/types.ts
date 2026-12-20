@@ -97,6 +97,8 @@ export interface Account {
   available_balance_cents: number | null;
   is_manual: boolean;
   is_hidden: boolean;
+  is_name_custom?: boolean;
+  provider_name?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -596,15 +598,77 @@ export interface ImportCommitResponse {
   created_categories: string[];
 }
 
+export interface DeduplicatedAccountInfo {
+  external_id: string;
+  source_name: string;
+  linked_account_id: string;
+  linked_account_name: string;
+  match_reason: string;
+}
+
 export interface SyncResult {
   added: number;
   promoted_pending: number;
   updated_accounts: number;
+  deduplicated_accounts?: number;
+  deduplicated_details?: DeduplicatedAccountInfo[];
   connection_id?: string;
   synced_connections?: number;
   failed?: number;
   skipped_local_only?: boolean;
   warnings?: string[];
+}
+
+export interface ConnectionAccountLinkInfo {
+  connection_id: string;
+  external_id: string;
+  action: "linked" | "separate" | "ignored" | string;
+  match_reason: string | null;
+  source_name: string | null;
+  source_institution: string | null;
+  source_mask: string | null;
+  account_id: string | null;
+  linked_account_name: string | null;
+  linked_account_institution: string | null;
+  linked_account_mask: string | null;
+  updated_at: string;
+}
+
+export interface ConnectionPurgePreview {
+  connection_id: string;
+  display_name: string;
+  account_count: number;
+  transaction_count: number;
+  balance_count: number;
+  linked_joint_account_count: number;
+  accounts: { id: string; name: string; transaction_count: number }[];
+}
+
+export interface DeleteConnectionResult {
+  deleted: boolean;
+  purged: boolean;
+  id: string;
+  purged_accounts: number;
+  purged_transactions: number;
+  purged_balances: number;
+}
+
+export interface VaultResetSummary {
+  accounts: number;
+  transactions: number;
+  connections: number;
+  rules: number;
+  monarch_imports: number;
+  saved_reports: number;
+}
+
+export interface ResetVaultResult {
+  reset: boolean;
+  wiped_accounts: number;
+  wiped_transactions: number;
+  wiped_connections: number;
+  wiped_imports: number;
+  cleared_ai_keys: boolean;
 }
 
 export interface SyncSettings {

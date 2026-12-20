@@ -1721,7 +1721,7 @@ async fn assert_provenance_upgrade_from(through_version: i64) {
         .conn()
         .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
 
     let backfilled: Vec<String> = db
         .conn()

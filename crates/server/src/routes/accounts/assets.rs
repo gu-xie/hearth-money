@@ -97,7 +97,8 @@ fn load(conn: &Connection, id: &str, user_id: &str) -> ApiResult<Account> {
     conn.query_row(
         "SELECT id, connection_id, owner_user_id, visibility, external_id, name, mask,
                 institution_name, account_type, account_subtype, currency,
-                current_balance_cents, available_balance_cents, is_manual, is_hidden, created_at, updated_at
+                current_balance_cents, available_balance_cents, is_manual, is_hidden,
+                created_at, updated_at, is_name_custom, provider_name
          FROM accounts WHERE id=?1 AND (owner_user_id=?2 OR visibility='shared')
            AND account_type='other' AND is_manual=1 AND connection_id IS NULL AND currency='USD'",
         params![id,user_id], row_to_account).optional()?

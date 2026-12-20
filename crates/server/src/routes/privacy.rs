@@ -3,8 +3,9 @@
 
 use crate::auth::AuthUser;
 use crate::db_helpers::{
-    load_all_categories, load_all_rules, load_visible_transactions, require_admin,
-    row_to_account, row_to_recurring, row_to_tag,
+    load_all_categories, load_all_rules, load_visible_transactions,
+    load_visible_transactions_including_hidden_accounts, require_admin, row_to_account,
+    row_to_recurring, row_to_tag, seed_default_categories_if_empty,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -13,7 +14,7 @@ use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
-use axum::routing::{get, patch};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use hearth_core::privacy::{NetworkLogFilter, NetworkLogger};
@@ -27,6 +28,8 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/privacy/network-log", get(list_network_log))
         .route("/privacy/local-only", patch(set_local_only_mode))
+        .route("/privacy/vault-summary", get(get_vault_summary))
+        .route("/privacy/reset-vault", post(reset_vault))
         .route("/export/json", get(export_json))
         .route("/export/csv", get(export_csv))
         .route("/events", get(sse_events))
@@ -90,6 +93,144 @@ async fn set_local_only_mode(
     }))
 }
 
+#[derive(Debug, Serialize)]
+struct VaultSummaryResponse {
+    accounts: i64,
+    transactions: i64,
+    connections: i64,
+    rules: i64,
+    monarch_imports: i64,
+    saved_reports: i64,
+}
+
+async fn get_vault_summary(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> ApiResult<Json<VaultSummaryResponse>> {
+    require_admin(&user)?;
+    let db = state.lock_db()?;
+    let conn = db.conn();
+    let count = |table: &str| -> ApiResult<i64> {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        Ok(conn.query_row(&sql, [], |r| r.get(0))?)
+    };
+    Ok(Json(VaultSummaryResponse {
+        accounts: count("accounts")?,
+        transactions: count("transactions")?,
+        connections: count("connections")?,
+        rules: count("rules")?,
+        monarch_imports: count("monarch_imports")?,
+        saved_reports: count("saved_reports")?,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct ResetVaultRequest {
+    confirm_phrase: String,
+    acknowledge_permanent: bool,
+    #[serde(default)]
+    clear_ai_keys: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ResetVaultResponse {
+    reset: bool,
+    wiped_accounts: i64,
+    wiped_transactions: i64,
+    wiped_connections: i64,
+    wiped_imports: i64,
+    cleared_ai_keys: bool,
+}
+
+async fn reset_vault(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(req): Json<ResetVaultRequest>,
+) -> ApiResult<Json<ResetVaultResponse>> {
+    require_admin(&user)?;
+    if !req.acknowledge_permanent || req.confirm_phrase.trim() != "RESET VAULT" {
+        return Err(ApiError::bad_request(
+            "Explicit confirmation required: set acknowledge_permanent=true and confirm_phrase=\"RESET VAULT\".",
+        ));
+    }
+
+    let (wiped_accounts, wiped_transactions, wiped_connections, wiped_imports) = {
+        let mut db = state.lock_db()?;
+        let tx = db.conn_mut().transaction()?;
+        let count_in = |table: &str| -> ApiResult<i64> {
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            Ok(tx.query_row(&sql, [], |r| r.get(0))?)
+        };
+        let accts = count_in("accounts")?;
+        let txs = count_in("transactions")?;
+        let conns = count_in("connections")?;
+        let imports = count_in("monarch_imports")?;
+
+        tx.execute_batch(
+            "DELETE FROM monarch_statement_merchants;
+             DELETE FROM monarch_import_changes;
+             DELETE FROM monarch_import_files;
+             DELETE FROM monarch_imports;
+             DELETE FROM monarch_pending_history;
+             DELETE FROM monarch_manual_accounts;
+             DELETE FROM monarch_transaction_links;
+             DELETE FROM monarch_account_links;
+             DELETE FROM asset_links;
+             DELETE FROM connection_account_links;
+             DELETE FROM transaction_tags;
+             UPDATE transactions SET transfer_pair_id = NULL, parent_transaction_id = NULL;
+             DELETE FROM transactions;
+             DELETE FROM account_balances;
+             DELETE FROM accounts;
+             DELETE FROM connections;
+             DELETE FROM recurring_series;
+             DELETE FROM rules;
+             DELETE FROM category_baselines;
+             DELETE FROM saved_reports;
+             DELETE FROM tags;
+             DELETE FROM op_log;
+             DELETE FROM network_log;
+             DELETE FROM categories;
+             INSERT INTO transactions_fts(transactions_fts) VALUES('rebuild');",
+        )?;
+        seed_default_categories_if_empty(&tx)?;
+        tx.commit()?;
+        (accts, txs, conns, imports)
+    };
+
+    // Purge all bank connector secrets (and optionally AI provider keys).
+    for key in state.vault.list_keys()? {
+        if key.starts_with("connector.") || (req.clear_ai_keys && key.starts_with("ai.")) {
+            let _ = state.vault.delete(&key);
+        }
+    }
+    if req.clear_ai_keys {
+        if let Ok(mut cfg) = state.config.write() {
+            cfg.ai = hearth_core::config::AiConfig::default();
+        }
+        let _ = state.rebuild_ai_providers();
+    }
+
+    state.emit_event(
+        "vault_reset",
+        serde_json::json!({
+            "wiped_accounts": wiped_accounts,
+            "wiped_transactions": wiped_transactions,
+            "wiped_connections": wiped_connections,
+            "wiped_imports": wiped_imports,
+        }),
+    );
+
+    Ok(Json(ResetVaultResponse {
+        reset: true,
+        wiped_accounts,
+        wiped_transactions,
+        wiped_connections,
+        wiped_imports,
+        cleared_ai_keys: req.clear_ai_keys,
+    }))
+}
+
 async fn export_json(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
@@ -102,7 +243,7 @@ async fn export_json(
             "SELECT id, connection_id, owner_user_id, visibility, external_id, name, mask,
                     institution_name, account_type, account_subtype, currency,
                     current_balance_cents, available_balance_cents, is_manual, is_hidden,
-                    created_at, updated_at
+                    created_at, updated_at, is_name_custom, provider_name
              FROM accounts
              WHERE visibility = 'shared' OR owner_user_id = ?1",
         )?;
@@ -115,7 +256,7 @@ async fn export_json(
         let tags = tag_stmt
             .query_map([], row_to_tag)?
             .collect::<Result<Vec<_>, _>>()?;
-        let transactions = load_visible_transactions(conn, &user.id)?;
+        let transactions = load_visible_transactions_including_hidden_accounts(conn, &user.id)?;
         let rules = load_all_rules(conn)?;
         let mut rec_stmt = conn.prepare(
             "SELECT r.id, r.merchant_name, r.category_id, r.account_id, r.cadence,

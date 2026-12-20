@@ -479,6 +479,8 @@ impl Plan {
                         available_balance_cents: None,
                         is_manual: true,
                         is_hidden: false,
+                        is_name_custom: false,
+                        provider_name: None,
                         created_at: now.clone(),
                         updated_at: now,
                     })

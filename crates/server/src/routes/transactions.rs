@@ -312,12 +312,18 @@ async fn list_transactions(
         params.push(i64::from(pending).into());
     }
 
+    let explicit_account_scope = q.account_id.as_deref().is_some_and(|s| !s.is_empty())
+        || !parsed.account_filters.is_empty();
     if let Some(hidden) = parsed.is_hidden {
         sql.push_str(" AND t.is_hidden = ?");
         params.push(i64::from(hidden).into());
     } else {
-        // By default, exclude split-parent hidden rows unless explicitly searching `is:hidden`.
+        // By default, exclude split-parent hidden rows and transactions from hidden accounts
+        // unless explicitly searching `is:hidden` or scoping to a specific account.
         sql.push_str(" AND t.is_hidden = 0");
+        if !explicit_account_scope {
+            sql.push_str(" AND a.is_hidden = 0");
+        }
     }
 
     if let Some(xfer) = parsed.is_transfer {

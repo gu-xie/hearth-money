@@ -8,6 +8,8 @@ import type {
   AccountType,
   AccountVisibility,
   Connection,
+  ConnectionAccountLinkInfo,
+  ConnectionPurgePreview,
   SyncSettings,
 } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
@@ -126,13 +128,25 @@ export const AccountsPage: React.FC = () => {
   const [savingAcct, setSavingAcct] = useState(false);
   const [acctModalError, setAcctModalError] = useState<string | null>(null);
 
-  // Inline balance editing & delete confirmations
+  // Inline name & balance editing + delete/purge confirmations
+  const [editingNameId, setEditingNameId] = useState<string | null>(null);
+  const [editingNameVal, setEditingNameVal] = useState("");
+  const [savingName, setSavingName] = useState(false);
   const [editingBalanceId, setEditingBalanceId] = useState<string | null>(null);
   const [editingBalanceVal, setEditingBalanceVal] = useState("");
   const [savingBalance, setSavingBalance] = useState(false);
   const [confirmDeleteAcctId, setConfirmDeleteAcctId] = useState<string | null>(null);
-  const [confirmDeleteConnId, setConfirmDeleteConnId] = useState<string | null>(null);
   const [busyConnId, setBusyConnId] = useState<string | null>(null);
+  const [connLinks, setConnLinks] = useState<Record<string, ConnectionAccountLinkInfo[]>>({});
+  const [expandedLinksConnId, setExpandedLinksConnId] = useState<string | null>(null);
+
+  // Remove / Purge Bank Feed modal state
+  const [removeConnTarget, setRemoveConnTarget] = useState<Connection | null>(null);
+  const [purgePreview, setPurgePreview] = useState<ConnectionPurgePreview | null>(null);
+  const [loadingPurgePreview, setLoadingPurgePreview] = useState(false);
+  const [removeMode, setRemoveMode] = useState<"disconnect" | "purge">("disconnect");
+  const [purgeAck, setPurgeAck] = useState(false);
+  const [removingConn, setRemovingConn] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -156,6 +170,25 @@ export const AccountsPage: React.FC = () => {
           setConnections(conns);
           if (settings && typeof settings.enabled === "boolean") {
             setSyncSettings(settings);
+          }
+          // Load deduplicated joint-account links for remote connections in the background.
+          const remoteConns = conns.filter((c) => c.connector_kind !== "manual" && c.connector_kind !== "import");
+          if (remoteConns.length > 0) {
+            const linkEntries = await Promise.all(
+              remoteConns.map(async (c) => {
+                const links = await api.getConnectionLinks(c.id).catch(() => []);
+                return [c.id, Array.isArray(links) ? links : []] as const;
+              }),
+            );
+            if (!cancelled) {
+              const nextLinks: Record<string, ConnectionAccountLinkInfo[]> = {};
+              for (const [cid, list] of linkEntries) {
+                nextLinks[cid] = list;
+              }
+              setConnLinks(nextLinks);
+            }
+          } else if (!cancelled) {
+            setConnLinks({});
           }
         }
       } catch (err) {
@@ -341,9 +374,62 @@ export const AccountsPage: React.FC = () => {
     }
   };
 
+  const startNameEdit = (acct: Account) => {
+    setEditingNameId(acct.id);
+    setEditingNameVal(acct.name);
+    setEditingBalanceId(null);
+    setConfirmDeleteAcctId(null);
+  };
+
+  const saveNameEdit = async (acct: Account) => {
+    if (savingName) return;
+    const cleaned = editingNameVal.trim();
+    if (!cleaned) {
+      pushToast("Account name cannot be empty");
+      return;
+    }
+    if (cleaned === acct.name) {
+      setEditingNameId(null);
+      return;
+    }
+    setSavingName(true);
+    try {
+      const updated = await api.updateAccount(acct.id, { name: cleaned });
+      bumpDomainEpoch("accounts");
+      setAccounts((prev) => prev.map((a) => (a.id === acct.id ? updated : a)));
+      invalidateCache(["accounts", "transactions"]);
+      setEditingNameId(null);
+      triggerRefresh();
+      pushToast(`Renamed account to ${updated.name}`);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Failed to rename account");
+    } finally {
+      setSavingName(false);
+    }
+  };
+
+  const resetAccountName = async (acct: Account) => {
+    if (savingName) return;
+    setSavingName(true);
+    try {
+      const updated = await api.updateAccount(acct.id, { reset_name: true });
+      bumpDomainEpoch("accounts");
+      setAccounts((prev) => prev.map((a) => (a.id === acct.id ? updated : a)));
+      invalidateCache(["accounts", "transactions"]);
+      setEditingNameId(null);
+      triggerRefresh();
+      pushToast(`Restored bank name: ${updated.name}`);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Failed to restore bank name");
+    } finally {
+      setSavingName(false);
+    }
+  };
+
   const startBalanceEdit = (acct: Account) => {
     setEditingBalanceId(acct.id);
     setEditingBalanceVal((acct.current_balance_cents / 100).toFixed(2));
+    setEditingNameId(null);
     setConfirmDeleteAcctId(null);
   };
 
@@ -395,13 +481,38 @@ export const AccountsPage: React.FC = () => {
     try {
       const res = await api.syncConnection(conn.id);
       triggerRefresh();
+      const dedupText = res.deduplicated_accounts
+        ? `, ${res.deduplicated_accounts} joint deduplicated`
+        : "";
       const warningText = res.warnings?.length ? ` · Warning: ${res.warnings.join("; ")}` : "";
       pushToast(
-        `Synced ${conn.display_name}: +${res.added} new, ${res.updated_accounts} updated${warningText}`,
+        `Synced ${conn.display_name}: +${res.added} new, ${res.updated_accounts} updated${dedupText}${warningText}`,
       );
     } catch (err) {
       triggerRefresh();
       pushToast(err instanceof Error ? err.message : `Failed to sync ${conn.display_name}`);
+    } finally {
+      setBusyConnId(null);
+    }
+  };
+
+  const handleSeparateLink = async (conn: Connection, link: ConnectionAccountLinkInfo) => {
+    setBusyConnId(conn.id);
+    try {
+      await api.separateConnectionLink(conn.id, link.external_id);
+      setConnLinks((prev) => ({
+        ...prev,
+        [conn.id]: (prev[conn.id] ?? []).map((item) =>
+          item.external_id === link.external_id
+            ? { ...item, action: "separate", account_id: null, linked_account_name: null }
+            : item,
+        ),
+      }));
+      pushToast(
+        `${link.source_name ?? "Account"} will sync as a separate account on the next sync.`,
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Failed to separate linked account");
     } finally {
       setBusyConnId(null);
     }
@@ -422,16 +533,54 @@ export const AccountsPage: React.FC = () => {
     }
   };
 
-  const handleDeleteConnection = async (conn: Connection) => {
-    setBusyConnId(conn.id);
+  useEffect(() => {
+    if (!removeConnTarget) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !removingConn) {
+        setRemoveConnTarget(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [removeConnTarget, removingConn]);
+
+  const openRemoveConnectionModal = (conn: Connection) => {
+    setRemoveConnTarget(conn);
+    setRemoveMode("disconnect");
+    setPurgeAck(false);
+    setPurgePreview(null);
+    setLoadingPurgePreview(true);
+    api
+      .getConnectionPurgePreview(conn.id)
+      .then((preview) => setPurgePreview(preview))
+      .catch(() => setPurgePreview(null))
+      .finally(() => setLoadingPurgePreview(false));
+  };
+
+  const confirmRemoveConnection = async () => {
+    if (!removeConnTarget || removingConn) return;
+    const purge = removeMode === "purge";
+    if (purge && !purgeAck) return;
+    setRemovingConn(true);
+    setBusyConnId(removeConnTarget.id);
     try {
-      await api.deleteConnection(conn.id);
-      setConfirmDeleteConnId(null);
+      const res = await api.deleteConnection(removeConnTarget.id, { purge });
+      invalidateCache(["net-worth:", "accounts", "connections", "cash-flow:", "spend-pulse:", "transactions"]);
+      const name = removeConnTarget.display_name;
+      setRemoveConnTarget(null);
+      setPurgePreview(null);
       triggerRefresh();
-      pushToast(`Removed connection ${conn.display_name}`);
+      if (res.purged) {
+        pushToast(
+          `Removed ${name} and purged ${res.purged_accounts} account${res.purged_accounts === 1 ? "" : "s"} and ${res.purged_transactions} transaction${res.purged_transactions === 1 ? "" : "s"}`,
+        );
+      } else {
+        pushToast(`Disconnected ${name} (accounts & history preserved)`);
+      }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to remove connection");
     } finally {
+      setRemovingConn(false);
       setBusyConnId(null);
     }
   };
@@ -624,6 +773,7 @@ export const AccountsPage: React.FC = () => {
             <tbody>
               {items.map((a) => {
                 const isEditing = editingBalanceId === a.id;
+                const isEditingName = editingNameId === a.id;
                 const isConfirmDelete = confirmDeleteAcctId === a.id;
                 return (
                   <tr key={a.id} style={{ opacity: a.is_hidden ? 0.58 : 1 }}>
@@ -631,33 +781,94 @@ export const AccountsPage: React.FC = () => {
                       <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
                         <AccountTypeTile accountType={a.account_type} size="md" />
                         <div style={{ minWidth: 0 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            <button
-                              type="button"
-                              className="acct-name-link"
-                              onClick={() => {
-                                const clean = a.name.replace(/"/g, "");
-                                const q = clean.includes(" ") ? `account:"${clean}"` : `account:${clean}`;
-                                navigateToTransactions(q, "all");
-                              }}
-                              title="Filter ledger by this account"
-                            >
-                              {a.name}
-                            </button>
-                            {a.is_manual && (
-                              <span className="pill-badge tone-neutral" style={{ fontSize: 10 }}>
-                                Manual
-                              </span>
-                            )}
-                            {a.is_hidden && (
-                              <span className="pill-badge tone-amber" style={{ fontSize: 10 }}>
-                                Hidden
-                              </span>
-                            )}
-                          </div>
-                          {a.mask && (
-                            <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                              •••• {a.mask}
+                          {isEditingName ? (
+                            <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+                              <input
+                                type="text"
+                                className="input"
+                                style={{ width: 190, padding: "3px 7px", fontSize: 12.5 }}
+                                value={editingNameVal}
+                                maxLength={120}
+                                onChange={(e) => setEditingNameVal(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" && !savingName) void saveNameEdit(a);
+                                  if (e.key === "Escape") setEditingNameId(null);
+                                }}
+                                aria-label={`Rename ${a.name}`}
+                                autoFocus
+                              />
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                onClick={() => void saveNameEdit(a)}
+                                disabled={savingName || !editingNameVal.trim()}
+                              >
+                                Save
+                              </button>
+                              {a.is_name_custom && a.provider_name && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  onClick={() => void resetAccountName(a)}
+                                  disabled={savingName}
+                                  title={`Restore bank name: ${a.provider_name}`}
+                                >
+                                  Reset
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                onClick={() => setEditingNameId(null)}
+                                disabled={savingName}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              <button
+                                type="button"
+                                className="acct-name-link"
+                                onClick={() => {
+                                  const clean = a.name.replace(/"/g, "");
+                                  const q = clean.includes(" ") ? `account:"${clean}"` : `account:${clean}`;
+                                  navigateToTransactions(q, "all");
+                                }}
+                                title="Filter ledger by this account"
+                              >
+                                {a.name}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-icon"
+                                style={{ width: 22, height: 22, padding: 0 }}
+                                onClick={() => startNameEdit(a)}
+                                title="Rename account"
+                                aria-label={`Rename account ${a.name}`}
+                              >
+                                <Icon name="edit" size={11} />
+                              </button>
+                              {a.is_manual && (
+                                <span className="pill-badge tone-neutral" style={{ fontSize: 10 }}>
+                                  Manual
+                                </span>
+                              )}
+                              {a.is_hidden && (
+                                <span className="pill-badge tone-amber" style={{ fontSize: 10 }}>
+                                  Hidden
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          {(a.mask || (a.is_name_custom && a.provider_name && a.provider_name !== a.name)) && (
+                            <div style={{ fontSize: 11, color: "var(--text-muted)", display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              {a.mask && <span className="mono">•••• {a.mask}</span>}
+                              {a.is_name_custom && a.provider_name && a.provider_name !== a.name && (
+                                <span title={`Original bank name: ${a.provider_name}`}>
+                                  Bank: {a.provider_name}
+                                </span>
+                              )}
                             </div>
                           )}
                         </div>
@@ -986,8 +1197,9 @@ export const AccountsPage: React.FC = () => {
             {connections.map((c) => {
               const isRemote = c.connector_kind !== "manual" && c.connector_kind !== "import";
               const isBusy = busyConnId === c.id;
-              const isConfirmRemove = confirmDeleteConnId === c.id;
               const linkedCount = accountCountByConn.get(c.id) ?? 0;
+              const dedupLinks = (Array.isArray(connLinks[c.id]) ? connLinks[c.id] : []).filter((l) => l.action === "linked");
+              const linksExpanded = expandedLinksConnId === c.id;
               const needsReconnect = c.status === "needs_reauth";
               return (
                 <div
@@ -1023,6 +1235,60 @@ export const AccountsPage: React.FC = () => {
                         ? c.last_error
                         : `Synced ${formatRelativeSync(c.last_sync_at)}${linkedCount > 0 ? ` · ${linkedCount} ${linkedCount === 1 ? "account" : "accounts"}` : ""}`}
                     </div>
+                    {dedupLinks.length > 0 && (
+                      <div style={{ marginTop: 6 }}>
+                        <button
+                          type="button"
+                          className="pill-badge tone-green"
+                          style={{ border: "none", cursor: "pointer", fontSize: 10.5 }}
+                          onClick={() => setExpandedLinksConnId(linksExpanded ? null : c.id)}
+                          aria-expanded={linksExpanded}
+                        >
+                          {dedupLinks.length} joint {dedupLinks.length === 1 ? "account" : "accounts"} deduplicated
+                        </button>
+                        {linksExpanded && (
+                          <div
+                            style={{
+                              marginTop: 6,
+                              padding: "8px 10px",
+                              borderRadius: "var(--radius-sm)",
+                              background: "var(--bg-well)",
+                              border: "1px solid var(--border-hairline)",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 6,
+                              fontSize: 11.5,
+                            }}
+                          >
+                            {dedupLinks.map((link) => (
+                              <div
+                                key={link.external_id}
+                                style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+                              >
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                    {link.source_name ?? link.external_id}
+                                    {link.source_mask ? ` •••• ${link.source_mask}` : ""}
+                                  </div>
+                                  <div style={{ color: "var(--text-muted)", fontSize: 11 }}>
+                                    Linked to {link.linked_account_name ?? "household account"}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  disabled={isBusy}
+                                  onClick={() => void handleSeparateLink(c, link)}
+                                  title="Stop deduplicating and sync as a separate account on next sync"
+                                >
+                                  Separate
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
@@ -1069,35 +1335,16 @@ export const AccountsPage: React.FC = () => {
                       )}
                     </div>
 
-                    {isConfirmRemove ? (
-                      <div style={{ display: "flex", gap: 4 }}>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-danger"
-                          onClick={() => void handleDeleteConnection(c)}
-                          disabled={isBusy}
-                        >
-                          Remove
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-ghost"
-                          onClick={() => setConfirmDeleteConnId(null)}
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-ghost"
-                        onClick={() => setConfirmDeleteConnId(c.id)}
-                        aria-label={`Remove ${c.display_name}`}
-                        title="Remove connection"
-                      >
-                        <Icon name="trash" size={12} />
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => openRemoveConnectionModal(c)}
+                      disabled={isBusy}
+                      aria-label={`Remove ${c.display_name}`}
+                      title="Remove or purge bank feed"
+                    >
+                      <Icon name="trash" size={12} />
+                    </button>
                   </div>
                 </div>
               );
@@ -1403,6 +1650,201 @@ export const AccountsPage: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {removeConnTarget && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onClick={() => {
+            if (!removingConn) setRemoveConnTarget(null);
+          }}
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(0,0,0,0.55)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 16,
+            zIndex: 1200,
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="remove-connection-dialog-title"
+            className="card"
+            onClick={(e) => e.stopPropagation()}
+            style={{ width: "100%", maxWidth: 480, boxShadow: "0 20px 60px rgba(0,0,0,0.45)" }}
+          >
+            <div className="card-header" style={{ marginBottom: 12 }}>
+              <div>
+                <h2 id="remove-connection-dialog-title" className="card-title">
+                  Remove {removeConnTarget.display_name}
+                </h2>
+                <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
+                  Choose whether to keep your accounts and historical transactions or permanently purge them.
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon"
+                onClick={() => setRemoveConnTarget(null)}
+                disabled={removingConn}
+                aria-label="Close remove feed dialog"
+              >
+                <Icon name="x" size={14} />
+              </button>
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "flex-start",
+                  gap: 10,
+                  padding: "10px 12px",
+                  borderRadius: "var(--radius-md)",
+                  border: `1px solid ${removeMode === "disconnect" ? "var(--accent)" : "var(--border-subtle)"}`,
+                  background: removeMode === "disconnect" ? "var(--bg-well)" : "transparent",
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="radio"
+                  name="remove-connection-mode"
+                  value="disconnect"
+                  checked={removeMode === "disconnect"}
+                  onChange={() => {
+                    setRemoveMode("disconnect");
+                    setPurgeAck(false);
+                  }}
+                  disabled={removingConn}
+                  style={{ marginTop: 3 }}
+                />
+                <div style={{ fontSize: 13 }}>
+                  <strong>Disconnect feed only</strong>
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+                    Stops syncing and deletes feed credentials. Keeps all accounts and historical transactions as manual accounts.
+                  </div>
+                </div>
+              </label>
+
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "flex-start",
+                  gap: 10,
+                  padding: "10px 12px",
+                  borderRadius: "var(--radius-md)",
+                  border: `1px solid ${removeMode === "purge" ? "var(--red)" : "var(--border-subtle)"}`,
+                  background: removeMode === "purge" ? "var(--red-subtle, rgba(239,68,68,0.08))" : "transparent",
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="radio"
+                  name="remove-connection-mode"
+                  value="purge"
+                  checked={removeMode === "purge"}
+                  onChange={() => setRemoveMode("purge")}
+                  disabled={removingConn}
+                  style={{ marginTop: 3 }}
+                />
+                <div style={{ fontSize: 13 }}>
+                  <strong style={{ color: "var(--red)" }}>Disconnect &amp; purge accounts and historical transactions</strong>
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+                    {loadingPurgePreview ? (
+                      "Calculating affected accounts and transactions…"
+                    ) : purgePreview ? (
+                      <>
+                        Permanently deletes{" "}
+                        <strong>{purgePreview.account_count}</strong>{" "}
+                        {purgePreview.account_count === 1 ? "account" : "accounts"},{" "}
+                        <strong>{purgePreview.transaction_count}</strong>{" "}
+                        {purgePreview.transaction_count === 1 ? "transaction" : "transactions"}, and{" "}
+                        <strong>{purgePreview.balance_count}</strong> balance{" "}
+                        {purgePreview.balance_count === 1 ? "snapshot" : "snapshots"} synced by this feed.
+                      </>
+                    ) : (
+                      "Permanently deletes all accounts, balance snapshots, and historical transactions belonging to this feed."
+                    )}
+                  </div>
+                </div>
+              </label>
+
+              {purgePreview && purgePreview.linked_joint_account_count > 0 && (
+                <div
+                  style={{
+                    fontSize: 12,
+                    color: "var(--text-secondary)",
+                    padding: "8px 10px",
+                    borderRadius: "var(--radius-sm)",
+                    background: "var(--bg-well)",
+                    border: "1px solid var(--border-hairline)",
+                  }}
+                >
+                  {purgePreview.linked_joint_account_count} deduplicated joint{" "}
+                  {purgePreview.linked_joint_account_count === 1 ? "account" : "accounts"} synced by another household feed will remain untouched.
+                </div>
+              )}
+
+              {removeMode === "purge" && (
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "flex-start",
+                    gap: 8,
+                    fontSize: 12.5,
+                    color: "var(--red)",
+                    padding: "8px 10px",
+                    borderRadius: "var(--radius-sm)",
+                    background: "var(--red-subtle, rgba(239,68,68,0.08))",
+                    cursor: "pointer",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={purgeAck}
+                    onChange={(e) => setPurgeAck(e.target.checked)}
+                    disabled={removingConn}
+                    style={{ marginTop: 2 }}
+                  />
+                  <span>
+                    I understand this will permanently delete these accounts and all of their historical transactions and cannot be undone.
+                  </span>
+                </label>
+              )}
+
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => setRemoveConnTarget(null)}
+                  disabled={removingConn}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  onClick={() => void confirmRemoveConnection()}
+                  disabled={removingConn || (removeMode === "purge" && !purgeAck)}
+                  data-testid="confirm-remove-connection-btn"
+                >
+                  {removingConn
+                    ? removeMode === "purge"
+                      ? "Purging…"
+                      : "Disconnecting…"
+                    : removeMode === "purge"
+                      ? "Disconnect & Purge"
+                      : "Disconnect Feed"}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

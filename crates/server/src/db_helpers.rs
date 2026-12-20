@@ -111,6 +111,8 @@ pub fn row_to_account(row: &Row<'_>) -> rusqlite::Result<Account> {
         is_hidden: row.get::<_, i64>(14)? != 0,
         created_at: row.get(15)?,
         updated_at: row.get(16)?,
+        is_name_custom: row.get::<_, i64>(17).unwrap_or(0) != 0,
+        provider_name: row.get::<_, Option<String>>(18).unwrap_or(None),
     })
 }
 
@@ -329,7 +331,22 @@ pub fn load_visible_transactions(
     conn: &Connection,
     user_id: &str,
 ) -> ApiResult<Vec<Transaction>> {
-    let mut stmt = conn.prepare(
+    load_visible_transactions_with_options(conn, user_id, false)
+}
+
+pub fn load_visible_transactions_including_hidden_accounts(
+    conn: &Connection,
+    user_id: &str,
+) -> ApiResult<Vec<Transaction>> {
+    load_visible_transactions_with_options(conn, user_id, true)
+}
+
+fn load_visible_transactions_with_options(
+    conn: &Connection,
+    user_id: &str,
+    include_hidden_accounts: bool,
+) -> ApiResult<Vec<Transaction>> {
+    let sql = if include_hidden_accounts {
         "SELECT t.id, t.account_id, t.external_id, t.fingerprint, t.posted_date,
                 t.authorized_date, t.amount_cents, t.currency, t.raw_name, t.merchant_name,
                 t.category_id, t.notes, t.is_pending, t.is_reviewed, t.is_hidden,
@@ -341,8 +358,22 @@ pub fn load_visible_transactions(
          FROM transactions t
          JOIN accounts a ON a.id = t.account_id
          WHERE a.visibility = 'shared' OR a.owner_user_id = ?1
-         ORDER BY t.posted_date DESC, t.created_at DESC",
-    )?;
+         ORDER BY t.posted_date DESC, t.created_at DESC"
+    } else {
+        "SELECT t.id, t.account_id, t.external_id, t.fingerprint, t.posted_date,
+                t.authorized_date, t.amount_cents, t.currency, t.raw_name, t.merchant_name,
+                t.category_id, t.notes, t.is_pending, t.is_reviewed, t.is_hidden,
+                t.is_transfer, t.transfer_pair_id, t.parent_transaction_id,
+                t.ai_confidence, t.ai_provider_id, t.ai_suggested_category_id,
+                t.user_locked_category, t.created_at, t.updated_at,
+                t.ai_scores_json, t.ai_privacy_scope, t.ai_latency_ms,
+                t.provider_category, t.payment_channel
+         FROM transactions t
+         JOIN accounts a ON a.id = t.account_id
+         WHERE a.is_hidden = 0 AND (a.visibility = 'shared' OR a.owner_user_id = ?1)
+         ORDER BY t.posted_date DESC, t.created_at DESC"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let mut txs = stmt
         .query_map([user_id], row_to_transaction)?
         .collect::<Result<Vec<_>, _>>()?;

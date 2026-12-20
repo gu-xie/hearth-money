@@ -282,6 +282,10 @@ pub struct Account {
     pub available_balance_cents: Option<i64>,
     pub is_manual: bool,
     pub is_hidden: bool,
+    #[serde(default)]
+    pub is_name_custom: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }

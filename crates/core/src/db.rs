@@ -15,6 +15,7 @@ const MIGRATION_0004_SQL: &str = include_str!("../migrations/0004_monarch.sql");
 const MIGRATION_0005_SQL: &str = include_str!("../migrations/0005_asset_links.sql");
 const MIGRATION_0006_SQL: &str = include_str!("../migrations/0006_monarch_imports.sql");
 const MIGRATION_0007_SQL: &str = include_str!("../migrations/0007_monarch_provenance.sql");
+const MIGRATION_0008_SQL: &str = include_str!("../migrations/0008_account_dedup_and_naming.sql");
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -216,6 +217,30 @@ impl Database {
             )?;
         }
 
+        if current_version < 8 {
+            let has_col = |col: &str| -> Result<bool, DbError> {
+                let mut stmt = self.conn.prepare("PRAGMA table_info(accounts)")?;
+                let names = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(names.iter().any(|n| n == col))
+            };
+            if !has_col("is_name_custom")? {
+                self.conn.execute_batch(
+                    "ALTER TABLE accounts ADD COLUMN is_name_custom INTEGER NOT NULL DEFAULT 0 CHECK (is_name_custom IN (0, 1));",
+                )?;
+            }
+            if !has_col("provider_name")? {
+                self.conn
+                    .execute_batch("ALTER TABLE accounts ADD COLUMN provider_name TEXT;")?;
+            }
+            self.conn.execute_batch(MIGRATION_0008_SQL)?;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (8, ?1);",
+                [Utc::now().to_rfc3339()],
+            )?;
+        }
+
         Ok(())
     }
 
@@ -412,7 +437,20 @@ mod tests {
         let version: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
+        let (is_custom, prov_name): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT is_name_custom, provider_name FROM accounts WHERE id = 'a1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(is_custom, 0);
+        assert!(prov_name.is_none());
+        let link_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM connection_account_links", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(link_count, 0);
 
         // Existing transaction is preserved with NULL AI score & provider enrichment columns.
         struct LegacyRow {

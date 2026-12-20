@@ -44,7 +44,7 @@ async fn list_accounts(
         "SELECT id, connection_id, owner_user_id, visibility, external_id, name, mask,
                 institution_name, account_type, account_subtype, currency,
                 current_balance_cents, available_balance_cents, is_manual, is_hidden,
-                created_at, updated_at
+                created_at, updated_at, is_name_custom, provider_name
          FROM accounts
          WHERE visibility = 'shared' OR owner_user_id = ?1
          ORDER BY is_hidden ASC, account_type ASC, name ASC",
@@ -121,6 +121,8 @@ async fn create_account(
         available_balance_cents: req.available_balance_cents,
         is_manual: req.is_manual,
         is_hidden: false,
+        is_name_custom: false,
+        provider_name: None,
         created_at: now_str.clone(),
         updated_at: now_str,
     };
@@ -169,10 +171,29 @@ async fn create_account(
 #[derive(Debug, Deserialize)]
 struct UpdateAccountRequest {
     name: Option<String>,
+    reset_name: Option<bool>,
     visibility: Option<AccountVisibility>,
     is_hidden: Option<bool>,
     current_balance_cents: Option<i64>,
     available_balance_cents: Option<i64>,
+}
+
+fn sanitize_account_name(raw: &str) -> ApiResult<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        return Err(ApiError::bad_request("account name cannot be empty"));
+    }
+    if cleaned.chars().count() > 120 {
+        return Err(ApiError::bad_request(
+            "account name must be 120 characters or fewer",
+        ));
+    }
+    Ok(cleaned)
 }
 
 async fn update_account(
@@ -188,7 +209,7 @@ async fn update_account(
             "SELECT id, connection_id, owner_user_id, visibility, external_id, name, mask,
                     institution_name, account_type, account_subtype, currency,
                     current_balance_cents, available_balance_cents, is_manual, is_hidden,
-                    created_at, updated_at
+                    created_at, updated_at, is_name_custom, provider_name
              FROM accounts
              WHERE id = ?1 AND (visibility = 'shared' OR owner_user_id = ?2)",
             rusqlite::params![&id, &user.id],
@@ -217,11 +238,32 @@ async fn update_account(
         ));
     }
 
-    let name = req
-        .name
-        .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty())
-        .unwrap_or(existing.name);
+    let (name, is_name_custom, provider_name) = if req.reset_name == Some(true) {
+        match existing.provider_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(orig) => (orig.to_string(), false, existing.provider_name.clone()),
+            None => (existing.name.clone(), false, existing.provider_name.clone()),
+        }
+    } else if let Some(ref raw_name) = req.name {
+        let cleaned = sanitize_account_name(raw_name)?;
+        if cleaned != existing.name {
+            let preserved_provider = existing.provider_name.clone().or_else(|| {
+                if existing.connection_id.is_some() && !existing.is_name_custom {
+                    Some(existing.name.clone())
+                } else {
+                    None
+                }
+            });
+            let custom = preserved_provider
+                .as_deref()
+                .map(|orig| orig != cleaned)
+                .unwrap_or(true);
+            (cleaned, custom, preserved_provider)
+        } else {
+            (existing.name.clone(), existing.is_name_custom, existing.provider_name.clone())
+        }
+    } else {
+        (existing.name.clone(), existing.is_name_custom, existing.provider_name.clone())
+    };
     let visibility = req.visibility.unwrap_or(existing.visibility);
     let is_hidden = req.is_hidden.unwrap_or(existing.is_hidden);
     let balance_changed = req
@@ -239,14 +281,17 @@ async fn update_account(
     db.conn().execute(
         "UPDATE accounts
          SET name = ?1, visibility = ?2, is_hidden = ?3,
-             current_balance_cents = ?4, available_balance_cents = ?5, updated_at = ?6
-         WHERE id = ?7",
+             current_balance_cents = ?4, available_balance_cents = ?5,
+             is_name_custom = ?6, provider_name = ?7, updated_at = ?8
+         WHERE id = ?9",
         rusqlite::params![
             name,
             visibility.as_str(),
             i32::from(is_hidden),
             current_balance_cents,
             available_balance_cents,
+            i32::from(is_name_custom),
+            provider_name,
             now_str,
             id,
         ],
@@ -271,7 +316,7 @@ async fn update_account(
         "SELECT id, connection_id, owner_user_id, visibility, external_id, name, mask,
                 institution_name, account_type, account_subtype, currency,
                 current_balance_cents, available_balance_cents, is_manual, is_hidden,
-                created_at, updated_at
+                created_at, updated_at, is_name_custom, provider_name
          FROM accounts WHERE id = ?1",
         [&id],
         row_to_account,

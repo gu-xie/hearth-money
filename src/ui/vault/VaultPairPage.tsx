@@ -6,6 +6,7 @@ import { clearDataCache } from "../../state/dataCache";
 import { clearPendingPairCode, readPendingPairCode } from "../../utils/pairing";
 import { Icon } from "../shared/Icon";
 import { ReleaseNotesMarkdown } from "../shared/ReleaseNotesMarkdown";
+import { ResetVaultCard } from "../settings/ResetVaultCard";
 
 const RELEASES_URL = "https://github.com/gu-xie/hearth-money/releases/latest";
 
@@ -813,6 +814,13 @@ export const VaultPage: React.FC = () => {
             <div style={{ marginTop: 16 }}>{provisioningWizard}</div>
           </details>
         ))}
+
+      {isAdmin && activePrimary && (
+        <ResetVaultCard
+          disabled={!connected}
+          disabledReason="Connect your Privacy Vault before resetting its data."
+        />
+      )}
     </div>
   );
 };

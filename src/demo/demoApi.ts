@@ -14,12 +14,15 @@ import type {
   Category,
   CheckAiProviderInput,
   Connection,
+  ConnectionAccountLinkInfo,
+  ConnectionPurgePreview,
   ConnectionWithSyncResponse,
   ConnectorHealth,
   ConnectorKind,
   CreateTransactionInput,
   DecisionRequest,
   DecisionResponse,
+  DeleteConnectionResult,
   DraftRuleResponse,
   ImportCommitResponse,
   ImportPreviewResponse,
@@ -32,6 +35,7 @@ import type {
   PlaidLinkTokenResponse,
   PrivacyScope,
   RecurringSeries,
+  ResetVaultResult,
   Rule,
   RuleDryRunResult,
   RuleMatchPreview,
@@ -48,6 +52,7 @@ import type {
   TransactionSplitInput,
   UpdateAiConfig,
   User,
+  VaultResetSummary,
   UserRole,
   VarianceDriver,
   VaultPlaidConfig,
@@ -1849,15 +1854,47 @@ export const demoApi = {
     return account;
   },
 
-  async updateAccount(id: string, patch: Partial<Pick<Account, "name" | "visibility" | "is_hidden" | "current_balance_cents">>): Promise<Account> {
+  async updateAccount(
+    id: string,
+    patch: Partial<Pick<Account, "name" | "visibility" | "is_hidden" | "current_balance_cents">> & {
+      reset_name?: boolean;
+    },
+  ): Promise<Account> {
     const idx = state.accounts.findIndex((a) => a.id === id);
     if (idx === -1) throw new Error("Account not found");
+    const existing = state.accounts[idx];
     if (patch.visibility !== undefined || patch.is_hidden !== undefined) {
       for (const [accountId, link] of state.migration.assetLinks) {
         if (accountId === id || link.loan_id === id) link.loan_id = null;
       }
     }
-    state.accounts[idx] = { ...state.accounts[idx], ...patch, updated_at: NOW_ISO };
+    const { reset_name, name: rawName, ...rest } = patch;
+    let nextName = existing.name;
+    let isNameCustom = existing.is_name_custom ?? false;
+    let providerName = existing.provider_name ?? null;
+    if (reset_name) {
+      if (providerName) nextName = providerName;
+      isNameCustom = false;
+    } else if (rawName !== undefined) {
+      const cleaned = rawName.replace(/[\x00-\x1f\x7f]/g, "").trim();
+      if (!cleaned) throw new Error("account name cannot be empty");
+      if (cleaned.length > 120) throw new Error("account name must be 120 characters or fewer");
+      if (cleaned !== existing.name) {
+        if (!providerName && existing.connection_id && !isNameCustom) {
+          providerName = existing.name;
+        }
+        nextName = cleaned;
+        isNameCustom = providerName ? providerName !== cleaned : true;
+      }
+    }
+    state.accounts[idx] = {
+      ...existing,
+      ...rest,
+      name: nextName,
+      is_name_custom: isNameCustom,
+      ...(providerName ? { provider_name: providerName } : {}),
+      updated_at: NOW_ISO,
+    };
     return state.accounts[idx];
   },
 
@@ -2379,8 +2416,64 @@ export const demoApi = {
     };
   },
 
-  async deleteConnection(id: string): Promise<void> {
+  async getConnectionPurgePreview(id: string): Promise<ConnectionPurgePreview> {
+    const conn = state.connections.find((c) => c.id === id);
+    if (!conn) throw new Error(`connection '${id}' not found`);
+    const accts = state.accounts.filter((a) => a.connection_id === id);
+    const accounts = accts.map((a) => ({
+      id: a.id,
+      name: a.name,
+      transaction_count: state.transactions.filter((t) => t.account_id === a.id).length,
+    }));
+    const transaction_count = accounts.reduce((sum, a) => sum + a.transaction_count, 0);
+    return {
+      connection_id: conn.id,
+      display_name: conn.display_name,
+      account_count: accounts.length,
+      transaction_count,
+      balance_count: accounts.length,
+      linked_joint_account_count: 0,
+      accounts,
+    };
+  },
+
+  async getConnectionLinks(_id: string): Promise<ConnectionAccountLinkInfo[]> {
+    return [];
+  },
+
+  async separateConnectionLink(
+    id: string,
+    external_id: string,
+  ): Promise<{ separated: boolean; connection_id: string; external_id: string }> {
+    return { separated: true, connection_id: id, external_id };
+  },
+
+  async deleteConnection(id: string, opts?: { purge?: boolean }): Promise<DeleteConnectionResult> {
+    let purged_accounts = 0;
+    let purged_transactions = 0;
+    let purged_balances = 0;
+    if (opts?.purge) {
+      const acctIds = new Set(state.accounts.filter((a) => a.connection_id === id).map((a) => a.id));
+      purged_accounts = acctIds.size;
+      purged_balances = acctIds.size;
+      const beforeTx = state.transactions.length;
+      state.transactions = state.transactions.filter((t) => !acctIds.has(t.account_id));
+      purged_transactions = beforeTx - state.transactions.length;
+      state.accounts = state.accounts.filter((a) => !acctIds.has(a.id));
+    } else {
+      state.accounts = state.accounts.map((a) =>
+        a.connection_id === id ? { ...a, connection_id: null } : a,
+      );
+    }
     state.connections = state.connections.filter((c) => c.id !== id);
+    return {
+      deleted: true,
+      purged: Boolean(opts?.purge),
+      id,
+      purged_accounts,
+      purged_transactions,
+      purged_balances,
+    };
   },
 
   async getSyncSettings(): Promise<SyncSettings> {
@@ -3244,6 +3337,47 @@ export const demoApi = {
       });
     }
     return { local_only_mode: state.localOnlyMode };
+  },
+
+  async getVaultSummary(): Promise<VaultResetSummary> {
+    return {
+      accounts: state.accounts.length,
+      transactions: state.transactions.length,
+      connections: state.connections.length,
+      rules: state.rules.length,
+      monarch_imports: 0,
+      saved_reports: state.savedReports.length,
+    };
+  },
+
+  async resetVault(payload: {
+    confirm_phrase: string;
+    acknowledge_permanent: boolean;
+    clear_ai_keys?: boolean;
+  }): Promise<ResetVaultResult> {
+    if (!payload.acknowledge_permanent || payload.confirm_phrase.trim() !== "RESET VAULT") {
+      throw new Error('Explicit confirmation required: set acknowledge_permanent=true and confirm_phrase="RESET VAULT".');
+    }
+    const wiped_accounts = state.accounts.length;
+    const wiped_transactions = state.transactions.length;
+    const wiped_connections = state.connections.length;
+    state.accounts = [];
+    state.transactions = [];
+    state.connections = [];
+    state.rules = [];
+    state.recurring = [];
+    state.savedReports = [];
+    state.tags = [];
+    state.networkLog = [];
+    state.migration = emptyMigration();
+    return {
+      reset: true,
+      wiped_accounts,
+      wiped_transactions,
+      wiped_connections,
+      wiped_imports: 0,
+      cleared_ai_keys: Boolean(payload.clear_ai_keys),
+    };
   },
 
   async getMonarchOptions() {

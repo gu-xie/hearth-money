@@ -167,7 +167,7 @@ pub(crate) fn load_accounts_in_scope(
             "SELECT id, connection_id, owner_user_id, visibility, external_id, name, mask,
                     institution_name, account_type, account_subtype, currency,
                     current_balance_cents, available_balance_cents, is_manual, is_hidden,
-                    created_at, updated_at
+                    created_at, updated_at, is_name_custom, provider_name
              FROM accounts
              WHERE visibility = 'shared' OR owner_user_id = ?1",
         )?;
@@ -179,7 +179,7 @@ pub(crate) fn load_accounts_in_scope(
             "SELECT id, connection_id, owner_user_id, visibility, external_id, name, mask,
                     institution_name, account_type, account_subtype, currency,
                     current_balance_cents, available_balance_cents, is_manual, is_hidden,
-                    created_at, updated_at
+                    created_at, updated_at, is_name_custom, provider_name
              FROM accounts",
         )?;
         for row in stmt.query_map([], row_to_account)? {
