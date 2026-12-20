@@ -1320,7 +1320,9 @@ async fn upgrades_only_identifiable_old_imports_and_remembers_the_bank_after_a_m
         // Recreate the two historical importer formats and an ordinary
         // manual account with a superficially similar institution label.
         db.conn().execute_batch(
-            "DELETE FROM schema_migrations WHERE version=4;
+            "DELETE FROM schema_migrations WHERE version>=4;
+             DROP TRIGGER asset_scope_changed;
+             DROP TABLE asset_links;
              DROP TRIGGER monarch_pending_settled;
              DROP TABLE monarch_pending_history;
              DROP TABLE monarch_transaction_links;
@@ -1620,4 +1622,247 @@ async fn picking_an_amount_only_match_is_scoped_unique_and_optional() {
     let replay = preview(&app, &input).await;
     assert_eq!(replay["summary"]["new_rows"], 0);
     assert_eq!(replay["summary"]["matched_rows"], 2);
+}
+
+#[tokio::test]
+async fn account_evidence_is_ranked_stable_and_scoped_without_counting_repeat_files() {
+    let (state, app) = fixture();
+    state.lock_db().unwrap().conn().execute_batch(
+        "INSERT INTO account_balances VALUES ('earlier','acct-checking','2025-02-28',1125,'sync');
+         UPDATE accounts SET mask='4821', institution_name='Other Bank' WHERE id='acct-savings';"
+    ).unwrap();
+    let tx = csv("Date,Account,Account Type,Institution,Last Four,Merchant,Amount\n2025-03-01,Spending,Checking,Chase,4821,Beans,-2.25");
+    let balances = csv("Date,Account,Balance\n2025-03-01,Spending,9\n2025-02-28,Spending,11.25");
+    let mut input = json!({"files":[tx,tx,balances,balances]});
+    let p = preview(&app, &input).await;
+    assert_eq!(p, preview(&app, &input).await);
+    let row = &p["accounts"][0];
+    assert!(row["target"].is_null());
+    assert_eq!(row["suggested_id"], "acct-checking");
+    let top = &row["candidates"][0];
+    assert_eq!(top["id"], "acct-checking");
+    assert_eq!(top["signals"], json!(["mask", "institution", "type"]));
+    assert_eq!(top["transactions"], 1);
+    assert_eq!(top["balances"], 2);
+    assert_eq!(row["candidates"][1]["id"], "acct-savings");
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM monarch_account_links"),
+        0
+    );
+    commit(&app, &input, &p, StatusCode::BAD_REQUEST).await;
+
+    input["mappings"] = json!({"Spending":{"target":"acct-checking"}});
+    let accepted = preview(&app, &input).await;
+    assert_eq!(accepted["summary"]["accounts_created"], 0);
+    assert_eq!(accepted["summary"]["balance_new"], 0);
+    commit(&app, &input, &accepted, StatusCode::OK).await;
+    let remembered = preview(&app, &json!({"files":[tx,balances]})).await;
+    assert_eq!(remembered["accounts"][0]["reason"], "remembered");
+    assert_eq!(remembered["summary"]["new_rows"], 0);
+
+    let renamed = json!({"files":[csv("Date,Account,Balance\n2025-02-28,Former ledger,11.25\n2025-03-01,Former ledger,9")]});
+    let suggestions = preview(&app, &renamed).await;
+    assert_eq!(suggestions["accounts"][0]["reason"], "balance");
+    assert_eq!(suggestions["accounts"][0]["suggested_id"], "acct-checking");
+    assert!(suggestions["accounts"][0]["target"].is_null());
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute(
+            "UPDATE accounts SET is_hidden=1 WHERE id='acct-checking'",
+            [],
+        )
+        .unwrap();
+    let scoped = preview(&app, &renamed).await;
+    assert_eq!(scoped["accounts"][0]["candidates"], json!([]));
+    assert!(!scoped.to_string().contains("acct-checking"));
+}
+
+#[tokio::test]
+async fn names_masks_and_institutions_do_not_silently_override_conflicting_evidence() {
+    let (state, app) = fixture();
+    for (label, expected) in [
+        ("CHASE - Checking", "acct-checking"),
+        ("Sapphire Reserve", "acct-sapphire"),
+        ("Ally Bank Savings", "acct-savings"),
+        ("Vanguard IRA", "acct-brokerage"),
+    ] {
+        let p = preview(
+            &app,
+            &json!({"files":[csv(&format!("Date,Account,Balance\n2020-01-10,{label},100"))]}),
+        )
+        .await;
+        assert_eq!(p["accounts"][0]["suggested_id"], expected, "{label}");
+        assert!(p["accounts"][0]["target"].is_null());
+    }
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute_batch(
+            "UPDATE accounts SET mask='4821' WHERE id='acct-savings';
+         INSERT INTO account_balances VALUES ('same2','acct-checking','2025-03-02',900,'sync');",
+        )
+        .unwrap();
+    for file in [
+        "Date,Account,Balance\n2025-01-01,Spending 4821,10",
+        "Date,Account,Last Four,Balance\n2025-01-01,Joint Checking,9012,10",
+        "Date,Account,Balance\n2025-01-01,Checking 9012,10",
+    ] {
+        let input = json!({"files":[csv(file)]});
+        let p = preview(&app, &input).await;
+        let a = &p["accounts"][0];
+        assert_eq!(a["reason"], "ambiguous");
+        assert!(a["suggested_id"].is_null() && a["target"].is_null());
+        assert!(!a["candidates"].as_array().unwrap().is_empty());
+        commit(&app, &input, &p, StatusCode::BAD_REQUEST).await;
+    }
+    let weak=preview(&app,&json!({"files":[csv("Date,Account,Balance\n2025-03-01,Reserve,9\n2025-03-02,Reserve,9\n2025-03-02,Reserve,9")]})).await;
+    assert!(weak["accounts"][0]["suggested_id"].is_null());
+    assert_eq!(weak["accounts"][0]["candidates"][0]["balances"], 2);
+}
+
+#[tokio::test]
+async fn property_and_vehicle_history_stays_separate_from_loans_and_replays_in_place() {
+    let (state, app) = fixture();
+    let input = json!({"files":[csv("Date,Account,Account Type,Balance\n2023-02-01,Main House,Real Estate,500000\n2023-02-02,2019 Hatchback,Vehicle,18000\n2023-02-01,Car Loan,Loan,-2000\n2023-02-01,Home Mortgage,Mortgage,-150000")]});
+    let plan = preview(&app, &input).await;
+    assert_eq!(plan["summary"]["accounts_created"], 3);
+    assert_eq!(plan["accounts"][0]["asset_kind"], "vehicle");
+    assert_eq!(plan["accounts"][1]["account_type"], "loan");
+    assert!(plan["accounts"][1]["asset_kind"].is_null());
+    assert_eq!(plan["accounts"][2]["target"], "acct-mortgage");
+    assert_eq!(plan["accounts"][3]["asset_kind"], "real_estate");
+    commit(&app, &input, &plan, StatusCode::OK).await;
+    assert_eq!(count(&state,"SELECT count(*) FROM accounts WHERE account_type='other' AND account_subtype IN ('real_estate','vehicle')"),2);
+    let opts = call(&app, "import/monarch", None, StatusCode::OK).await;
+    assert_eq!(opts["manual_ids"].as_array().unwrap().len(), 1);
+    let replay = preview(&app, &input).await;
+    assert_eq!(replay["summary"]["accounts_created"], 0);
+    assert_eq!(replay["summary"]["balance_new"], 0);
+    assert_eq!(replay["accounts"][0]["asset_kind"], "vehicle");
+    let link =
+        json!({"attach":{"manual_id":replay["accounts"][0]["target"],"bank_id":"acct-checking"}});
+    call(
+        &app,
+        "import/monarch/preview",
+        Some(link),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_later_bank_connection_can_be_suggested_without_moving_manual_history() {
+    let (state, app) = fixture();
+    let input = json!({
+        "files":[csv("Date,Account,Balance\n2023-01-01,Old checking 4821,55.00")],
+        "mappings":{"Old checking 4821":{"target":"new","account_type":"checking"}}
+    });
+    let plan = preview(&app, &input).await;
+    commit(&app, &input, &plan, StatusCode::OK).await;
+    let options = call(&app, "import/monarch", None, StatusCode::OK).await;
+    assert_eq!(options["link_suggestions"], true);
+    let id = options["manual_ids"][0].as_str().unwrap();
+    let path = format!("import/monarch/suggestions/{id}");
+    let result = call(&app, &path, None, StatusCode::OK).await;
+    assert_eq!(result["id"], "acct-checking");
+    assert_eq!(result["signals"], json!(["mask", "type"]));
+    assert_eq!(
+        count(
+            &state,
+            "SELECT count(*) FROM accounts WHERE name='Old checking 4821'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &state,
+            "SELECT count(*) FROM account_balances WHERE account_id='acct-checking'"
+        ),
+        1
+    );
+    for mutation in [
+        "is_hidden=1",
+        "is_hidden=0, visibility='private'",
+        "visibility='shared', owner_user_id='user-sam'",
+    ] {
+        state
+            .lock_db()
+            .unwrap()
+            .conn()
+            .execute(
+                &format!("UPDATE accounts SET {mutation} WHERE id='acct-checking'"),
+                [],
+            )
+            .unwrap();
+        assert_eq!(call(&app, &path, None, StatusCode::OK).await, Value::Null);
+    }
+    call(
+        &app,
+        "import/monarch/suggestions/acct-sapphire",
+        None,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn conflicting_source_masks_cannot_be_silently_combined_and_negative_assets_need_a_correction(
+) {
+    let (_, app) = fixture();
+    let mut input = json!({"files":[csv("Date,Account,Last Four,Balance\n2023-01-01,Joint Checking,4821,55\n2024-01-01,Joint Checking,7812,75")]});
+    input["mappings"] = json!({"Joint Checking":{"target":"acct-checking"}});
+    let p = preview(&app, &input).await;
+    assert!(p["accounts"][0]["issues"][0]
+        .as_str()
+        .unwrap()
+        .contains("different last four"));
+    commit(&app, &input, &p, StatusCode::BAD_REQUEST).await;
+    let wrong_issuer = json!({"files":[csv("Date,Account,Institution,Last Four,Balance\n2023-01-01,Joint Checking,Other Institution,4821,55")]});
+    let p = preview(&app, &wrong_issuer).await;
+    assert!(p["accounts"][0]["target"].is_null());
+    assert_eq!(p["accounts"][0]["reason"], "ambiguous");
+    let mut input = json!({"files":[csv("Date,Account,Account Type,Balance\n2023-01-01,Cabin,real_estate,-450000")]});
+    let p = preview(&app, &input).await;
+    assert_eq!(p["accounts"][0]["asset_kind"], "real_estate");
+    assert!(p["accounts"][0]["issues"][0]
+        .as_str()
+        .unwrap()
+        .contains("negative asset"));
+    commit(&app, &input, &p, StatusCode::BAD_REQUEST).await;
+    input["mappings"] = json!({"Cabin":{"target":"new","invert_balances":true}});
+    let corrected = preview(&app, &input).await;
+    assert_eq!(corrected["accounts"][0]["current_after"], 45_000_000);
+    commit(&app, &input, &corrected, StatusCode::OK).await;
+}
+
+#[tokio::test]
+async fn only_explicit_last_four_survive_a_manual_import_for_later_bank_matching() {
+    let (_, app) = fixture();
+    let input = json!({
+        "files":[csv("Date,Account,Account Type,Last Four,Balance\n2023-01-01,Day to day,Checking,**4821,55.00\n2023-01-01,Weekend 1738,Checking,12345678,4.00\n2023-01-01,Family car,Vehicle,4821,5000")],
+        "mappings":{"Day to day":{"target":"new"},"Weekend 1738":{"target":"new"},"Family car":{"target":"new"}}
+    });
+    let plan = preview(&app, &input).await;
+    assert_eq!(plan["accounts"][0]["source_mask"], "4821");
+    commit(&app, &input, &plan, StatusCode::OK).await;
+    let options = call(&app, "import/monarch", None, StatusCode::OK).await;
+    let account = |name: &str| {
+        options["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap()
+    };
+    assert_eq!(account("Day to day")["mask"], "4821");
+    assert!(account("Weekend 1738")["mask"].is_null());
+    assert!(account("Family car")["mask"].is_null());
+    let id = account("Day to day")["id"].as_str().unwrap();
+    let path = format!("import/monarch/suggestions/{id}");
+    let result = call(&app, &path, None, StatusCode::OK).await;
+    assert_eq!(result["id"], "acct-checking");
+    assert_eq!(result["signals"], json!(["mask", "type"]));
 }

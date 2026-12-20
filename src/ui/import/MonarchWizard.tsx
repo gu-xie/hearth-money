@@ -3,7 +3,9 @@ import { Diagnostics, LinkHistory } from "./shared";
 import { useApp } from "../../state/AppContext";
 import { ConnectAccountModal } from "../accounts/ConnectAccountModal";
 import { Icon } from "../shared/Icon";
-import { AccountStep, CategoryStep } from "./MappingSteps";
+import { fileAccountHint } from "./accountReview";
+import { AccountStep } from "./AccountStep";
+import { CategoryStep } from "./MappingSteps";
 import { ReviewStep, SuccessStep } from "./ReviewStep";
 import { useMonarch, type Step, type Wizard, type WizardProps } from "./useMonarch";
 
@@ -42,7 +44,7 @@ export const MonarchWizard: React.FC<WizardProps> = (props) => {
           {activeSteps.map(([id, label], index) => (
             <button type="button" key={id} aria-current={position === index ? "step" : undefined}
               disabled={w.saving || (index > 0 && (!w.preview || needsAssignment ||
-                (index > 1 && w.preview.blockers.length > 0) || ((w.checking || w.stale) && position < index)))}
+                (index > 1 && (!w.accountsReviewed || w.preview.blockers.length > 0)) || ((w.checking || w.stale) && position < index)))}
               onClick={() => w.setStep(id)}>
               <span>{index < position ? <Icon name="check" size={14} /> : index + 1}</span>{label}
             </button>
@@ -120,7 +122,7 @@ function FileStep({ w, connect }: { w: Wizard; connect: () => void }) {
       <section className={"migration-panel migration-welcome" + (hasFiles ? " migration-adding" : "")}>
         <div className="migration-guide">
           <h2 tabIndex={-1}>Move from Monarch</h2>
-          <p>Bring your past transactions and balances into the same accounts your banks update.</p>
+          <p>Hearth suggests a destination for each account. Review them one by one before adding transactions and balance history.</p>
           <ol>
             <li>
               <Icon name="accounts" size={18} />
@@ -195,6 +197,7 @@ function FileStep({ w, connect }: { w: Wizard; connect: () => void }) {
           </div>
           {files.map((file, i) => {
             const info = plan?.files[i];
+            const hint = info?.needs_account && plan ? fileAccountHint(file.name, plan.accounts, w.options.accounts) : undefined;
             return (
               <div className="migration-file" key={i + file.name}>
                 <Icon name={info?.kind === "balances" ? "reports" : "list"} size={18} />
@@ -210,9 +213,10 @@ function FileStep({ w, connect }: { w: Wizard; connect: () => void }) {
                     }}>
                       <label>Which Monarch account is this file for?
                         <input list="migration-sources" name="account" className="input" required
-                          placeholder="Choose or enter the account name" defaultValue={file.account} />
+                          key={file.account ?? hint} placeholder="Choose or enter the account name" defaultValue={file.account ?? hint} />
                       </label>
                       <button className="btn btn-sm" disabled={w.checking}>Assign</button>
+                      {hint && <span className="migration-hint">Suggested from the file name. Check it before assigning.</span>}
                     </form>
                   )}
                 </div>

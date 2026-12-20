@@ -1,4 +1,5 @@
-import type { MonarchInput, MonarchOptions, MonarchPreview, MonarchReceipt } from "./monarch";
+import type { AccountCandidate, MonarchInput, MonarchOptions, MonarchPreview, MonarchReceipt } from "./monarch";
+import type { AssetAccess, AssetAccessChange, AssetDetails, AssetEstimate, AssetIndex, AssetProvider, AssetSave } from "./assets";
 import { demoApi } from "../demo/demoApi";
 import { clearDataCache } from "../state/dataCache";
 import type {
@@ -258,6 +259,30 @@ export const api = {
 
   getAccounts: (): Promise<Account[]> =>
     withFallback(() => fetchJson<Account[]>("/accounts"), () => demoApi.getAccounts()),
+
+  getAssets: (): Promise<AssetIndex> =>
+    withFallback(() => fetchJson<AssetIndex>("/accounts/assets"), () => demoApi.getAssets()),
+
+  getAsset: (id: string): Promise<AssetDetails> =>
+    withFallback(() => fetchJson<AssetDetails>("/accounts/assets/" + encodeURIComponent(id)), () => demoApi.getAsset(id)),
+
+  saveAsset: (input: AssetSave): Promise<Account> =>
+    withFallback(
+      () => fetchJson<Account>("/accounts/assets", { method: "POST", body: JSON.stringify(input) }),
+      () => demoApi.saveAsset(input),
+    ),
+
+  changeAssetAccess: (change: AssetAccessChange): Promise<AssetAccess> =>
+    withFallback(
+      () => fetchJson<AssetAccess>("/accounts/assets/access", { method: "POST", body: JSON.stringify(change) }),
+      () => Promise.reject(new Error("API access is disabled in demo mode.")),
+    ),
+
+  estimateAsset: (provider: AssetProvider, reference: string): Promise<AssetEstimate> =>
+    withFallback(
+      () => fetchJson<AssetEstimate>("/accounts/assets/estimate", { method: "POST", body: JSON.stringify({ provider, reference }) }),
+      () => Promise.reject(new Error("Online estimates are disabled in demo mode.")),
+    ),
 
   updateAccount: (
     id: string,
@@ -706,6 +731,12 @@ export const api = {
 
   getMonarchOptions: (): Promise<MonarchOptions> =>
     withFallback(() => fetchJson<MonarchOptions>("/import/monarch"), () => demoApi.getMonarchOptions()),
+
+  suggestBank: (id: string, signal?: AbortSignal): Promise<AccountCandidate | null> =>
+    withFallback(
+      () => fetchJson<AccountCandidate | null>("/import/monarch/suggestions/" + encodeURIComponent(id), { signal }),
+      () => demoApi.suggestBank(id),
+    ),
 
   previewMonarch: (input: MonarchInput, signal?: AbortSignal): Promise<MonarchPreview> =>
     withFallback(

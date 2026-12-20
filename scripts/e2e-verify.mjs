@@ -47,7 +47,7 @@
  */
 
 import assert from "node:assert/strict";
-import { verifyMonarchImport, verifyMonarchSampleSafety, verifyMonarchPersistence } from "./e2e-monarch.mjs";
+import { verifyMonarchImport, verifyMonarchSampleSafety, verifyMonarchPersistence, verifyAssetPersistence } from "./e2e-monarch.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -1816,6 +1816,7 @@ async function runProductionE2E(chromeBin) {
     assert.equal(afterClear.transactions, 0, `Expected 0 transactions after clear, got ${afterClear.transactions}`);
     logOk(`Clear Sample Data verified (sample removed cleanly; "${accountName}" $12,500.00 & admin intact)`);
 
+    await verifyAssetPersistence(cdp, false);
     await verifyMonarchPersistence(cdp, false);
 
     // 6. Sign Out -> restart container on same /data + HEARTH_MASTER_KEY_FILE -> Sign In -> persistence
@@ -1864,6 +1865,8 @@ async function runProductionE2E(chromeBin) {
     );
     logOk(`Persisted account "${accountName}" ($12,500.00) verified across container restart`);
 
+    await verifyAssetPersistence(cdp, true);
+    logOk("Private asset history and encrypted provider settings persisted across restart without requesting a quote");
     await verifyMonarchPersistence(cdp, true);
     logOk("Private Monarch history and review decisions survived restart without duplicate rows");
 
@@ -1886,7 +1889,7 @@ async function runProductionE2E(chromeBin) {
     for (const file of files) {
       const data = file === dbHostPath ? dbBytes : fs.readFileSync(file);
       bytesChecked += data.length;
-      for (const value of [accountName, adminEmail, "Copper Canyon Books", "Quiet library"]) {
+      for (const value of [accountName, adminEmail, "Copper Canyon Books", "Quiet library", "Copper Valley coupe", "TESTCAR0000000000", "synthetic-no-network"]) {
         assert.equal(data.includes(Buffer.from(value)), false, "Unexpected plaintext in " + path.basename(file));
       }
     }

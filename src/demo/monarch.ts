@@ -1,7 +1,8 @@
 // The standalone, offline demo has no server. Keep its scratch ledger in
 // memory and swap it in only on confirmation. Real vaults always use Rust.
-import type { Account, AccountType, Category, Rule, Tag, Transaction } from "../contracts/types";
-import type { MonarchAccount, MonarchInput, MonarchOptions, MonarchPreview, MonarchRow } from "../contracts/monarch";
+import type { Account, AccountType, AssetKind, Category, Rule, Tag, Transaction } from "../contracts/types";
+import { assetKindOf } from "../contracts/assets";
+import type { AccountCandidate, MonarchAccount, MonarchInput, MonarchOptions, MonarchPreview, MonarchRow } from "../contracts/monarch";
 
 export function emptyMigration() {
   return {
@@ -13,6 +14,8 @@ export function emptyMigration() {
     sourceRefs: new Map<string, string>(),
     transactions: new Map<string, string>(),
     balances: new Map<string, Map<string, number>>(),
+    assetLinks: new Map<string, { reference: string | null; loan_id: string | null }>(),
+    manualValues: new Map<string, Set<string>>(),
   };
 }
 
@@ -35,8 +38,9 @@ export function demoOptions(state: Ledger): MonarchOptions {
   const accounts = state.accounts.filter((a) => a.visibility === "shared" || a.owner_user_id === state.currentUserId);
   return {
     accounts,
+    link_suggestions: true,
     categories: state.categories,
-    manual_ids: accounts.filter((a) => a.is_manual && state.migration.manual.has(a.id) && a.owner_user_id === state.currentUserId).map((a) => a.id),
+    manual_ids: accounts.filter((a) => a.is_manual && !assetKindOf(a) && state.migration.manual.has(a.id) && a.owner_user_id === state.currentUserId).map((a) => a.id),
   };
 }
 
@@ -66,6 +70,9 @@ function parseCsv(text: string) {
 interface Entry {
   name: string;
   accountRef?: string;
+  institution?: string;
+  kind?: string;
+  mask?: string;
   date: string;
   cents: number;
   payee: string;
@@ -109,7 +116,9 @@ function readFiles(input: MonarchInput, plan: MonarchPreview) {
       }
       count++;
       if (!needs_account) entries.push({
-        name: accountName, accountRef: get("account id"), date, cents, payee, raw: original || payee, notes: get("notes", "note"),
+        name: accountName, accountRef: get("account id"), date, cents, payee,
+        institution: get("institution", "institution name", "financial institution"), kind: get("account type"),
+        mask: get("account mask", "last four", "last 4").replace(/^[•x* ]+/i, ""), raw: original || payee, notes: get("notes", "note"),
         category: get("category"), id: get("id", "transaction id"), file,
         tags: get("tags").split(/[,;]/).map((t) => t.trim()).filter(Boolean),
       });
@@ -120,6 +129,15 @@ function readFiles(input: MonarchInput, plan: MonarchPreview) {
   return entries;
 }
 
+function guessAsset(name: string): AssetKind | null {
+  name = name.replace(/[_-]+/g, " ");
+  if (/\b(loan|mortgage|heloc|line|debt|card|credit|savings|checking|fund|insurance)\b/i.test(name)) return null;
+  if (/\b(home|house|residence|property|condo|real estate)\b/i.test(name)) return "real_estate";
+  if (/\b(vehicles?|car|truck|auto|automobile|motorcycle)\b/i.test(name)) return "vehicle";
+  if (/\b(valuables?|collectibles|jewelry)\b/i.test(name)) return "valuable";
+  return /^other assets?$/i.test(name) ? "other_asset" : null;
+}
+
 function guessType(name: string): AccountType {
   if (/card|credit|visa|amex|sapphire/i.test(name)) return "credit";
   if (/saving/i.test(name)) return "savings";
@@ -128,6 +146,82 @@ function guessType(name: string): AccountType {
   if (/loan/i.test(name)) return "loan";
   if (/broker|invest|401k|ira\b/i.test(name)) return "investment";
   return "other";
+}
+
+// The offline demo uses the same visible evidence and never contacts a bank.
+function demoSuggestions(group: Entry[], options: MonarchOptions, ledger: Transaction[], links: Ledger["migration"], saved?: Account) {
+  const name = key(group[0].name);
+  const explicit = group.find((e) => e.kind)?.kind;
+  const kind = explicit && (guessAsset(explicit) || guessType(explicit) !== "other") ? explicit : name;
+  const asset = guessAsset(kind);
+  const type = asset ? "other" : guessType(kind);
+  const sourceMask = group.find((e) => e.mask && /^\d{4}$/.test(e.mask))?.mask;
+  const mask = sourceMask || (!asset && name.match(/\d+/g)?.filter((v) => v.length === 4).at(-1));
+  const tokens = (value: string) => key(value).replace("american express", "amex").split(/[^\p{L}\p{N}]+/u)
+    .filter((s) => s.length >= 3 && /\p{L}/u.test(s) && !/^(bank|credit|union|the|and|account|card|debit|visa|checking|saving|savings|cash|loan|mortgage|investment|brokerage|joint|personal|household|private|old|new|former|previous|manual|imported|monarch|import|other|car|home|vehicle|property)$/.test(s));
+  const source = tokens(name);
+  const issuer = group.find((e) => e.institution)?.institution;
+  const institution = tokens(issuer || name);
+  const ranked: Array<AccountCandidate & { rank: number }> = [];
+  for (const acct of options.accounts) {
+    if (acct.is_hidden || acct.currency !== "USD") continue;
+    const signals: AccountCandidate["signals"] = [];
+    if (saved?.id === acct.id) signals.push("remembered");
+    if (key(acct.name) === name) signals.push("name");
+    if (group.some((e) => e.id && links.transactions.has(ident(acct.id, "id:" + e.id, 0)))) signals.push("linked");
+    if (mask && acct.mask === mask) signals.push("mask");
+    const bank = tokens(acct.institution_name), label = tokens(acct.name);
+    const sameType = type === acct.account_type && (type !== "other" || !!asset);
+    if (bank.length && bank.every((s) => institution.includes(s)) && sameType) signals.push("institution");
+    if (!signals.includes("name") && label.length && source.length &&
+        (label.every((s) => source.includes(s)) || source.every((s) => label.includes(s)))) signals.push("similar");
+    const txs = ledger.filter((t) => t.account_id === acct.id && !t.is_hidden && !t.is_pending && !t.parent_transaction_id);
+    const transactions = new Set(group.filter((e) => e.payee && e.cents && txs.some((t) =>
+      t.posted_date === e.date && t.amount_cents === e.cents &&
+      (merchant(t.merchant_name) === merchant(e.payee) || merchant(t.raw_name) === merchant(e.raw)))).map((e) => ident(e.date, e.cents))).size;
+    const snapshots = group.filter((e) => !e.payee && e.cents && links.balances.get(acct.id)?.get(e.date) === e.cents);
+    const balances = new Set(snapshots.map((e) => e.date)).size;
+    if (!signals.length && !transactions && !balances) continue;
+    if (sameType) signals.push("type");
+    if ((mask && acct.mask && acct.mask !== mask) || ((type !== "other" || asset) && !sameType)
+      || (asset && assetKindOf(acct) && asset !== assetKindOf(acct))
+      || issuer && bank.length && institution.length && !bank.some((s) => institution.includes(s))) signals.push("conflict");
+    const score = { remembered: 256, name: 32, linked: 48, mask: 24, institution: 10, similar: 8, type: 2, conflict: 0 };
+    const overlap = transactions >= 2 || new Set(snapshots.map((e) => e.cents)).size >= 2 || (transactions && balances);
+    const rank = signals.reduce((sum, s) => sum + score[s], 0) + (overlap ? 24 : 0) + Number(!!(transactions + balances));
+    ranked.push({ id: acct.id, signals, transactions, balances, rank });
+  }
+  ranked.sort((a, b) => b.rank - a.rank || a.id.localeCompare(b.id));
+  const [top, second] = ranked;
+  const candidates = ranked.slice(0, 3).map(({ id, signals, transactions, balances }) => ({ id, signals, transactions, balances }));
+  const ambiguous = top && (top.signals.includes("conflict") || second?.rank === top.rank ||
+    (second?.rank >= 24 && !second.signals.some((s) => (s === "mask" || s === "name") && top.signals.includes(s))));
+  const reason: MonarchAccount["reason"] = saved ? saved.is_hidden ? "ambiguous" : "remembered"
+    : !top || top.rank < 8 || (/\b(closed|canceled|cancelled|retired)\b/i.test(name) && top.rank < 24) ? options.accounts.some((a) => key(a.name) === name) ? "ambiguous" : "new"
+    : ambiguous ? "ambiguous" : top.signals.includes("name") ? "name" : top.signals.includes("mask") ? "mask"
+    : top.transactions >= 2 || top.signals.includes("linked") ? "overlap" : top.balances >= 2 ? "balance" : "details";
+  const suggested_id = ["details", "mask", "overlap", "balance"].includes(reason) ? top.id : null;
+  const destination = reason === "new" ? "new" : reason === "remembered" || reason === "name" ? top.id : null;
+  return { asset, type, reason, suggested_id, destination, candidates, sourceMask };
+}
+
+export function demoBankMatch(state: Ledger, id: string): AccountCandidate | null {
+  const options = demoOptions(state);
+  const source = options.accounts.find((a) => a.id === id);
+  if (!source || !options.manual_ids.includes(id)) return null;
+  options.accounts = options.accounts.filter((a) => a.connection_id && !a.is_manual && !a.is_hidden
+    && a.visibility === source.visibility && a.owner_user_id === source.owner_user_id);
+  const base = { name: source.name, kind: source.account_type, mask: source.mask ?? undefined,
+    category: "", tags: [], notes: "", id: "", file: 0, raw: "", payee: "", cents: 0, date: "" };
+  const group: Entry[] = [base];
+  for (const tx of state.transactions) {
+    if (tx.account_id === id && !tx.is_hidden && !tx.is_pending && !tx.parent_transaction_id) {
+      group.push({ ...base, payee: tx.merchant_name, raw: tx.raw_name, date: tx.posted_date, cents: tx.amount_cents });
+    }
+  }
+  for (const [date, cents] of state.migration.balances.get(id) ?? []) group.push({ ...base, date, cents });
+  const result = demoSuggestions(group, options, state.transactions, state.migration);
+  return result.candidates.find((a) => a.id === (result.suggested_id ?? result.destination)) ?? null;
 }
 
 export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (t: Transaction, r: Rule) => boolean, revision?: string) {
@@ -179,6 +273,7 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
   const usedAccounts = new Set<string>();
   const accountRefs = new Map<string, string>();
   const destinationsByRef = new Map<string, string>();
+  const namesByRef = new Map<string, string>();
   for (const e of entries) {
     const label = key(e.name);
     if (e.accountRef) {
@@ -187,6 +282,7 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
         throw new Error("Two different accounts share the name “" + e.name + "”. Give them distinct names in all exports and try again.");
       }
       accountRefs.set(label, ref);
+      if (!namesByRef.has(ref)) namesByRef.set(ref, e.name);
     }
     if (!groups.has(label)) groups.set(label, []);
     groups.get(label)!.push(e);
@@ -200,16 +296,16 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
     const former = accountRef && [...state.migration.sourceRefs].find(([, ref]) => ref === accountRef)?.[0];
     const savedAlias = !links.accounts.has(alias) && former ? former : alias;
     const saved = byId(links.accounts.get(savedAlias) ?? "");
-    const names = options.accounts.filter((a) => key(a.name) === label);
-    const mask = label.match(/\b\d{4}\b/g)?.at(-1);
-    const masks = options.accounts.filter((a) => mask && a.mask === mask && !a.is_hidden && a.currency === "USD");
-    const reason = saved ? "remembered" : names.length === 1 && !names[0].is_hidden && names[0].currency === "USD"
-      ? "name" : names.length ? "ambiguous" : masks.length === 1 ? "mask" : masks.length ? "ambiguous" : "new";
-    const target = attach?.bank_id ?? ((choice?.target === "new" || grouped(name)) && saved ? saved.id : choice?.target) ??
-      (saved?.id ?? (reason === "name" ? names[0].id : reason === "new" ? "new" : null));
+    const { reason, candidates, suggested_id, destination, asset, type, sourceMask } = demoSuggestions(group, options, ledger, state.migration, saved);
+    const target = attach?.bank_id ?? ((choice?.target === "new" || grouped(name)) && saved ? destination : choice?.target) ?? destination;
+    const firstName = accountRef && namesByRef.get(accountRef);
+    const blockerStart = plan.blockers.length;
     const dates = group.map((e) => e.date).sort();
     const balances = group.filter((e) => !e.payee).sort((a, b) => b.date.localeCompare(a.date));
     const sign = !attach && (choice?.invert_balances ?? links.inverted.has(savedAlias)) ? -1 : 1;
+    if (target !== "skip" && new Set(group.map((e) => e.mask).filter((m) => m && /^\d{4}$/.test(m))).size > 1) {
+      plan.blockers.push(name + " has different last four digits. Give separate accounts distinct names or skip it.");
+    }
     if (accountRef && target !== "skip" && links.sourceRefs.has(alias) && links.sourceRefs.get(alias) !== accountRef) {
       plan.blockers.push(name + " was used for a different Monarch account ID. Give this account a distinct name in your files or skip it.");
     }
@@ -217,7 +313,9 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
       plan.blockers.push("Link the existing history for " + name + " before choosing a new account.");
     }
     const info: MonarchAccount = {
-      name, reason, target, remembered_id: saved?.id ?? null, skip_balances: choice?.skip_balances ?? false, suggested_id: reason === "mask" ? masks[0].id : null, account_type: choice?.account_type ?? guessType(name),
+      name, reason, target, source_mask: sourceMask ?? null, remembered_id: saved?.id ?? null, skip_balances: choice?.skip_balances ?? false, suggested_id, candidates, account_type: choice?.account_type ?? type,
+      asset_kind: choice?.account_type ? choice.asset_kind ?? null : asset,
+      same_source_as: firstName && firstName !== name ? firstName : null, issues: plan.blockers.slice(blockerStart),
       visibility: choice?.visibility ?? "shared", before: choice?.before ?? null, invert_balances: sign < 0,
       closed_on: target === "new" && !choice?.skip_balances ? choice?.closed_on ?? null : null,
       transactions: group.length - balances.length, balances: balances.length, from: dates[0], to: dates.at(-1)!,
@@ -232,8 +330,8 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
     }
     if (target === "new") {
       account = { id: id(), connection_id: null, owner_user_id: state.currentUserId, visibility: info.visibility,
-        external_id: null, name, mask: null, institution_name: "Monarch Import", account_type: info.account_type,
-        account_subtype: null, currency: "USD", current_balance_cents: 0, available_balance_cents: null,
+        external_id: null, name, mask: info.asset_kind ? null : sourceMask ?? null, institution_name: "Monarch Import", account_type: info.account_type,
+        account_subtype: info.asset_kind ?? null, currency: "USD", current_balance_cents: 0, available_balance_cents: null,
         is_manual: true, is_hidden: false, created_at: now, updated_at: now };
       accounts.push(account);
       links.manual.add(account.id);
@@ -242,7 +340,11 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
     targets.set(label, { account, info });
     if (!account) {
       summary.balance_excluded += info.balances;
-      if (target !== "skip") plan.blockers.push("Choose a destination for " + name + ".");
+      if (target !== "skip") {
+        info.target = null;
+        info.excluded_rows = info.transactions;
+        plan.blockers.push("Choose a destination for " + name + ".");
+      }
       continue;
     }
     const acct = account;
@@ -253,6 +355,12 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
     }
     info.visibility = acct.visibility;
     info.account_type = acct.account_type;
+    info.asset_kind = assetKindOf(acct);
+    if (info.asset_kind && acct.owner_user_id !== state.currentUserId) {
+      const issue = "Only the owner can import values to " + acct.name + ". Select a different destination or skip the account.";
+      info.issues?.push(issue);
+      plan.blockers.push(issue);
+    }
     info.bank_from = ledger.filter((t) => t.account_id === acct.id && !t.is_pending && t.external_id).map((t) => t.posted_date).sort()[0] ?? null;
     const participates = group.some((row) => !omitted.has(row) && (row.payee ? !info.before || row.date < info.before : !info.skip_balances));
     if (participates) usedAccounts.add(acct.id);
@@ -278,15 +386,20 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
       const first = !visited.has(b.date);
       visited.add(b.date);
       const incoming = sign * b.cents;
+      if (info.asset_kind && incoming < 0) {
+        const issue = name + " has negative asset values. Reverse the balance signs, exclude balances or choose a different type.";
+        if (!plan.blockers.includes(issue)) { plan.blockers.push(issue); info.issues?.push(issue); }
+        continue;
+      }
       const kept = history.get(b.date);
       if (kept !== undefined) {
         info.balance_kept++;
         if (kept === incoming) summary.balance_duplicates++;
         else {
-          const closing = links.closing.get(acct.id) === b.date;
-          const previous = first && !closing && state.migration.balances.get(acct.id)?.has(b.date);
+          const manual = links.closing.get(acct.id) === b.date || links.manualValues.get(acct.id)?.has(b.date);
+          const previous = first && !manual && state.migration.balances.get(acct.id)?.has(b.date);
           const replaced = !!previous && !!choice?.replace_imported_balances;
-          plan.balance_conflicts.push({ date: b.date, account_name: name, incoming, kept, source: closing ? "manual" : previous ? "monarch_import" : "earlier file row", replaced });
+          plan.balance_conflicts.push({ date: b.date, account_name: name, incoming, kept, source: manual ? "manual" : previous ? "monarch_import" : "earlier file row", replaced });
           if (replaced) {
             info.balance_kept--;
             summary.balance_replaced++;
@@ -325,7 +438,9 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
     const history = links.balances.get(account.id)!;
     if (date > new Date().toISOString().slice(0, 10) || history.get(date) ||
         Array.from(targets.values()).some((t) => t.account?.id === account.id && t.info.to > date)) {
-      plan.blockers.push("Choose a closing date for " + info.name + " after the last nonzero balance and all activity, no later than today.");
+      const issue = "Choose a closing date for " + info.name + " after the last nonzero balance and all activity, no later than today.";
+      info.issues?.push(issue);
+      plan.blockers.push(issue);
       continue;
     }
     if (!history.has(date)) {

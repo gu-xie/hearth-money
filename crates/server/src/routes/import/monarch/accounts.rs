@@ -53,130 +53,13 @@ fn summarize(sources: &Sources) -> BTreeMap<String, SourceSummary> {
     groups
 }
 
-/// Different names across providers are common. Only suggest a destination
-/// when at least two distinct charges agree or a stable Monarch ID is known.
-/// The user must confirm any match inferred from financial activity.
-fn overlap_hints(ledger: &Ledger, sources: &Sources) -> HashMap<String, HashSet<String>> {
-    let mut days: HashMap<_, Vec<_>> = HashMap::new();
-    let mut ids: HashMap<_, Vec<_>> = HashMap::new();
-    let eligible: HashSet<_> = ledger
-        .options
-        .accounts
-        .iter()
-        .filter(|a| !a.is_hidden && a.currency == "USD")
-        .map(|a| a.id.as_str())
-        .collect();
-    for (id, source) in ledger.links.keys() {
-        if let Some(reference) = source.strip_prefix("id:") {
-            if eligible.contains(id.as_str()) {
-                ids.entry(reference).or_default().push(id);
-            }
-        }
-    }
-    for t in &ledger.existing {
-        if t.parent_transaction_id.is_none()
-            && !t.is_hidden
-            && !t.is_pending
-            && eligible.contains(t.account_id.as_str())
-        {
-            days.entry((t.posted_date.as_str(), t.amount_cents))
-                .or_default()
-                .push(t);
-        }
-    }
-    let mut hints: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut first = HashMap::new();
-    for incoming in &sources.transactions {
-        let tx = &incoming.tx;
-        let label = key(&tx.account_external_id);
-        if let Some(accounts) = tx
-            .external_id
-            .as_deref()
-            .and_then(|reference| ids.get(reference))
-        {
-            hints
-                .entry(label.clone())
-                .or_default()
-                .extend(accounts.iter().copied().cloned());
-        }
-        let slot = (tx.posted_date.as_str(), tx.amount_cents);
-        if let Some(candidates) = days.get(&slot) {
-            for existing in candidates {
-                if super::matching::same_name(existing, tx)
-                    && *first
-                        .entry((label.clone(), &existing.account_id))
-                        .or_insert(slot)
-                        != slot
-                {
-                    hints
-                        .entry(label.clone())
-                        .or_default()
-                        .insert(existing.account_id.clone());
-                }
-            }
-        }
-    }
-    hints
-}
-
-fn suggest(
-    ledger: &Ledger,
-    label: &str,
-    hints: Option<&HashSet<String>>,
-    remembered: Option<&AccountAlias>,
-) -> (Option<String>, &'static str, Option<String>) {
-    if let Some(alias) = remembered {
-        let id = &alias.target;
-        if !ledger
-            .options
-            .accounts
-            .iter()
-            .any(|a| a.id == *id && !a.is_hidden && a.currency == "USD")
-        {
-            return (None, "ambiguous", None);
-        }
-        return (Some(id.clone()), "remembered", None);
-    }
-    let available = &ledger.options.accounts;
-    let by_name: Vec<_> = available.iter().filter(|a| key(&a.name) == label).collect();
-    if let [account] = by_name.as_slice() {
-        if !account.is_hidden
-            && account.currency.eq_ignore_ascii_case("USD")
-            && hints.is_none_or(|other| other.iter().all(|id| *id == account.id))
-        {
-            return (Some(account.id.clone()), "name", None);
-        }
-    }
-    if !by_name.is_empty() {
-        return (None, "ambiguous", None);
-    }
-    // A mask is a clue, never an identity. In particular two cards may have
-    // the same last four and belong to different household members.
-    let digits = label
-        .split(|c: char| !c.is_ascii_digit())
-        .rfind(|s| s.len() == 4);
-    if let Some(mask) = digits {
-        let candidates: Vec<_> = available
-            .iter()
-            .filter(|a| a.mask.as_deref() == Some(mask) && !a.is_hidden && a.currency == "USD")
-            .collect();
-        if let [a] = candidates.as_slice() {
-            if hints.is_some_and(|other| other.iter().any(|id| *id != a.id)) {
-                return (None, "ambiguous", None);
-            }
-            return (None, "mask", Some(a.id.clone()));
-        }
-        if !candidates.is_empty() {
-            return (None, "ambiguous", None);
-        }
-    }
-    if let Some(hints) = hints {
-        if hints.len() == 1 {
-            return (None, "overlap", hints.iter().next().cloned());
-        }
-        return (None, "ambiguous", None);
-    }
-    (Some("new".into()), "new", None)
+pub(super) fn can_link(source: &Account, bank: &Account) -> bool {
+    bank.connection_id.is_some()
+        && !bank.is_manual
+        && !bank.is_hidden
+        && bank.currency == "USD"
+        && source.visibility == bank.visibility
+        && source.owner_user_id == bank.owner_user_id
 }
 
 impl Plan {
@@ -188,15 +71,17 @@ impl Plan {
     ) -> ApiResult<Sources> {
         let source = ledger.account(&attach.manual_id)?;
         let bank = ledger.account(&attach.bank_id)?;
-        if !ledger.options.manual_ids.contains(&source.id)
-            || bank.connection_id.is_none()
-            || bank.is_manual
-            || bank.is_hidden
-            || source.visibility != bank.visibility
-            || source.owner_user_id != bank.owner_user_id
-        {
+        if !ledger.options.manual_ids.contains(&source.id) || !can_link(source, bank) {
             return Err(ApiError::bad_request("Choose your imported account and a connected bank account with the same owner and sharing setting."));
         }
+        Self::manual_data(conn, ledger, source)
+    }
+
+    pub(super) fn manual_data(
+        conn: &Connection,
+        ledger: &Ledger,
+        source: &Account,
+    ) -> ApiResult<Sources> {
         let mut data = Sources::default();
         for tx in &ledger.existing {
             if tx.account_id != source.id || tx.parent_transaction_id.is_some() {
@@ -246,6 +131,7 @@ impl Plan {
 
     pub(super) fn map_accounts(
         &mut self,
+        conn: &Connection,
         ledger: &Ledger,
         user_id: &str,
         input: &MigrationInput,
@@ -253,7 +139,11 @@ impl Plan {
     ) -> ApiResult<()> {
         let mut first_posted: HashMap<&str, &str> = HashMap::new();
         for t in &ledger.existing {
-            if !t.is_pending && t.external_id.is_some() && t.parent_transaction_id.is_none() {
+            if !t.is_pending
+                && !t.is_hidden
+                && t.external_id.is_some()
+                && t.parent_transaction_id.is_none()
+            {
                 let date = first_posted.entry(&t.account_id).or_insert(&t.posted_date);
                 if t.posted_date.as_str() < *date {
                     *date = &t.posted_date;
@@ -263,9 +153,10 @@ impl Plan {
         let hints = if input.attach.is_some() {
             HashMap::new()
         } else {
-            overlap_hints(ledger, sources)
+            suggestions::history(conn, ledger, sources)?
         };
         let mut grouped = Vec::new();
+        let mut source_labels = HashMap::new();
         for (label, group) in summarize(sources) {
             let saved_name = ledger
                 .aliases
@@ -280,8 +171,27 @@ impl Plan {
                 })
             });
             let remembered = saved_name.or(renamed);
-            let (suggestion, reason, suggested_id) =
-                suggest(ledger, &label, hints.get(&label), remembered);
+            let suggestions::Suggestion {
+                target: suggestion,
+                reason,
+                suggested_id,
+                candidates,
+                kind,
+                asset,
+            } = suggestions::suggest(
+                ledger,
+                &label,
+                hints.get(&label),
+                remembered,
+                sources.details.get(&label),
+            );
+            let same_source_as = identity.and_then(|id| {
+                let first = source_labels
+                    .entry(id)
+                    .or_insert_with(|| group.name.clone());
+                (*first != group.name).then(|| first.clone())
+            });
+            let blocker_start = self.preview.blockers.len();
             // The older balance importer marked its manual accounts but
             // had no alias table. Offer the same compare-before-moving flow.
             let legacy = suggestion
@@ -313,6 +223,19 @@ impl Plan {
             } else {
                 mapping.map(|m| m.target.clone()).or(suggestion)
             };
+            // Keep only a validated, explicit last-four column for a future
+            // bank connection. Digits inferred from the label stay a hint.
+            let mut masks = sources
+                .details
+                .get(&label)
+                .into_iter()
+                .flatten()
+                .filter_map(|d| d.mask.as_ref());
+            let source_mask = masks.next().cloned();
+            if selected.as_deref() != Some("skip") && masks.any(|m| Some(m) != source_mask.as_ref())
+            {
+                self.preview.blockers.push(format!("{} has different last four digits in these files. Give separate accounts distinct names or skip this account.",group.name));
+            }
             let before = mapping
                 .and_then(|m| m.before.clone())
                 .filter(|d| !d.is_empty());
@@ -368,15 +291,28 @@ impl Plan {
             }
             let account_type = mapping
                 .and_then(|m| m.account_type)
+                .or(kind)
                 .unwrap_or_else(|| infer_monarch_account_type(&group.name));
+            let asset_kind = if account_type != AccountType::Other {
+                None
+            } else if let Some(m) = mapping.filter(|m| m.account_type.is_some()) {
+                m.asset_kind
+            } else {
+                asset
+            };
             let visibility = mapping
                 .and_then(|m| m.visibility)
                 .unwrap_or(AccountVisibility::Shared);
             let mut info = AccountPlan {
                 name: group.name.clone(),
+                source_mask: source_mask.clone(),
                 target: selected.clone(),
                 reason,
                 suggested_id,
+                candidates,
+                same_source_as,
+                issues: self.preview.blockers[blocker_start..].to_vec(),
+                asset_kind,
                 remembered_id: remembered.map(|a| a.target.clone()),
                 account_type,
                 visibility,
@@ -415,10 +351,14 @@ impl Plan {
                         visibility,
                         external_id: None,
                         name: group.name,
-                        mask: None,
+                        mask: if asset_kind.is_none() {
+                            source_mask
+                        } else {
+                            None
+                        },
                         institution_name: "Monarch Import".into(),
                         account_type,
-                        account_subtype: None,
+                        account_subtype: asset_kind.map(|k| k.as_str().to_owned()),
                         currency: "USD".into(),
                         current_balance_cents: 0,
                         available_balance_cents: None,
@@ -439,6 +379,19 @@ impl Plan {
             };
             if let Some(account) = account {
                 info.account_type = account.account_type;
+                info.asset_kind = if account.account_type == AccountType::Other
+                    && account.is_manual
+                    && account.connection_id.is_none()
+                {
+                    AssetKind::from_subtype(account.account_subtype.as_deref())
+                } else {
+                    None
+                };
+                if info.asset_kind.is_some() && account.owner_user_id != user_id {
+                    let issue = format!("Only the owner can import values to {}. Select a different destination or skip the account.", account.name);
+                    info.issues.push(issue.clone());
+                    self.preview.blockers.push(issue);
+                }
                 info.visibility = account.visibility;
                 info.bank_from = first_posted.get(account.id.as_str()).map(|d| d.to_string());
                 info.current_after = Some(account.current_balance_cents);
@@ -466,6 +419,8 @@ impl Plan {
             let info = &mut self.preview.accounts[i];
             if let Some(target) = destination {
                 info.account_type = target.account.account_type;
+                info.asset_kind =
+                    AssetKind::from_subtype(target.account.account_subtype.as_deref());
                 info.visibility = target.account.visibility;
                 info.current_after = Some(target.account.current_balance_cents);
                 self.destinations
@@ -541,6 +496,7 @@ impl Plan {
                 );
             }
         }
+        let mut invalid_assets = HashSet::new();
         let mut visited = HashSet::new();
         for mut row in rows {
             let Some((index, id)) = self.destinations.get(&key(&row.account_name)) else {
@@ -553,6 +509,14 @@ impl Plan {
             }
             if info.invert_balances {
                 row.balance_cents = -row.balance_cents;
+            }
+            if info.asset_kind.is_some() && row.balance_cents < 0 {
+                if invalid_assets.insert(*index) {
+                    let issue = format!("{} has negative asset values. Reverse the balance signs, exclude balances or choose a different type.", info.name);
+                    info.issues.push(issue.clone());
+                    self.preview.blockers.push(issue);
+                }
+                continue;
             }
             let slot = (id.clone(), row.as_of_date.clone());
             let first = visited.insert(slot.clone());
@@ -634,10 +598,10 @@ impl Plan {
                     .get(&(id.clone(), date.clone()))
                     .is_some_and(|(balance, _)| *balance != 0)
             {
-                self.preview.blockers.push(format!(
-                    "Choose a closing date for {} after the last nonzero balance and all activity, no later than today.",
-                    info.name
-                ));
+                let issue = format!(
+                    "Choose a closing date for {} after the last nonzero balance and all activity, no later than today.", info.name);
+                info.issues.push(issue.clone());
+                self.preview.blockers.push(issue);
                 continue;
             }
             if !seen.contains_key(&(id.clone(), date.clone())) {

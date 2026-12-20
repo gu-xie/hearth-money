@@ -17,11 +17,11 @@ impl Plan {
             let a = &target.account;
             if target.create {
                 conn.execute(
-                    "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type,
-                        currency, current_balance_cents, is_manual, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'USD', ?7, 1, ?8, ?8)",
+                    "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, account_subtype,
+                        currency, current_balance_cents, is_manual, created_at, updated_at, mask)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?9, 'USD', ?7, 1, ?8, ?8, ?10)",
                     params![a.id, user_id, a.visibility.as_str(), a.name, a.institution_name,
-                        a.account_type.as_str(), target.current.unwrap_or_default(), now],
+                        a.account_type.as_str(), target.current.unwrap_or_default(), now, a.account_subtype, a.mask],
                 )?;
                 conn.execute(
                     "INSERT INTO monarch_manual_accounts (account_id) VALUES (?1)",

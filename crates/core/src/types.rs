@@ -214,6 +214,38 @@ pub enum AccountType {
     Other,
 }
 
+/// Physical assets use the same account and dated balances as the rest of
+/// the ledger. The subtype describes the asset, never a second balance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetKind {
+    RealEstate,
+    Vehicle,
+    Valuable,
+    OtherAsset,
+}
+
+impl AssetKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RealEstate => "real_estate",
+            Self::Vehicle => "vehicle",
+            Self::Valuable => "valuable",
+            Self::OtherAsset => "other_asset",
+        }
+    }
+
+    pub fn from_subtype(value: Option<&str>) -> Option<Self> {
+        match value? {
+            "real_estate" => Some(Self::RealEstate),
+            "vehicle" => Some(Self::Vehicle),
+            "valuable" => Some(Self::Valuable),
+            "other_asset" => Some(Self::OtherAsset),
+            _ => None,
+        }
+    }
+}
+
 impl AccountType {
     pub fn as_str(&self) -> &'static str {
         match self {

@@ -79,7 +79,7 @@ function parseHashRoute(hash: string): RouteId | null {
 
 export type ThemeMode = "dark" | "light";
 export type ThemePreference = "system" | ThemeMode;
-export type AccountBucketFilter = "all" | "banking" | "savings" | "investments";
+export type AccountBucketFilter = "all" | "banking" | "savings" | "investments" | "property";
 
 const PRIVACY_BLUR_STORAGE_KEY = "hearth_privacy_blur";
 const INTERACTIVE_DEMO_STORAGE_KEY = "hearth_interactive_demo";

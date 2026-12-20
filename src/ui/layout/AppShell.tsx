@@ -688,6 +688,21 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                               <span>Investments</span>
                             </span>
                           </button>
+                          <button
+                            type="button"
+                            className={`nav-acct-row ${route === "accounts" && accountBucketFilter === "property" ? "active" : ""}`}
+                            aria-pressed={route === "accounts" && accountBucketFilter === "property"}
+                            title="Track homes, vehicles and other assets"
+                            onClick={() => {
+                              navigateToAccounts("property");
+                              setMobileMenuOpen(false);
+                            }}
+                          >
+                            <span className="nav-acct-row-left">
+                              <span className="asset-icon small"><Icon name="home" size={14} /></span>
+                              <span>Property &amp; vehicles</span>
+                            </span>
+                          </button>
                         </div>
                       )}
                     </React.Fragment>

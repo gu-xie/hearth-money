@@ -1,9 +1,10 @@
-import type { Account, AccountType, AccountVisibility, Category } from "./types";
+import type { Account, AccountType, AccountVisibility, AssetKind, Category } from "./types";
 
 export interface MonarchOptions {
   accounts: Account[];
   categories: Category[];
   manual_ids: string[];
+  link_suggestions?: boolean;
 }
 
 export interface MonarchFile {
@@ -15,6 +16,7 @@ export interface MonarchFile {
 export interface AccountMapping {
   target: string;
   account_type?: AccountType;
+  asset_kind?: AssetKind | null;
   visibility?: AccountVisibility;
   before?: string | null;
   closed_on?: string | null;
@@ -39,11 +41,24 @@ export interface MonarchInput {
   attach?: { manual_id: string; bank_id: string };
 }
 
+export interface AccountCandidate {
+  id: string;
+  signals: Array<"remembered" | "name" | "linked" | "mask" | "institution" | "similar" | "type" | "conflict">;
+  transactions: number;
+  balances: number;
+}
+
 export interface MonarchAccount {
   name: string;
   target: string | null;
-  reason: "new" | "name" | "mask" | "overlap" | "remembered" | "ambiguous";
+  reason: "new" | "name" | "mask" | "overlap" | "balance" | "details" | "remembered" | "ambiguous";
   suggested_id: string | null;
+  // Optional while a hosted client may still be talking to an older Vault.
+  candidates?: AccountCandidate[];
+  source_mask?: string | null;
+  same_source_as?: string | null;
+  issues?: string[];
+  asset_kind?: AssetKind | null;
   remembered_id: string | null;
   account_type: AccountType;
   visibility: AccountVisibility;

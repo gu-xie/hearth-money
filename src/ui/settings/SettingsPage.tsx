@@ -2393,7 +2393,7 @@ export const SettingsPage: React.FC = () => {
                     {entry.created_at.slice(0, 19).replace("T", " ")}
                   </td>
                   <td>
-                    <span className="badge chip-shared">{entry.purpose}</span>
+                    <span className="badge chip-shared">{["zillow", "vinaudit"].includes(entry.provider_id) ? "Asset estimate" : entry.purpose}</span>
                   </td>
                   <td className="mono" style={{ fontSize: 11 }}>
                     <div>

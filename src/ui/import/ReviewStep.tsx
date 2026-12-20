@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { assetLabels } from "../../contracts/assets";
 import type { MonarchPreview, MonarchReceipt, MonarchRow, Resolution } from "../../contracts/monarch";
 import { useApp } from "../../state/AppContext";
 import { Icon } from "../shared/Icon";
@@ -77,7 +78,7 @@ function AccountTotals({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
           <div key={a.name} className="migration-destination-total">
             <div>
               <strong>{a.name}</strong>
-              <p>{skip ? "Skipped" : target ? "→ " + accountLabel(target) : combined ? "→ " + combined + " · Combined history" : "New manual account · " + (a.visibility === "private" ? "Only me" : "Household")}</p>
+              <p>{skip ? "Skipped" : target ? "→ " + accountLabel(target) : combined ? "→ " + combined + " · Combined history" : (a.asset_kind ? "New · " + assetLabels[a.asset_kind] : "New manual account") + " · " + (a.visibility === "private" ? "Only me" : "Household")}</p>
             </div>
             <div>{a.from}{a.to !== a.from && " – " + a.to}
               {!skip && <p>{[a.transactions ? a.new_rows.toLocaleString() + (w.input.attach ? " moved" : " new") + " · " + a.matched_rows.toLocaleString() + " matched" : "",
@@ -370,6 +371,9 @@ export function SuccessStep({ w, receipt, connect }: { w: Wizard; receipt: Monar
   const s = receipt.summary;
   const minutes = w.sync?.interval_minutes ?? 0;
   const period = minutes === 1440 ? "daily" : minutes === 60 ? "hourly" : minutes % 60 === 0 ? "every " + (minutes / 60) + " hours" : "every " + minutes + " minutes";
+  const assetCount = new Set(w.preview?.accounts.filter((a) => a.asset_kind && a.target && a.target !== "skip"
+    && (a.transactions > a.excluded_rows || (a.balances > 0 && !a.skip_balances))).map((a) => a.target === "new" ? "source:" + a.name : a.target)).size;
+  const manualCount = Math.max(0, s.manual_accounts - assetCount);
   const providers = w.preview?.accounts.map((a) => w.options.accounts.find((acct) => acct.id === a.target)?.connection_id);
   const unhealthy = w.connections.filter((c) => providers?.includes(c.id) && c.status !== "healthy");
   return (
@@ -389,6 +393,7 @@ export function SuccessStep({ w, receipt, connect }: { w: Wizard; receipt: Monar
           {s.uncategorized > 0 && <button className="btn btn-primary" onClick={() => navigateToTransactions("is:monarch is:uncategorized", "all")}>Review uncategorized</button>}
           {s.new_rows + s.matched_rows > 0 && <button className={"btn" + (!s.uncategorized ? " btn-primary" : "")} onClick={() => navigateToTransactions("is:monarch", "all")}>View Transactions <Icon name="chevron-right" /></button>}
           {s.balance_new + s.balance_duplicates + s.balance_conflicts > 0 && <button className="btn" onClick={() => { pendingNetWorthHistory.current = true; setRoute("reports"); }}>View net worth</button>}
+          {assetCount > 0 && <button className="btn btn-primary" onClick={() => navigateToAccounts("property")}>Manage assets <Icon name="chevron-right" /></button>}
           {!w.resume && <button className="btn btn-ghost" onClick={w.reset}>Import Another File</button>}
         </div>
       </section>
@@ -398,7 +403,8 @@ export function SuccessStep({ w, receipt, connect }: { w: Wizard; receipt: Monar
             <h3>Going forward</h3>
             {s.connected_accounts > 0 && <p>{countLabel(s.connected_accounts, "connected account")} · {w.localOnly ? "Local-only mode pauses bank sync." : !w.sync || w.localOnly === null ? "Check your sync schedule in Accounts." : w.sync.enabled ? "Auto-sync runs " + period + "." : currentUser?.role === "admin" ? "Auto-sync is off. Choose a schedule or sync manually in Accounts." : "Auto-sync is off. A household admin can turn it on."}</p>}
             {unhealthy.length > 0 && <p className="migration-warning">Check the connection for {unhealthy.map((c) => c.display_name).join(", ")} in Accounts.</p>}
-            {s.manual_accounts > 0 && <p>{countLabel(s.manual_accounts, "manual account")} without a live feed. Connect active accounts and compare eligible imports before merging. Closed accounts can stay manual.</p>}
+            {assetCount > 0 && <p>{countLabel(assetCount, "asset")} with dated history. Open Property &amp; vehicles to link a loan or update a value.</p>}
+            {manualCount > 0 && <p>{countLabel(manualCount, "manual account")} without a live feed. Connect active accounts and compare eligible imports before merging. Closed accounts can stay manual.</p>}
           </div>
           <button type="button" className="btn" onClick={() => {
             pendingConnectionHealth.current = s.connected_accounts > 0;

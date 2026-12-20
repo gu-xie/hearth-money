@@ -42,6 +42,10 @@ export type IconName =
   | "list"
   | "calendar"
   | "filter"
+  | "home"
+  | "car"
+  | "gem"
+  | "box"
   | "wallet"
   | "credit-card"
   | "trending-up"
@@ -386,6 +390,14 @@ export const Icon: React.FC<IconProps> = ({ name, size = 15, className }) => {
           <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
         </svg>
       );
+    case "home":
+      return <svg {...common}><path d="m3 10 9-8 9 8v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z" /></svg>;
+    case "car":
+      return <svg {...common}><path d="m4 10 2.6-5h10.8l2.6 5m0 0a2 2 0 0 1 2 2v6H2v-6a2 2 0 0 1 2-2zM5 18v2m14-2v2M5 14h2m10 0h2" /></svg>;
+    case "gem":
+      return <svg {...common}><path d="M2 9 7 3h10l5 6-10 13zM2 9h20M8 9l4-6 4 6-4 13z" /></svg>;
+    case "box":
+      return <svg {...common}><path d="m3 7 9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5" /></svg>;
     case "wallet":
       return (
         <svg {...common}>

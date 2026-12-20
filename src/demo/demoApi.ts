@@ -1,4 +1,5 @@
-import { demoMigration, demoOptions, emptyMigration } from "./monarch";
+import { assetKindOf, sameAssetName, type AssetDetails, type AssetIndex, type AssetSave } from "../contracts/assets";
+import { demoBankMatch, demoMigration, demoOptions, emptyMigration } from "./monarch";
 import type { MonarchInput } from "../contracts/monarch";
 import type {
   Account,
@@ -1770,9 +1771,77 @@ export const demoApi = {
     return state.accounts.filter((a) => ids.has(a.id));
   },
 
+  async getAssets(): Promise<AssetIndex> {
+    const accounts = await this.getAccounts();
+    const assets = accounts.filter(assetKindOf).map((a) => {
+      const as_of_date = [...(state.migration.balances.get(a.id)?.keys() ?? [])].sort().at(-1) ?? null;
+      const source = !as_of_date ? null : state.migration.manualValues.get(a.id)?.has(as_of_date)
+        || state.migration.closing.get(a.id) === as_of_date ? "manual" : "monarch_import";
+      return { account_id: a.id, as_of_date, source, loan_id: state.migration.assetLinks.get(a.id)?.loan_id ?? null };
+    });
+    return { assets, access: { demo: true, local_only: state.localOnlyMode, zillow: false, vinaudit: false } };
+  },
+
+  async getAsset(id: string): Promise<AssetDetails> {
+    const account = (await this.getAccounts()).find((a) => a.id === id && a.is_manual && a.account_type === "other");
+    if (!account) throw new Error("Asset unavailable.");
+    const links = state.migration.assetLinks.get(id);
+    const history = [...(state.migration.balances.get(id) ?? [])].sort(([a], [b]) => b.localeCompare(a))
+      .map(([as_of_date, value_cents]) => ({
+        as_of_date, value_cents,
+        source: state.migration.manualValues.get(id)?.has(as_of_date) || state.migration.closing.get(id) === as_of_date ? "manual" : "monarch_import",
+      }));
+    return { account, history, loan_id: links?.loan_id ?? null,
+      reference: account.owner_user_id === state.currentUserId ? links?.reference ?? null : null };
+  },
+
+  async saveAsset(input: AssetSave): Promise<Account> {
+    const { name, kind, visibility, reference, loan_id, valuation } = input;
+    const links = state.migration.assetLinks;
+    const existing = input.id ? (await this.getAsset(input.id)).account : null;
+    if (existing && (existing.owner_user_id !== state.currentUserId || input.expected_updated_at !== existing.updated_at)) {
+      throw new Error("Reopen this asset to review the latest changes.");
+    }
+    if (!existing && !valuation) throw new Error("Add a starting value for this asset.");
+    if (!existing && !input.confirm_separate && (await this.getAccounts()).some((a) => sameAssetName(a, name))) {
+      throw new Error("An asset with this name already exists. Update it or confirm a separate asset.");
+    }
+    if (reference && state.accounts.some((a) => a.id !== input.id && a.owner_user_id === state.currentUserId
+      && links.get(a.id)?.reference === reference)) throw new Error("You already track this asset. Edit it in Accounts.");
+    if (loan_id && (!(await this.getAccounts()).some((a) => a.id === loan_id && !a.is_hidden
+      && ["mortgage", "loan"].includes(a.account_type) && a.visibility === visibility)
+      || [...links].some(([id, l]) => id !== input.id && l.loan_id === loan_id))) throw new Error("Choose an available loan with the same visibility.");
+    const history = state.migration.balances.get(input.id ?? "") ?? new Map<string, number>();
+    const manual = state.migration.manualValues.get(input.id ?? "") ?? new Set<string>();
+    if (valuation) {
+      const { as_of_date, value_cents, replace_cents } = valuation;
+      const kept = history.get(as_of_date);
+      if (kept !== value_cents) {
+        if (kept !== replace_cents) throw new Error("Confirm the value being replaced.");
+        history.set(as_of_date, value_cents);
+        manual.add(as_of_date);
+      }
+    }
+    const account = existing ?? await this.createManualAccount({
+      name, visibility, account_type: "other", institution_name: "Manual", current_balance_cents: 0,
+    });
+    const latest = [...history.keys()].sort().at(-1);
+    Object.assign(account, { name, visibility, account_subtype: kind, available_balance_cents: null,
+      current_balance_cents: latest ? history.get(latest) : account.current_balance_cents, updated_at: new Date().toISOString() });
+    links.set(account.id, { reference, loan_id });
+    state.migration.balances.set(account.id, history);
+    state.migration.manualValues.set(account.id, manual);
+    return account;
+  },
+
   async updateAccount(id: string, patch: Partial<Pick<Account, "name" | "visibility" | "is_hidden" | "current_balance_cents">>): Promise<Account> {
     const idx = state.accounts.findIndex((a) => a.id === id);
     if (idx === -1) throw new Error("Account not found");
+    if (patch.visibility !== undefined || patch.is_hidden !== undefined) {
+      for (const [accountId, link] of state.migration.assetLinks) {
+        if (accountId === id || link.loan_id === id) link.loan_id = null;
+      }
+    }
     state.accounts[idx] = { ...state.accounts[idx], ...patch, updated_at: NOW_ISO };
     return state.accounts[idx];
   },
@@ -1808,12 +1877,18 @@ export const demoApi = {
   },
 
   async deleteAccount(id: string): Promise<void> {
+    state.migration.assetLinks.delete(id);
+    state.migration.manualValues.delete(id);
+    state.migration.balances.delete(id);
+    for (const link of state.migration.assetLinks.values()) {
+      if (link.loan_id === id) link.loan_id = null;
+    }
     state.accounts = state.accounts.filter((a) => a.id !== id);
     state.transactions = state.transactions.filter((t) => t.account_id !== id);
   },
 
   async getNetWorth(months: number | "all" = 12): Promise<NetWorthPoint[]> {
-    const accts = await this.getAccounts();
+    const accts = (await this.getAccounts()).filter((a) => !a.is_hidden);
     let currentAssets = 0;
     let currentLiabilities = 0;
     for (const a of accts) {
@@ -1850,7 +1925,7 @@ export const demoApi = {
       for (const a of history) {
         const snapshots = state.migration.balances.get(a.id)!;
         const date = [...snapshots.keys()].filter((d) => d.slice(0, 7) <= ym).sort().at(-1);
-        if (labels.includes(ym) && !state.migration.manual.has(a.id)) continue;
+        if (labels.includes(ym) && !state.migration.manual.has(a.id) && !assetKindOf(a)) continue;
         const value = date ? snapshots.get(date)! : 0;
         const current = labels.includes(ym) ? a.current_balance_cents : 0;
         point.assets_cents += Math.max(value, 0) - Math.max(current, 0);
@@ -3158,6 +3233,10 @@ export const demoApi = {
 
   async getMonarchOptions() {
     return demoOptions(state);
+  },
+
+  async suggestBank(id: string) {
+    return demoBankMatch(state, id);
   },
 
   async previewMonarch(input: MonarchInput) {
