@@ -481,11 +481,30 @@ fn plan_with_imports(
         }
     }
 
-    // Pass 1b (H57 + H63): Reserve and promote removed-pending settlements BEFORE any
-    // unbound historical overlap or ordinary pending-vs-pending duplicate check runs.
-    // This guarantees that `[Q, B]` and `[B, Q]` (with `removed = [P]`) both promote `P -> B`
-    // while keeping unbound posted `A` and distinct incoming pending `Q` intact.
+    // Pass 1b (H57 + H63 + H67): Score ALL candidate `(incoming posted, removed pending)`
+    // settlement pairs across the batch and assign them in order-independent priority order
+    // BEFORE any unbound historical overlap or ordinary pending-vs-pending duplicate check runs.
+    // This guarantees permutation invariance (`[Q, B]` vs `[B, Q]` and `[C, B]` vs `[B, C]`):
+    //   1. Posted rows that do NOT already match an exact same-date unbound historical purchase
+    //      win settlement priority over backfill rows that do (H67).
+    //   2. Posted rows whose `authorized_date` matches the pending row's date win next.
+    //   3. Posted dates on or after the pending date beat earlier dates.
+    //   4. Higher merchant similarity and smaller date distance break remaining ties.
     if !removed_external_ids.is_empty() {
+        struct SettlementCandidate<'a> {
+            no_unbound_exact_match: bool,
+            auth_date_matches: bool,
+            posted_on_or_after: bool,
+            sim_micros: i64,
+            neg_day_diff: i64,
+            inc_ext_id: String,
+            ex_id: String,
+            row: usize,
+            ex: &'a Transaction,
+            fp: String,
+        }
+        let mut settlement_candidates: Vec<SettlementCandidate<'_>> = Vec::new();
+
         for (row, inc) in incoming.iter().enumerate() {
             if pass1_resolved[row] || inc.is_pending {
                 continue;
@@ -500,7 +519,54 @@ fn plan_with_imports(
                     &inc.merchant_name
                 },
             );
-            let mut best_removed: Option<(&Transaction, f64, i64)> = None;
+            let raw_fp = compute_fingerprint(
+                account_id,
+                &inc.posted_date,
+                inc.amount_cents,
+                &inc.raw_name,
+            );
+            let has_merchant = !normalize_merchant(if inc.merchant_name.is_empty() {
+                &inc.raw_name
+            } else {
+                &inc.merchant_name
+            })
+            .is_empty();
+            let has_statement = !normalize_merchant(&inc.raw_name).is_empty();
+            let has_unbound_exact_match = by_date_amount
+                .get(&(
+                    inc.posted_date.as_str(),
+                    inc.amount_cents,
+                    inc.currency.as_str(),
+                ))
+                .into_iter()
+                .flatten()
+                .copied()
+                .any(|t| {
+                    !t.is_pending
+                        && t.external_id.is_none()
+                        && !matched_existing_ids.contains(&t.id)
+                        && ((has_merchant
+                            && (t.fingerprint == fp
+                                || compute_fingerprint(
+                                    account_id,
+                                    &t.posted_date,
+                                    t.amount_cents,
+                                    &t.merchant_name,
+                                ) == fp))
+                            || (has_statement
+                                && (t.fingerprint == raw_fp
+                                    || compute_fingerprint(
+                                        account_id,
+                                        &t.posted_date,
+                                        t.amount_cents,
+                                        &t.raw_name,
+                                    ) == raw_fp))
+                            || merchant_similarity(&t.merchant_name, &inc.merchant_name)
+                                .max(merchant_similarity(&t.raw_name, &inc.raw_name))
+                                .max(merchant_similarity(&t.merchant_name, &inc.raw_name))
+                                >= config.min_cross_connector_similarity)
+                });
+
             for &ex in &pending {
                 if inc.currency != ex.currency || matched_existing_ids.contains(&ex.id) {
                     continue;
@@ -528,29 +594,51 @@ fn plan_with_imports(
                 if sim < config.min_merchant_similarity {
                     continue;
                 }
-                let is_better = match best_removed {
-                    None => true,
-                    Some((_, best_sim, best_days)) => {
-                        sim > best_sim + 1e-6
-                            || ((sim - best_sim).abs() <= 1e-6 && day_diff < best_days)
-                    }
-                };
-                if is_better {
-                    best_removed = Some((ex, sim, day_diff));
-                }
-            }
-            if let Some((ex, _, _)) = best_removed {
-                matched_existing_ids.insert(ex.id.clone());
-                summary.promoted_pending += 1;
-                decisions_by_row[row] = Some(ReconcileDecision {
-                    incoming: inc.clone(),
-                    action: ReconcileAction::PromotePending {
-                        existing_id: ex.id.clone(),
-                        fingerprint: fp,
-                    },
+                let auth_date_matches = inc.authorized_date.as_deref().is_some_and(|a| {
+                    a == ex.posted_date.as_str()
+                        || ex.authorized_date.as_deref().is_some_and(|ea| a == ea)
                 });
-                pass1_resolved[row] = true;
+                let posted_on_or_after = inc.posted_date.as_str() >= ex.posted_date.as_str();
+                settlement_candidates.push(SettlementCandidate {
+                    no_unbound_exact_match: !has_unbound_exact_match,
+                    auth_date_matches,
+                    posted_on_or_after,
+                    sim_micros: (sim * 1_000_000.0).round() as i64,
+                    neg_day_diff: -day_diff,
+                    inc_ext_id: inc.external_id.clone().unwrap_or_default(),
+                    ex_id: ex.id.clone(),
+                    row,
+                    ex,
+                    fp: fp.clone(),
+                });
             }
+        }
+
+        settlement_candidates.sort_by(|a, b| {
+            b.no_unbound_exact_match
+                .cmp(&a.no_unbound_exact_match)
+                .then_with(|| b.auth_date_matches.cmp(&a.auth_date_matches))
+                .then_with(|| b.posted_on_or_after.cmp(&a.posted_on_or_after))
+                .then_with(|| b.sim_micros.cmp(&a.sim_micros))
+                .then_with(|| b.neg_day_diff.cmp(&a.neg_day_diff))
+                .then_with(|| a.inc_ext_id.cmp(&b.inc_ext_id))
+                .then_with(|| a.ex_id.cmp(&b.ex_id))
+        });
+
+        for cand in settlement_candidates {
+            if pass1_resolved[cand.row] || matched_existing_ids.contains(&cand.ex.id) {
+                continue;
+            }
+            matched_existing_ids.insert(cand.ex.id.clone());
+            summary.promoted_pending += 1;
+            decisions_by_row[cand.row] = Some(ReconcileDecision {
+                incoming: incoming[cand.row].clone(),
+                action: ReconcileAction::PromotePending {
+                    existing_id: cand.ex.id.clone(),
+                    fingerprint: cand.fp,
+                },
+            });
+            pass1_resolved[cand.row] = true;
         }
     }
 
@@ -774,7 +862,14 @@ fn plan_with_imports(
             .filter(|t| {
                 // Once a Monarch charge is claimed by a posted bank ID, a
                 // different bank ID is a different purchase, even at the same shop.
+                // Also exclude explicitly removed pending rows (H66): if Pass 1b did not
+                // promote them to a posted settlement, the removal loop will delete them,
+                // so a distinct incoming pending replacement must NOT skip itself as a duplicate.
                 !(matched_existing_ids.contains(&t.id)
+                    || (t.is_pending
+                        && t.external_id
+                            .as_deref()
+                            .is_some_and(|id| removed_external_ids.contains(id)))
                     || (imported.contains(&t.id)
                         && t.external_id.is_some()
                         && inc.external_id.is_some()))

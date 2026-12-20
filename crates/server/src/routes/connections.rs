@@ -1956,8 +1956,23 @@ async fn run_connection_sync(
                                     {
                                         if target_hidden != 0 {
                                             // Owner hid the linked target account (private or shared):
-                                            // keep the link intact and skip materializing a duplicate so
-                                            // hiding a private account can NEVER resurrect it as a Shared account.
+                                            // refresh the secondary link's provider metadata (H65) and
+                                            // keep the link intact without materializing a duplicate so
+                                            // hiding a private account can NEVER resurrect it as Shared.
+                                            conn.execute(
+                                                "UPDATE connection_account_links
+                                                 SET source_name = ?1, source_institution = ?2,
+                                                     source_mask = ?3, updated_at = ?4
+                                                 WHERE connection_id = ?5 AND external_id = ?6",
+                                                rusqlite::params![
+                                                    acct.name,
+                                                    acct.institution_name,
+                                                    acct.mask,
+                                                    now_str,
+                                                    record.id,
+                                                    acct.external_id,
+                                                ],
+                                            )?;
                                             claimed_dedup_targets.insert(target_id.clone());
                                             result.deduplicated_accounts += 1;
                                             if requester_can_see(&target_vis, &target_owner) {
@@ -3002,7 +3017,7 @@ fn evaluate_duplicate_pair_evidence(
     }
     let mask_matches = matches!((&prim_mask, &dup_mask), (Some(a), Some(b)) if a == b);
     let name_matches = !dup_provider_label.is_empty()
-        && dup_provider_label.len() >= 4
+        && dup_provider_label.chars().count() >= 4
         && dup_provider_label == prim_provider_label;
     let bal_close = balances_close(primary.current_balance_cents, dup.current_balance_cents);
     let tx_overlap = count_account_tx_overlap(conn, &primary.id, &dup.id);
@@ -3306,35 +3321,41 @@ async fn merge_duplicate_account(
         // 2. Merge compatible overlapping transactions into primary, preserving all edits & provenance.
         let mut deduped_txs = 0usize;
         let mut removed_tx_ids: Vec<String> = Vec::new();
+        let mut modified_surviving_tx_ids: HashSet<String> = HashSet::new();
         for pair in &plan.merge_pairs {
-            tx.execute(
+            let copied_tags = tx.execute(
                 "INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id)
                  SELECT ?1, tag_id FROM transaction_tags WHERE transaction_id = ?2",
                 rusqlite::params![&pair.prim_tx_id, &pair.dup_tx_id],
             )?;
+            let mut modified_prim = copied_tags > 0;
             if let Some(ref note) = pair.copy_notes {
                 tx.execute(
                     "UPDATE transactions SET notes = ?1, updated_at = ?2 WHERE id = ?3",
                     rusqlite::params![note, &now, &pair.prim_tx_id],
                 )?;
+                modified_prim = true;
             }
             if let Some(ref cat) = pair.copy_category {
                 tx.execute(
                     "UPDATE transactions SET category_id = ?1, updated_at = ?2 WHERE id = ?3",
                     rusqlite::params![cat, &now, &pair.prim_tx_id],
                 )?;
+                modified_prim = true;
             }
             if pair.copy_lock {
                 tx.execute(
                     "UPDATE transactions SET user_locked_category = 1, updated_at = ?1 WHERE id = ?2",
                     rusqlite::params![&now, &pair.prim_tx_id],
                 )?;
+                modified_prim = true;
             }
             if pair.copy_reviewed {
                 tx.execute(
                     "UPDATE transactions SET is_reviewed = 1, updated_at = ?1 WHERE id = ?2",
                     rusqlite::params![&now, &pair.prim_tx_id],
                 )?;
+                modified_prim = true;
             }
             if let Some(ref partner_id) = pair.copy_transfer_pair {
                 tx.execute(
@@ -3345,11 +3366,16 @@ async fn merge_duplicate_account(
                     "UPDATE transactions SET transfer_pair_id = ?1, updated_at = ?2 WHERE id = ?3",
                     rusqlite::params![&pair.prim_tx_id, &now, partner_id],
                 )?;
+                modified_prim = true;
             } else if pair.copy_is_transfer {
                 tx.execute(
                     "UPDATE transactions SET is_transfer = 1, updated_at = ?1 WHERE id = ?2",
                     rusqlite::params![&now, &pair.prim_tx_id],
                 )?;
+                modified_prim = true;
+            }
+            if modified_prim {
+                modified_surviving_tx_ids.insert(pair.prim_tx_id.clone());
             }
             // Migrate Monarch provenance rows attached to the deduplicated transaction onto the surviving row.
             tx.execute(
@@ -3405,18 +3431,58 @@ async fn merge_duplicate_account(
             }
         }
 
-        // 4. Invalidate any pending undo records referencing the retired account or deduplicated rows.
+        // 4. Invalidate or prune pending undo records referencing the retired account,
+        //    deduplicated rows, or surviving rows whose fields/tags were enriched by the merge (H68),
+        //    including `bulk_update` and `rule_apply` snapshot lists.
         tx.execute(
             "UPDATE op_log SET undone_at = ?1
              WHERE undone_at IS NULL AND entity_type = 'account' AND entity_id = ?2",
             rusqlite::params![&now, &dup_id],
         )?;
-        for tx_id in &removed_tx_ids {
-            tx.execute(
-                "UPDATE op_log SET undone_at = ?1
-                 WHERE undone_at IS NULL AND entity_type = 'transaction' AND entity_id = ?2",
-                rusqlite::params![&now, tx_id],
-            )?;
+        let mut invalidated_tx_ids: HashSet<String> = removed_tx_ids.iter().cloned().collect();
+        invalidated_tx_ids.extend(modified_surviving_tx_ids);
+        if !invalidated_tx_ids.is_empty() {
+            for tx_id in &invalidated_tx_ids {
+                tx.execute(
+                    "UPDATE op_log SET undone_at = ?1
+                     WHERE undone_at IS NULL AND entity_type = 'transaction' AND entity_id = ?2",
+                    rusqlite::params![&now, tx_id],
+                )?;
+            }
+            let batch_ops: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, before_json FROM op_log
+                     WHERE undone_at IS NULL
+                       AND entity_type = 'transaction'
+                       AND op_kind IN ('bulk_update', 'rule_apply')
+                       AND before_json IS NOT NULL",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            for (op_id, before_json) in batch_ops {
+                if let Ok(mut snapshots) =
+                    serde_json::from_str::<Vec<hearth_core::types::Transaction>>(&before_json)
+                {
+                    let orig_len = snapshots.len();
+                    snapshots.retain(|t| !invalidated_tx_ids.contains(&t.id));
+                    if snapshots.len() != orig_len {
+                        if snapshots.is_empty() {
+                            tx.execute(
+                                "UPDATE op_log SET undone_at = ?1 WHERE id = ?2",
+                                rusqlite::params![&now, &op_id],
+                            )?;
+                        } else {
+                            tx.execute(
+                                "UPDATE op_log SET before_json = ?1 WHERE id = ?2",
+                                rusqlite::params![serde_json::to_string(&snapshots)?, &op_id],
+                            )?;
+                        }
+                    }
+                }
+            }
         }
 
         // 5. Move disjoint balance snapshots (conflict-free because plan checked same-date agreement).
