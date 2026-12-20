@@ -31,7 +31,36 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  check-signing:
+    name: Check Windows signing access before tagging
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: Windows app
+    permissions:
+      id-token: write
+    env:
+      AZURE_CORE_OUTPUT: none
+    steps:
+      - name: Check the signing profile and publisher configuration
+        env:
+          ACCOUNT: ${{ vars.WINDOWS_SIGNING_ACCOUNT }}
+          PROFILE: ${{ vars.WINDOWS_CERTIFICATE_PROFILE }}
+          PUBLISHER: ${{ vars.WINDOWS_PUBLISHER_SHA256 }}
+        run: |
+          if [[ -z "$ACCOUNT" || -z "$PROFILE" || ! "$PUBLISHER" =~ ^[[:xdigit:]]{64}$ ]]; then
+            echo "::error::Configure the Windows app signing environment before releasing"
+            exit 1
+          fi
+
+      - name: Sign in to Azure with GitHub OIDC
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
   verify-and-tag:
+    needs: check-signing
     name: Verify & Tag
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main'
@@ -207,8 +236,8 @@ jobs:
 
           health=$(curl -sf http://127.0.0.1:18080/healthz)
           echo "GET /healthz -> $health"
-          echo "$health" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'
-          echo "$health" | grep -Eq "\"version\"[[:space:]]*:[[:space:]]*\"${EXPECTED_VERSION}\""
+          grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"' <<< "$health"
+          grep -Eq "\"version\"[[:space:]]*:[[:space:]]*\"${EXPECTED_VERSION}\"" <<< "$health"
 
           favicon_status=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/favicon.svg)
           echo "GET /favicon.svg -> HTTP $favicon_status"
@@ -257,6 +286,9 @@ jobs:
   build-vault:
     name: Build Hearth Vault
     needs: verify-and-tag
+    permissions:
+      contents: write
+      id-token: write
     uses: ./.github/workflows/vault-release.yml
     with:
       tag: ${{ needs.verify-and-tag.outputs.tag }}
@@ -420,7 +452,7 @@ jobs:
             "### Hearth Vault (macOS & Windows)",
             "",
             `- **macOS (Apple Silicon):** \`Hearth-Vault-${version}-aarch64.dmg\` (Developer ID signed & Apple notarized menu-bar app)`,
-            `- **Windows (x64):** \`Hearth-Vault-${version}-x64-setup.exe\` (System Tray desktop app installer) · portable \`hearth-vault-${tag}-x86_64-pc-windows-msvc.zip\``,
+            `- **Windows (x64):** \`Hearth-Vault-${version}-x64-setup.exe\` (Authenticode-signed installer) · signed app in the portable \`hearth-vault-${tag}-x86_64-pc-windows-msvc.zip\``,
           ].join("\n");
 
           fs.writeFileSync("release-notes.md", `${body}\n\n${vaultSection}\n\n${containerSection}\n`, "utf8");

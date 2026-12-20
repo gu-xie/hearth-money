@@ -160,6 +160,11 @@ jobs:
           shared-key: "vault-updater-${{ matrix.os }}-v1"
           cache-on-failure: true
 
+      - name: Test the Windows signature gate without signing access
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/windows-vault.test.ps1
+
       - name: Run vault updater tests
         run: cargo test --locked -p hearth-vault --features keychain,gui update::tests
 
@@ -302,17 +307,17 @@ jobs:
 
           health=$(curl -sf http://127.0.0.1:18080/healthz)
           echo "GET /healthz -> $health"
-          echo "$health" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'
-          echo "$health" | grep -Eq '"demo_mode"[[:space:]]*:[[:space:]]*true'
+          grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"' <<< "$health"
+          grep -Eq '"demo_mode"[[:space:]]*:[[:space:]]*true' <<< "$health"
 
           auth_status=$(curl -sf http://127.0.0.1:18080/api/v1/auth/status)
           echo "GET /api/v1/auth/status -> $auth_status"
-          echo "$auth_status" | grep -Eq '"demo_mode"[[:space:]]*:[[:space:]]*true'
+          grep -Eq '"demo_mode"[[:space:]]*:[[:space:]]*true' <<< "$auth_status"
 
           headers=$(curl -sfI http://127.0.0.1:18080/)
           echo "HEAD / headers:"
           echo "$headers"
-          echo "$headers" | grep -qi '^content-security-policy:.*default-src '\''self'\'''
-          echo "$headers" | grep -qi '^x-content-type-options:[[:space:]]*nosniff'
-          echo "$headers" | grep -qi '^x-frame-options:[[:space:]]*DENY'
-          echo "$headers" | grep -qi '^referrer-policy:[[:space:]]*no-referrer'
+          grep -qi '^content-security-policy:.*default-src '\''self'\''' <<< "$headers"
+          grep -qi '^x-content-type-options:[[:space:]]*nosniff' <<< "$headers"
+          grep -qi '^x-frame-options:[[:space:]]*DENY' <<< "$headers"
+          grep -qi '^referrer-policy:[[:space:]]*no-referrer' <<< "$headers"
