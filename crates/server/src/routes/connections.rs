@@ -1865,6 +1865,23 @@ async fn run_connection_sync(
                                     id,
                                 ],
                             )?;
+                            // H69: Keep any explicit `separate` marker for this external_id
+                            // synchronized with the bank's latest provider metadata so deleting
+                            // the account later retains accurate privacy evidence.
+                            conn.execute(
+                                "UPDATE connection_account_links
+                                 SET source_name = ?1, source_institution = ?2,
+                                     source_mask = ?3, updated_at = ?4
+                                 WHERE connection_id = ?5 AND external_id = ?6 AND action = 'separate'",
+                                rusqlite::params![
+                                    acct.name,
+                                    acct.institution_name,
+                                    acct.mask,
+                                    now_str,
+                                    record.id,
+                                    acct.external_id,
+                                ],
+                            )?;
                             conn.execute(
                                 "INSERT INTO account_balances (id, account_id, as_of_date, balance_cents, source)
                                  VALUES (?1, ?2, ?3, ?4, 'sync')
@@ -3321,41 +3338,36 @@ async fn merge_duplicate_account(
         // 2. Merge compatible overlapping transactions into primary, preserving all edits & provenance.
         let mut deduped_txs = 0usize;
         let mut removed_tx_ids: Vec<String> = Vec::new();
-        let mut modified_surviving_tx_ids: HashSet<String> = HashSet::new();
+        let mut merged_surviving_tx_ids: HashSet<String> = HashSet::new();
         for pair in &plan.merge_pairs {
-            let copied_tags = tx.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id)
                  SELECT ?1, tag_id FROM transaction_tags WHERE transaction_id = ?2",
                 rusqlite::params![&pair.prim_tx_id, &pair.dup_tx_id],
             )?;
-            let mut modified_prim = copied_tags > 0;
             if let Some(ref note) = pair.copy_notes {
                 tx.execute(
                     "UPDATE transactions SET notes = ?1, updated_at = ?2 WHERE id = ?3",
                     rusqlite::params![note, &now, &pair.prim_tx_id],
                 )?;
-                modified_prim = true;
             }
             if let Some(ref cat) = pair.copy_category {
                 tx.execute(
                     "UPDATE transactions SET category_id = ?1, updated_at = ?2 WHERE id = ?3",
                     rusqlite::params![cat, &now, &pair.prim_tx_id],
                 )?;
-                modified_prim = true;
             }
             if pair.copy_lock {
                 tx.execute(
                     "UPDATE transactions SET user_locked_category = 1, updated_at = ?1 WHERE id = ?2",
                     rusqlite::params![&now, &pair.prim_tx_id],
                 )?;
-                modified_prim = true;
             }
             if pair.copy_reviewed {
                 tx.execute(
                     "UPDATE transactions SET is_reviewed = 1, updated_at = ?1 WHERE id = ?2",
                     rusqlite::params![&now, &pair.prim_tx_id],
                 )?;
-                modified_prim = true;
             }
             if let Some(ref partner_id) = pair.copy_transfer_pair {
                 tx.execute(
@@ -3366,17 +3378,16 @@ async fn merge_duplicate_account(
                     "UPDATE transactions SET transfer_pair_id = ?1, updated_at = ?2 WHERE id = ?3",
                     rusqlite::params![&pair.prim_tx_id, &now, partner_id],
                 )?;
-                modified_prim = true;
             } else if pair.copy_is_transfer {
                 tx.execute(
                     "UPDATE transactions SET is_transfer = 1, updated_at = ?1 WHERE id = ?2",
                     rusqlite::params![&now, &pair.prim_tx_id],
                 )?;
-                modified_prim = true;
             }
-            if modified_prim {
-                modified_surviving_tx_ids.insert(pair.prim_tx_id.clone());
-            }
+            // H68/H71: Every surviving transaction that absorbed a duplicate during merge must
+            // invalidate pre-merge Undo snapshots (including identical shared tags or manual
+            // `create` ops) so Undo can never erase shared annotations or delete the survivor.
+            merged_surviving_tx_ids.insert(pair.prim_tx_id.clone());
             // Migrate Monarch provenance rows attached to the deduplicated transaction onto the surviving row.
             tx.execute(
                 "UPDATE monarch_transaction_links
@@ -3440,7 +3451,7 @@ async fn merge_duplicate_account(
             rusqlite::params![&now, &dup_id],
         )?;
         let mut invalidated_tx_ids: HashSet<String> = removed_tx_ids.iter().cloned().collect();
-        invalidated_tx_ids.extend(modified_surviving_tx_ids);
+        invalidated_tx_ids.extend(merged_surviving_tx_ids);
         if !invalidated_tx_ids.is_empty() {
             for tx_id in &invalidated_tx_ids {
                 tx.execute(

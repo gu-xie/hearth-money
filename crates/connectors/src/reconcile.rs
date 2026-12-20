@@ -481,164 +481,257 @@ fn plan_with_imports(
         }
     }
 
-    // Pass 1b (H57 + H63 + H67): Score ALL candidate `(incoming posted, removed pending)`
-    // settlement pairs across the batch and assign them in order-independent priority order
-    // BEFORE any unbound historical overlap or ordinary pending-vs-pending duplicate check runs.
-    // This guarantees permutation invariance (`[Q, B]` vs `[B, Q]` and `[C, B]` vs `[B, C]`):
-    //   1. Posted rows that do NOT already match an exact same-date unbound historical purchase
-    //      win settlement priority over backfill rows that do (H67).
-    //   2. Posted rows whose `authorized_date` matches the pending row's date win next.
-    //   3. Posted dates on or after the pending date beat earlier dates.
-    //   4. Higher merchant similarity and smaller date distance break remaining ties.
+    // Pass 1b (H57 + H63 + H67 + H70): Solve exact maximum-cardinality, maximum-weight
+    // bipartite matching (min-cost max-flow) between unresolved posted incoming rows and
+    // unmatched explicitly removed pending rows BEFORE any unbound historical overlap or
+    // ordinary pending-vs-pending duplicate check runs.
+    //   - Maximizing total matched removed pending rows ALWAYS comes strictly first (H70).
+    //   - Among equal-cardinality matchings, edge quality prefers:
+    //       1. Posted rows without an exact same-date unbound historical match (H67)
+    //       2. Exact amount match over tip-tolerant match (H70)
+    //       3. Matching `authorized_date`
+    //       4. Posted date on or after pending date
+    //       5. Higher merchant similarity and smaller date distance
+    //   - Left and right nodes are sorted by content before building the graph so results
+    //     are 100% invariant to incoming slice ordering.
     if !removed_external_ids.is_empty() {
-        struct SettlementCandidate<'a> {
-            no_unbound_exact_match: bool,
-            auth_date_matches: bool,
-            posted_on_or_after: bool,
-            sim_micros: i64,
-            neg_day_diff: i64,
-            inc_ext_id: String,
-            ex_id: String,
-            row: usize,
-            ex: &'a Transaction,
-            fp: String,
-        }
-        let mut settlement_candidates: Vec<SettlementCandidate<'_>> = Vec::new();
+        let mut left_rows: Vec<(usize, String)> = incoming
+            .iter()
+            .enumerate()
+            .filter(|(row, inc)| !pass1_resolved[*row] && !inc.is_pending)
+            .map(|(row, inc)| {
+                let fp = compute_fingerprint(
+                    account_id,
+                    &inc.posted_date,
+                    inc.amount_cents,
+                    if inc.merchant_name.is_empty() {
+                        &inc.raw_name
+                    } else {
+                        &inc.merchant_name
+                    },
+                );
+                (row, fp)
+            })
+            .collect();
+        left_rows.sort_by(|(r1, _), (r2, _)| {
+            let a = &incoming[*r1];
+            let b = &incoming[*r2];
+            a.external_id
+                .cmp(&b.external_id)
+                .then_with(|| a.posted_date.cmp(&b.posted_date))
+                .then_with(|| a.amount_cents.cmp(&b.amount_cents))
+                .then_with(|| a.raw_name.cmp(&b.raw_name))
+                .then_with(|| r1.cmp(r2))
+        });
 
-        for (row, inc) in incoming.iter().enumerate() {
-            if pass1_resolved[row] || inc.is_pending {
-                continue;
+        let mut right_pending: Vec<&Transaction> = pending
+            .iter()
+            .copied()
+            .filter(|ex| {
+                !matched_existing_ids.contains(&ex.id)
+                    && ex
+                        .external_id
+                        .as_deref()
+                        .is_some_and(|id| removed_external_ids.contains(id))
+            })
+            .collect();
+        right_pending.sort_by(|a, b| a.id.cmp(&b.id));
+
+        if !left_rows.is_empty() && !right_pending.is_empty() {
+            #[derive(Clone)]
+            struct FlowEdge {
+                to: usize,
+                rev: usize,
+                cap: i32,
+                cost: i128,
             }
-            let fp = compute_fingerprint(
-                account_id,
-                &inc.posted_date,
-                inc.amount_cents,
-                if inc.merchant_name.is_empty() {
+            let ln = left_rows.len();
+            let rn = right_pending.len();
+            let src = 0usize;
+            let sink = ln + rn + 1;
+            let n_nodes = sink + 1;
+            let mut adj: Vec<Vec<FlowEdge>> = vec![Vec::new(); n_nodes];
+            let add_edge = |adj: &mut Vec<Vec<FlowEdge>>, u: usize, v: usize, cap: i32, cost: i128| {
+                let rev_u = adj[v].len();
+                let rev_v = adj[u].len();
+                adj[u].push(FlowEdge {
+                    to: v,
+                    rev: rev_u,
+                    cap,
+                    cost,
+                });
+                adj[v].push(FlowEdge {
+                    to: u,
+                    rev: rev_v,
+                    cap: 0,
+                    cost: -cost,
+                });
+            };
+
+            for i in 0..ln {
+                add_edge(&mut adj, src, 1 + i, 1, 0);
+            }
+            for j in 0..rn {
+                add_edge(&mut adj, 1 + ln + j, sink, 1, 0);
+            }
+
+            let mut edge_count = 0usize;
+            for (i, (row, fp)) in left_rows.iter().enumerate() {
+                let inc = &incoming[*row];
+                let raw_fp = compute_fingerprint(
+                    account_id,
+                    &inc.posted_date,
+                    inc.amount_cents,
+                    &inc.raw_name,
+                );
+                let has_merchant = !normalize_merchant(if inc.merchant_name.is_empty() {
                     &inc.raw_name
                 } else {
                     &inc.merchant_name
-                },
-            );
-            let raw_fp = compute_fingerprint(
-                account_id,
-                &inc.posted_date,
-                inc.amount_cents,
-                &inc.raw_name,
-            );
-            let has_merchant = !normalize_merchant(if inc.merchant_name.is_empty() {
-                &inc.raw_name
-            } else {
-                &inc.merchant_name
-            })
-            .is_empty();
-            let has_statement = !normalize_merchant(&inc.raw_name).is_empty();
-            let has_unbound_exact_match = by_date_amount
-                .get(&(
-                    inc.posted_date.as_str(),
-                    inc.amount_cents,
-                    inc.currency.as_str(),
-                ))
-                .into_iter()
-                .flatten()
-                .copied()
-                .any(|t| {
-                    !t.is_pending
-                        && t.external_id.is_none()
-                        && !matched_existing_ids.contains(&t.id)
-                        && ((has_merchant
-                            && (t.fingerprint == fp
-                                || compute_fingerprint(
-                                    account_id,
-                                    &t.posted_date,
-                                    t.amount_cents,
-                                    &t.merchant_name,
-                                ) == fp))
-                            || (has_statement
-                                && (t.fingerprint == raw_fp
+                })
+                .is_empty();
+                let has_statement = !normalize_merchant(&inc.raw_name).is_empty();
+                let has_unbound_exact_match = by_date_amount
+                    .get(&(
+                        inc.posted_date.as_str(),
+                        inc.amount_cents,
+                        inc.currency.as_str(),
+                    ))
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .any(|t| {
+                        !t.is_pending
+                            && t.external_id.is_none()
+                            && !matched_existing_ids.contains(&t.id)
+                            && ((has_merchant
+                                && (t.fingerprint == *fp
                                     || compute_fingerprint(
                                         account_id,
                                         &t.posted_date,
                                         t.amount_cents,
-                                        &t.raw_name,
-                                    ) == raw_fp))
-                            || merchant_similarity(&t.merchant_name, &inc.merchant_name)
-                                .max(merchant_similarity(&t.raw_name, &inc.raw_name))
-                                .max(merchant_similarity(&t.merchant_name, &inc.raw_name))
-                                >= config.min_cross_connector_similarity)
-                });
+                                        &t.merchant_name,
+                                    ) == *fp))
+                                || (has_statement
+                                    && (t.fingerprint == raw_fp
+                                        || compute_fingerprint(
+                                            account_id,
+                                            &t.posted_date,
+                                            t.amount_cents,
+                                            &t.raw_name,
+                                        ) == raw_fp))
+                                || merchant_similarity(&t.merchant_name, &inc.merchant_name)
+                                    .max(merchant_similarity(&t.raw_name, &inc.raw_name))
+                                    .max(merchant_similarity(&t.merchant_name, &inc.raw_name))
+                                    >= config.min_cross_connector_similarity)
+                    });
 
-            for &ex in &pending {
-                if inc.currency != ex.currency || matched_existing_ids.contains(&ex.id) {
-                    continue;
+                for (j, &ex) in right_pending.iter().enumerate() {
+                    if inc.currency != ex.currency {
+                        continue;
+                    }
+                    let Some(day_diff) = days_between(&ex.posted_date, &inc.posted_date) else {
+                        continue;
+                    };
+                    if day_diff > config.pending_date_window_days {
+                        continue;
+                    }
+                    if !amount_matches_pending(ex.amount_cents, inc.amount_cents, config) {
+                        continue;
+                    }
+                    let sim = merchant_similarity(&ex.merchant_name, &inc.merchant_name)
+                        .max(merchant_similarity(&ex.raw_name, &inc.raw_name))
+                        .max(merchant_similarity(&ex.merchant_name, &inc.raw_name))
+                        .max(merchant_similarity(&ex.raw_name, &inc.merchant_name));
+                    if sim < config.min_merchant_similarity {
+                        continue;
+                    }
+                    let exact_amount_match = ex.amount_cents == inc.amount_cents;
+                    let auth_date_matches = inc.authorized_date.as_deref().is_some_and(|a| {
+                        a == ex.posted_date.as_str()
+                            || ex.authorized_date.as_deref().is_some_and(|ea| a == ea)
+                    });
+                    let posted_on_or_after = inc.posted_date.as_str() >= ex.posted_date.as_str();
+                    let weight: i128 = (if !has_unbound_exact_match {
+                        10_000_000_000
+                    } else {
+                        0
+                    }) + (if exact_amount_match { 1_000_000_000 } else { 0 })
+                        + (if auth_date_matches { 100_000_000 } else { 0 })
+                        + (if posted_on_or_after { 10_000_000 } else { 0 })
+                        + ((sim * 1_000_000.0).round() as i128) * 10
+                        + (config.pending_date_window_days - day_diff).max(0) as i128;
+                    let cost = -1_000_000_000_000_000i128 - weight;
+                    add_edge(&mut adj, 1 + i, 1 + ln + j, 1, cost);
+                    edge_count += 1;
                 }
-                if !ex
-                    .external_id
-                    .as_deref()
-                    .is_some_and(|id| removed_external_ids.contains(id))
-                {
-                    continue;
-                }
-                let Some(day_diff) = days_between(&ex.posted_date, &inc.posted_date) else {
-                    continue;
-                };
-                if day_diff > config.pending_date_window_days {
-                    continue;
-                }
-                if !amount_matches_pending(ex.amount_cents, inc.amount_cents, config) {
-                    continue;
-                }
-                let sim = merchant_similarity(&ex.merchant_name, &inc.merchant_name)
-                    .max(merchant_similarity(&ex.raw_name, &inc.raw_name))
-                    .max(merchant_similarity(&ex.merchant_name, &inc.raw_name))
-                    .max(merchant_similarity(&ex.raw_name, &inc.merchant_name));
-                if sim < config.min_merchant_similarity {
-                    continue;
-                }
-                let auth_date_matches = inc.authorized_date.as_deref().is_some_and(|a| {
-                    a == ex.posted_date.as_str()
-                        || ex.authorized_date.as_deref().is_some_and(|ea| a == ea)
-                });
-                let posted_on_or_after = inc.posted_date.as_str() >= ex.posted_date.as_str();
-                settlement_candidates.push(SettlementCandidate {
-                    no_unbound_exact_match: !has_unbound_exact_match,
-                    auth_date_matches,
-                    posted_on_or_after,
-                    sim_micros: (sim * 1_000_000.0).round() as i64,
-                    neg_day_diff: -day_diff,
-                    inc_ext_id: inc.external_id.clone().unwrap_or_default(),
-                    ex_id: ex.id.clone(),
-                    row,
-                    ex,
-                    fp: fp.clone(),
-                });
             }
-        }
 
-        settlement_candidates.sort_by(|a, b| {
-            b.no_unbound_exact_match
-                .cmp(&a.no_unbound_exact_match)
-                .then_with(|| b.auth_date_matches.cmp(&a.auth_date_matches))
-                .then_with(|| b.posted_on_or_after.cmp(&a.posted_on_or_after))
-                .then_with(|| b.sim_micros.cmp(&a.sim_micros))
-                .then_with(|| b.neg_day_diff.cmp(&a.neg_day_diff))
-                .then_with(|| a.inc_ext_id.cmp(&b.inc_ext_id))
-                .then_with(|| a.ex_id.cmp(&b.ex_id))
-        });
+            if edge_count > 0 {
+                // SPFA successive shortest augmenting paths (exact min-cost max-flow).
+                loop {
+                    let mut dist = vec![i128::MAX; n_nodes];
+                    let mut in_q = vec![false; n_nodes];
+                    let mut prev_node = vec![usize::MAX; n_nodes];
+                    let mut prev_edge = vec![usize::MAX; n_nodes];
+                    let mut queue = std::collections::VecDeque::new();
+                    dist[src] = 0;
+                    in_q[src] = true;
+                    queue.push_back(src);
 
-        for cand in settlement_candidates {
-            if pass1_resolved[cand.row] || matched_existing_ids.contains(&cand.ex.id) {
-                continue;
+                    while let Some(u) = queue.pop_front() {
+                        in_q[u] = false;
+                        for (ei, e) in adj[u].iter().enumerate() {
+                            if e.cap > 0 && dist[u] != i128::MAX {
+                                let nd = dist[u] + e.cost;
+                                if nd < dist[e.to] {
+                                    dist[e.to] = nd;
+                                    prev_node[e.to] = u;
+                                    prev_edge[e.to] = ei;
+                                    if !in_q[e.to] {
+                                        in_q[e.to] = true;
+                                        queue.push_back(e.to);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if dist[sink] == i128::MAX {
+                        break;
+                    }
+                    let mut cur = sink;
+                    while cur != src {
+                        let p = prev_node[cur];
+                        let ei = prev_edge[cur];
+                        let rev = adj[p][ei].rev;
+                        adj[p][ei].cap -= 1;
+                        adj[cur][rev].cap += 1;
+                        cur = p;
+                    }
+                }
+
+                for (i, (row, fp)) in left_rows.into_iter().enumerate() {
+                    let u = 1 + i;
+                    if let Some(e) = adj[u]
+                        .iter()
+                        .find(|e| e.to > ln && e.to < sink && e.cap == 0)
+                    {
+                        let j = e.to - (1 + ln);
+                        let ex = right_pending[j];
+                        matched_existing_ids.insert(ex.id.clone());
+                        summary.promoted_pending += 1;
+                        decisions_by_row[row] = Some(ReconcileDecision {
+                            incoming: incoming[row].clone(),
+                            action: ReconcileAction::PromotePending {
+                                existing_id: ex.id.clone(),
+                                fingerprint: fp,
+                            },
+                        });
+                        pass1_resolved[row] = true;
+                    }
+                }
             }
-            matched_existing_ids.insert(cand.ex.id.clone());
-            summary.promoted_pending += 1;
-            decisions_by_row[cand.row] = Some(ReconcileDecision {
-                incoming: incoming[cand.row].clone(),
-                action: ReconcileAction::PromotePending {
-                    existing_id: cand.ex.id.clone(),
-                    fingerprint: cand.fp,
-                },
-            });
-            pass1_resolved[cand.row] = true;
         }
     }
 

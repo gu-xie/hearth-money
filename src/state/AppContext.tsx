@@ -197,6 +197,7 @@ interface AppContextValue {
   refreshVaultOverview: (options?: {
     refresh?: boolean;
     force?: boolean;
+    throwOnError?: boolean;
   }) => Promise<VaultListResponse | null>;
   vaultUpdateProgress: VaultUpdateProgress;
   dismissVaultUpdateProgress: () => void;
@@ -656,45 +657,66 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     };
   }, [authLoading, isAuthenticated, demoMode, currentUser?.id, refreshTick, pushToast]);
 
+  type VaultOverviewFetchOutcome =
+    | { status: "ok"; data: VaultListResponse }
+    | { status: "superseded" }
+    | { status: "error"; error: unknown };
   const vaultOverviewSeqRef = useRef(0);
-  const vaultOverviewInFlightRef = useRef<Promise<VaultListResponse | null> | null>(null);
+  const vaultOverviewInFlightRef = useRef<Promise<VaultOverviewFetchOutcome> | null>(null);
 
   const refreshVaultOverview = useCallback(
     async (options?: {
       refresh?: boolean;
       force?: boolean;
+      throwOnError?: boolean;
     }): Promise<VaultListResponse | null> => {
       const forceRefresh = Boolean(options?.refresh);
       const forceNew = forceRefresh || Boolean(options?.force);
-      // M34/M35: Share a single serialized in-flight fetch for timer polls, allow explicit focus/
-      // confirm/watcher refreshes to preempt, clear by promise identity so superseded requests
-      // never stall future refreshes, and discard stale out-of-order responses.
+      // M34/M35/M50: Share a single serialized in-flight fetch for timer polls, allow explicit
+      // focus/confirm/watcher refreshes to preempt, clear by promise identity so superseded
+      // requests never stall future refreshes, and distinguish failed requests from superseded
+      // or successful empty responses when `throwOnError` is requested.
+      let run!: Promise<VaultOverviewFetchOutcome>;
       if (!forceNew && vaultOverviewInFlightRef.current) {
-        return vaultOverviewInFlightRef.current;
+        run = vaultOverviewInFlightRef.current;
+      } else {
+        const seq = ++vaultOverviewSeqRef.current;
+        run = (async (): Promise<VaultOverviewFetchOutcome> => {
+          try {
+            const res = await api.getVaults(forceRefresh ? { refresh: true } : undefined);
+            if (vaultOverviewSeqRef.current !== seq) {
+              return { status: "superseded" };
+            }
+            if (res && Array.isArray(res.vaults)) {
+              setVaultOverview(res);
+              return { status: "ok", data: res };
+            }
+            return {
+              status: "error",
+              error: new Error("Invalid vault status response from server."),
+            };
+          } catch (error) {
+            if (vaultOverviewSeqRef.current !== seq) {
+              return { status: "superseded" };
+            }
+            return { status: "error", error };
+          } finally {
+            if (vaultOverviewInFlightRef.current === run) {
+              vaultOverviewInFlightRef.current = null;
+            }
+          }
+        })();
+        vaultOverviewInFlightRef.current = run;
       }
-      const seq = ++vaultOverviewSeqRef.current;
-      let run!: Promise<VaultListResponse | null>;
-      run = (async () => {
-        try {
-          const res = await api.getVaults(forceRefresh ? { refresh: true } : undefined);
-          if (vaultOverviewSeqRef.current !== seq) {
-            return null;
-          }
-          if (res && Array.isArray(res.vaults)) {
-            setVaultOverview(res);
-            return res;
-          }
-          return null;
-        } catch {
-          return null;
-        } finally {
-          if (vaultOverviewInFlightRef.current === run) {
-            vaultOverviewInFlightRef.current = null;
-          }
-        }
-      })();
-      vaultOverviewInFlightRef.current = run;
-      return run;
+
+      const outcome = await run;
+      if (outcome.status === "ok") {
+        return outcome.data;
+      }
+      if (outcome.status === "error" && options?.throwOnError) {
+        throw outcome.error;
+      }
+      return null;
     },
     [],
   );

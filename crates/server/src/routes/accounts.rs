@@ -403,7 +403,10 @@ async fn delete_account(
     let target: Option<DeleteAcctMeta> = tx
         .query_row(
             "SELECT owner_user_id, visibility, connection_id, external_id,
-                    COALESCE(provider_name, name), institution_name, mask
+                    CASE WHEN is_name_custom = 1 THEN COALESCE(provider_name, '')
+                         ELSE COALESCE(NULLIF(TRIM(provider_name), ''), name)
+                    END,
+                    institution_name, mask
              FROM accounts
              WHERE id = ?1 AND (visibility = 'shared' OR owner_user_id = ?2)",
             rusqlite::params![&id, &user.id],
@@ -485,6 +488,9 @@ async fn delete_account(
                             THEN 'user_separated_private'
                         ELSE 'retained_private'
                     END,
+                    source_name = excluded.source_name,
+                    source_institution = excluded.source_institution,
+                    source_mask = excluded.source_mask,
                     updated_at = excluded.updated_at",
                 rusqlite::params![
                     conn_id,

@@ -7438,3 +7438,468 @@ async fn test_astra_round13_h65_to_h68_and_m49() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn test_astra_round14_h69_to_h71() {
+    use hearth_connectors::reconcile::{apply_reconciliation_to_db, ReconcileConfig};
+    use hearth_connectors::ConnectorTransaction;
+
+    let (state, app, cookie_admin, cookie_member) = setup_household_with_two_users().await;
+    let feeds: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_fake_simplefin(Arc::clone(&feeds)).await;
+
+    // --- H69: Deleted, explicitly separated private account retains updated provider label across ID rotation ---
+    feeds.lock().unwrap().insert(
+        "h69_primary".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h69-p1",
+                "name": "Everyday Checking",
+                "currency": "USD",
+                "balance": "1600.00",
+                "balance-date": 1739577600,
+                "org": { "name": "CreekBank", "domain": "creekbank.example" },
+                "transactions": [
+                    { "id": "h69-p-t1", "posted": 1739404800, "amount": "-12.00", "description": "CREEK CAFE" },
+                    { "id": "h69-p-t2", "posted": 1739491200, "amount": "-24.00", "description": "CREEK MARKET" }
+                ]
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "h69_secondary".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h69-s1",
+                "name": "Personal Spending",
+                "currency": "USD",
+                "balance": "1600.00",
+                "balance-date": 1739577600,
+                "org": { "name": "CreekBank", "domain": "creekbank.example" },
+                "transactions": [
+                    { "id": "h69-s-t1", "posted": 1739404800, "amount": "-12.00", "description": "CREEK CAFE" },
+                    { "id": "h69-s-t2", "posted": 1739491200, "amount": "-24.00", "description": "CREEK MARKET" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h69_p) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H69 Primary",
+            "credentials": { "access_url": format!("{base_url}/feed/h69_primary") }
+        })),
+    )
+    .await;
+    let h69_p_conn = c_h69_p["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h69_p_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h69_p_acct: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h69_p_conn], |r| r.get(0))
+        .unwrap();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h69_p_acct}"),
+        Some(&cookie_admin),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (_, _, c_h69_s) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H69 Secondary",
+            "credentials": { "access_url": format!("{base_url}/feed/h69_secondary") }
+        })),
+    )
+    .await;
+    let h69_s_conn = c_h69_s["id"].as_str().unwrap().to_string();
+    let (st, _, s_res) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h69_s_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(s_res["deduplicated_accounts"].as_u64(), Some(1));
+
+    // Separate the secondary link and sync to materialize its private account
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{h69_s_conn}/links/separate"),
+        Some(&cookie_admin),
+        Some(json!({ "external_id": "sf-h69-s1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h69_s_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h69_s_acct: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h69_s_conn], |r| r.get(0))
+        .unwrap();
+
+    // Provider renames it to "Travel Cash" retaining sf-h69-s1, sync again
+    feeds.lock().unwrap().insert(
+        "h69_secondary".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h69-s1",
+                "name": "Travel Cash",
+                "currency": "USD",
+                "balance": "1600.00",
+                "balance-date": 1739664000,
+                "org": { "name": "CreekBank", "domain": "creekbank.example" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h69_s_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Delete the separated private account, then rotate its external ID keeping "Travel Cash" with only new tx
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/accounts/{h69_s_acct}"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (marker_reason, marker_name): (String, String) = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT match_reason, source_name FROM connection_account_links WHERE connection_id = ?1 AND external_id = 'sf-h69-s1'",
+            [&h69_s_conn],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(marker_reason, "user_separated_private");
+    assert_eq!(marker_name, "Travel Cash", "H69: deletion upsert must refresh source_name on conflict");
+
+    feeds.lock().unwrap().insert(
+        "h69_secondary".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h69-s2-rotated",
+                "name": "Travel Cash",
+                "currency": "USD",
+                "balance": "1520.00",
+                "balance-date": 1739750400,
+                "org": { "name": "CreekBank", "domain": "creekbank.example" },
+                "transactions": [
+                    { "id": "h69-s-t3", "posted": 1739750400, "amount": "-80.00", "description": "SECRET TRAVEL CASH TX" }
+                ]
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h69_s_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, member_txs_h69) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_member), None).await;
+    assert!(
+        !member_txs_h69.to_string().contains("SECRET TRAVEL CASH TX"),
+        "H69: deleted separated private account rotated under updated name must stay invisible to member: {member_txs_h69}"
+    );
+
+    // --- H70: Maximum-cardinality settlement assignment preserves BOTH P1->B and P2->C in both orders ---
+    for (suffix, b_first) in [("bc", true), ("cb", false)] {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let admin_id: String = conn
+            .query_row("SELECT id FROM users WHERE role = 'admin' LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let acct_id = format!("a-h70-{suffix}");
+        let now = "2026-04-03T12:00:00Z";
+        conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, account_type, institution_name, currency, current_balance_cents, is_hidden, created_at, updated_at)
+             VALUES (?1, ?2, 'shared', 'H70 Card', 'credit', 'Chase', 'USD', -2250, 0, ?3, ?3)",
+            rusqlite::params![&acct_id, &admin_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, is_pending, is_reviewed, is_hidden, is_transfer, user_locked_category, created_at, updated_at)
+             VALUES (?1, ?2, 'plaid-h70-p1', 'fp-h70-p1', '2026-04-01', -1250, 'USD', 'CORNER CAFE', 'Corner Cafe', 'P1 note 12.50', 1, 1, 0, 0, 0, ?3, ?3),
+                    (?4, ?2, 'plaid-h70-p2', 'fp-h70-p2', '2026-04-02', -1000, 'USD', 'CORNER CAFE', 'Corner Cafe', 'P2 note 10.00', 1, 1, 0, 0, 0, ?3, ?3)",
+            rusqlite::params![
+                format!("t-h70-p1-{suffix}"),
+                &acct_id,
+                now,
+                format!("t-h70-p2-{suffix}"),
+            ],
+        )
+        .unwrap();
+
+        let tx_b = ConnectorTransaction {
+            external_id: Some("plaid-h70-b".to_string()),
+            account_external_id: "plaid-acct-h70".to_string(),
+            posted_date: "2026-04-02".to_string(),
+            authorized_date: None,
+            amount_cents: -1250,
+            currency: "USD".to_string(),
+            raw_name: "CORNER CAFE".to_string(),
+            merchant_name: "Corner Cafe".to_string(),
+            is_pending: false,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        };
+        let tx_c = ConnectorTransaction {
+            external_id: Some("plaid-h70-c".to_string()),
+            account_external_id: "plaid-acct-h70".to_string(),
+            posted_date: "2026-04-03".to_string(),
+            authorized_date: None,
+            amount_cents: -1000,
+            currency: "USD".to_string(),
+            raw_name: "CORNER CAFE".to_string(),
+            merchant_name: "Corner Cafe".to_string(),
+            is_pending: false,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        };
+        let incoming = if b_first { vec![tx_b, tx_c] } else { vec![tx_c, tx_b] };
+        let removed = vec!["plaid-h70-p1".to_string(), "plaid-h70-p2".to_string()];
+        let summary = apply_reconciliation_to_db(conn, &acct_id, &incoming, &removed, &ReconcileConfig::default()).unwrap();
+        assert_eq!(summary.promoted_pending, 2, "H70 ({suffix}): BOTH P1 and P2 must promote: {summary:?}");
+        assert_eq!(summary.inserted, 0, "H70 ({suffix}): zero inserts expected");
+        assert_eq!(summary.removed, 0, "H70 ({suffix}): zero removals expected");
+
+        let rows: Vec<(Option<String>, i64, String)> = conn
+            .prepare("SELECT external_id, amount_cents, notes FROM transactions WHERE account_id = ?1 ORDER BY external_id ASC")
+            .unwrap()
+            .query_map([&acct_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (Some("plaid-h70-b".to_string()), -1250, "P1 note 12.50".to_string()),
+                (Some("plaid-h70-c".to_string()), -1000, "P2 note 10.00".to_string()),
+            ],
+            "H70 ({suffix}): P1->B and P2->C must both preserve annotations regardless of order: {rows:?}"
+        );
+    }
+
+    // --- H71 (A & B): Pre-merge Undo cannot erase shared identical tag OR delete merged manual tx ---
+    feeds.lock().unwrap().insert(
+        "h71_feed1".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h71-1",
+                "name": "H71 Joint 7171",
+                "currency": "USD",
+                "balance": "1000.00",
+                "balance-date": 1739577600,
+                "org": { "name": "PineBank", "domain": "pinebank.example" },
+                "transactions": [
+                    { "id": "h71-f1-t1", "posted": 1739404800, "amount": "-30.00", "description": "PINE COFFEE" }
+                ]
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "h71_feed2".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h71-2",
+                "name": "Pine Checking",
+                "currency": "USD",
+                "balance": "1000.00",
+                "balance-date": 1739577600,
+                "org": { "name": "PineBank", "domain": "pinebank.example" },
+                "transactions": [
+                    { "id": "h71-f2-t0", "posted": 1739318400, "amount": "-2.00", "description": "PINE FEE" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h71_1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H71 Feed 1",
+            "credentials": { "access_url": format!("{base_url}/feed/h71_feed1") }
+        })),
+    )
+    .await;
+    let h71_c1 = c_h71_1["id"].as_str().unwrap().to_string();
+    let (_, _, c_h71_2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_member),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H71 Feed 2",
+            "credentials": { "access_url": format!("{base_url}/feed/h71_feed2") }
+        })),
+    )
+    .await;
+    let h71_c2 = c_h71_2["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h71_c1}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h71_c2}/sync"), Some(&cookie_member), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h71_a1: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h71_c1], |r| r.get(0))
+        .unwrap();
+    let h71_a2: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h71_c2], |r| r.get(0))
+        .unwrap();
+
+    // Reproduction B setup: Alex manually creates a transaction on primary h71_a1 matching a synced tx on h71_a2
+    let (st, _, created_manual) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/transactions",
+        Some(&cookie_admin),
+        Some(json!({
+            "account_id": h71_a1,
+            "posted_date": "2025-02-14",
+            "amount_cents": -4500,
+            "merchant_name": "PINE BAKERY"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "H71 manual tx create failed: {created_manual}");
+    let h71_manual_tx_id = created_manual["id"].as_str().unwrap().to_string();
+
+    // Sync matching mask + BOTH overlapping transactions onto h71_c2
+    feeds.lock().unwrap().insert(
+        "h71_feed2".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h71-2",
+                "name": "H71 Joint 7171",
+                "currency": "USD",
+                "balance": "1000.00",
+                "balance-date": 1739577600,
+                "org": { "name": "PineBank", "domain": "pinebank.example" },
+                "transactions": [
+                    { "id": "h71-f2-t1", "posted": 1739404800, "amount": "-30.00", "description": "PINE COFFEE" },
+                    { "id": "h71-f2-t2", "posted": 1739491200, "amount": "-45.00", "description": "PINE BAKERY" }
+                ]
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h71_c2}/sync"), Some(&cookie_member), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Reproduction A setup: Alex adds tag to primary PINE COFFEE; Sam independently adds IDENTICAL tag to duplicate PINE COFFEE
+    let (st, _, shared_tag) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tags",
+        Some(&cookie_admin),
+        Some(json!({ "name": "h71-shared-tag", "color": "#38bdf8" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let h71_tag_id = shared_tag["id"].as_str().unwrap().to_string();
+    let (h71_coffee_prim, h71_coffee_dup): (String, String) = {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let p: String = conn.query_row("SELECT id FROM transactions WHERE account_id = ?1 AND raw_name = 'PINE COFFEE'", [&h71_a1], |r| r.get(0)).unwrap();
+        let d: String = conn.query_row("SELECT id FROM transactions WHERE account_id = ?1 AND raw_name = 'PINE COFFEE'", [&h71_a2], |r| r.get(0)).unwrap();
+        (p, d)
+    };
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/transactions/{h71_coffee_prim}"),
+        Some(&cookie_admin),
+        Some(json!({ "tag_ids": [h71_tag_id] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/transactions/{h71_coffee_dup}"),
+        Some(&cookie_member),
+        Some(json!({ "tag_ids": [h71_tag_id] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Merge h71_a2 into h71_a1 (neither surviving row needs field changes, yet BOTH absorbed duplicates!)
+    let (st, _, dups_h71) = send_json(&app, Method::GET, "/api/v1/accounts/duplicates", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h71_rev = dups_h71
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| {
+            d["primary_account_id"].as_str() == Some(h71_a1.as_str())
+                && d["duplicate_account_id"].as_str() == Some(h71_a2.as_str())
+        })
+        .and_then(|d| d["merge_revision"].as_str())
+        .expect("H71 duplicate suggestion must exist")
+        .to_string();
+    let (st, _, merge_h71) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts/merge-duplicate",
+        Some(&cookie_admin),
+        Some(json!({
+            "primary_account_id": h71_a1,
+            "duplicate_account_id": h71_a2,
+            "merge_revision": h71_rev
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "H71 merge failed: {merge_h71}");
+
+    // Alex calls Undo TWICE -> NEITHER the shared tag on PINE COFFEE NOR the merged manual PINE BAKERY may be undone/deleted!
+    for _ in 0..2 {
+        let (st, _, _) = send_json(&app, Method::POST, "/api/v1/undo", Some(&cookie_admin), None).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let (tag_still_present, manual_still_present): (i64, i64) = {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let tc: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM transaction_tags WHERE transaction_id = ?1 AND tag_id = ?2",
+                rusqlite::params![&h71_coffee_prim, &h71_tag_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mc: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM transactions WHERE id = ?1",
+                [&h71_manual_tx_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (tc, mc)
+    };
+    assert_eq!(tag_still_present, 1, "H71-A: pre-merge Undo must not remove identical shared tag");
+    assert_eq!(manual_still_present, 1, "H71-B: pre-merge Undo must not delete merged manual surviving transaction");
+
+    server_handle.abort();
+}

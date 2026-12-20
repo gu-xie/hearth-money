@@ -63,6 +63,10 @@ export const VaultPage: React.FC = () => {
     () => vaultOverview?.latest_release ?? null,
   );
   const [loading, setLoading] = useState(!vaultOverview);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [hasAuthoritativeLoad, setHasAuthoritativeLoad] = useState<boolean>(() =>
+    Boolean(vaultOverview),
+  );
   const [checking, setChecking] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
@@ -140,13 +144,19 @@ export const VaultPage: React.FC = () => {
   // or overwrite newer state with stale out-of-order responses.
   const loadVaults = useCallback(
     async (silent = false, forceRefresh = false, forceNew = false) => {
-      if (!silent) setLoading(true);
+      if (!silent) {
+        setLoading(true);
+        setLoadError(null);
+      }
       try {
         const res = await refreshVaultOverview({
           refresh: forceRefresh,
           force: forceNew || forceRefresh,
+          throwOnError: !silent,
         });
         if (!res) return;
+        setLoadError(null);
+        setHasAuthoritativeLoad(true);
         const list = Array.isArray(res.vaults) ? res.vaults : [];
         const foundPrimary = list.find((v) => v.is_primary && !v.revoked_at);
         const nextConnected = Boolean(res.connected);
@@ -163,8 +173,10 @@ export const VaultPage: React.FC = () => {
           hadActivePrimaryRef.current = false;
         }
       } catch (err) {
+        const msg = err instanceof Error ? err.message : "Failed to load Privacy Vault status.";
         if (!silent) {
-          pushToast(err instanceof Error ? err.message : "Failed to load vaults");
+          setLoadError(msg);
+          pushToast(msg);
         }
       } finally {
         if (!silent) setLoading(false);
@@ -177,6 +189,8 @@ export const VaultPage: React.FC = () => {
   useEffect(() => {
     if (!vaultOverview) return;
     const overviewPrimary = vaultOverview.vaults.find((v) => v.is_primary && !v.revoked_at);
+    setLoadError(null);
+    setHasAuthoritativeLoad(true);
     applyVaultList(vaultOverview.vaults, vaultOverview.connected);
     setLatestRelease(vaultOverview.latest_release ?? null);
     setLoading(false);
@@ -327,6 +341,8 @@ export const VaultPage: React.FC = () => {
               .filter((v) => v.id !== res.vault.id)
               .map((v) => (v.is_primary ? { ...v, is_primary: false } : v)),
           ]);
+          setLoadError(null);
+          setHasAuthoritativeLoad(true);
           setLoading(false);
         }
         await refreshVaultOverview({ refresh: false, force: true });
@@ -1002,6 +1018,22 @@ export const VaultPage: React.FC = () => {
               </span>
             </div>
           </div>
+        ) : !hasAuthoritativeLoad && loadError ? (
+          <div
+            className="vault-error-banner"
+            role="alert"
+            data-testid="vault-load-error"
+            style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}
+          >
+            <span>Could not verify Privacy Vault status: {loadError}</span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void loadVaults(false, false, true)}
+            >
+              Retry
+            </button>
+          </div>
         ) : connected ? (
           <div className="vault-connecting-box" role="status" data-testid="vault-syncing-state">
             <div style={{ display: "flex", alignItems: "center", gap: 10, fontWeight: 600, fontSize: 13 }}>
@@ -1023,6 +1055,7 @@ export const VaultPage: React.FC = () => {
 
       {isAdmin &&
         !hasIncomingCode &&
+        !(!hasAuthoritativeLoad && Boolean(loadError)) &&
         !(!activePrimary && connected) &&
         (!activePrimary ? (
           <div className="card" style={{ padding: 20 }}>
