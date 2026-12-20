@@ -26,7 +26,18 @@ async function evidence(cdp, name = "monarch-import") {
   const recording = (async () => {
     while (record && !stopped) {
       const start = Date.now();
-      await capture(path.join(frames, String(count++).padStart(5, "0") + ".jpg"), true);
+      let shot;
+      try {
+        shot = await cdp.send("Page.captureScreenshot", { format: "jpeg", quality: 92 });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/Not attached to an active page|Target closed|Session closed/i.test(msg)) {
+          await delay(Math.max(0, 125 - (Date.now() - start)));
+          continue;
+        }
+        throw err;
+      }
+      fs.writeFileSync(path.join(frames, String(count++).padStart(5, "0") + ".jpg"), Buffer.from(shot.data, "base64"));
       await delay(Math.max(0, 125 - (Date.now() - start)));
     }
   })();
@@ -423,8 +434,6 @@ export async function verifyMonarchPersistence(cdp, replay) {
   await click("Choose categories");
   if (!replay) {
     await cdp.clickSelector('input[name="mark-reviewed"]');
-    await cdp.waitFor("!document.querySelector('.draft-bar button').disabled", "ready to save");
-    await click("Save progress");
     await has("Autosave on");
   }
   await click("Review import");
@@ -462,7 +471,8 @@ export async function verifyMonarchPersistence(cdp, replay) {
     await has("2 possible matches left");
     await cdp.clickSelector('.comparison-choices button[aria-label="Same transaction"]');
     await has("1 possible match left");
-    await click("Save & exit");
+    await has("Autosave on");
+    await click("Exit to imports");
     await has("Resume draft");
     assert.equal(await cdp.eval("fetch('/api/v1/transactions?q=is%3Amonarch').then(r=>r.json()).then(rows=>rows.length)"), 1);
   }
@@ -535,7 +545,8 @@ async function verifyLongReview(cdp, { get, click, has, ready, upload, fit, show
   const confirmPurge = () => cdp.clickSelector(".history-dialog .migration-check:last-of-type input");
   const a = "Everyday purchases";
   const b = "Travel purchases";
-  const closed = "Closed pension";
+  const closed = "Closed benefit";
+  const car = "2024 Lexus GX Luxury";
   const prior = Array.from({length:195}, (_,i) => [
     "2021-04-15", i<100 ? a : b, i<100 ? "Willow Stationery" : "Juniper Transit", "-" + (35 + i) + ".25",
   ]);
@@ -554,27 +565,35 @@ async function verifyLongReview(cdp, { get, click, has, ready, upload, fit, show
     const baseline = await get("transactions?q=is%3Amonarch");
     await upload([
       ["Household history.csv",csv([["Id","Date","Account","Merchant","Amount"],...next])],
-      ["Pension.csv",csv([["Date","Account","Balance","Institution","Account Type"],["2020-04-30",closed,400,"Harbor Services","Defined benefit"]])],
+      ["AssetsAndClosed.csv",csv([
+        ["Date","Account","Balance","Institution","Account Type"],
+        ["2020-04-30",closed,400,"Harbor Services","Defined benefit"],
+        ["2021-04-16",car,81729.70,"",""],
+      ])],
     ]);
     await has("Match your accounts");
+    await saved();
+    assert.equal(await cdp.eval("document.querySelector('select[aria-label=\"Type for " + car + "\"]')?.value || ''"), "vehicle");
+    await click("Confirm & next");
     await has("Possibly closed");
     await click("Ask Decision API");
     await has("No amounts, dates, notes or files");
-    await click("Check 2 questions");
-    await has("Decision API suggests Investment");
-    await click("Use Investment");
+    await click("Classify & prefill .* questions");
+    await has("Auto-filled");
     await ready();
     await has("Decision API 96%");
-    assert.equal(await cdp.eval("document.querySelector('.migration-cutoff input[type=date]').value"),"");
-    await setDate(".migration-cutoff input[type=date]", "2020-05-01");
-    await ready();
-    await click("Save progress");
-    await saved();
+    assert.equal(await cdp.eval("document.querySelector('select[aria-label=\"Type for " + closed + "\"]').value"), "investment");
+    assert.equal(await cdp.eval("document.querySelector('.migration-cutoff input[type=date]').value"), "2020-05-01");
     await show(".match-panel","start");
     await proof.take("20-account-advice");
-    await click("Confirm & next");
-    await click("Confirm & next");
+    await click("Review in bulk \\(\\d+\\)");
+    await has("Review accounts in bulk");
+    await cdp.clickButtonByText("Confirm \\d+ ready accounts?", ".bulk-account-dialog");
+    await ready();
+    await has("4 of 4 reviewed");
     await click("Choose categories");
+    await cdp.focusAndType('input[aria-label="Session tag"]', "monarch-e2e-session");
+    await ready();
     await click("Review transactions");
     await has("195 possible matches left");
     await saved();
@@ -643,9 +662,12 @@ async function verifyLongReview(cdp, { get, click, has, ready, upload, fit, show
     await has("Import Preview");
     await show(".migration-panel","start");
     await proof.take("28-summary");
-    assert.deepEqual(await cdp.eval("Array.from(document.querySelectorAll('.migration-stats strong'),el=>Number(el.innerText))"),[1,194,2,0]);
+    assert.deepEqual(await cdp.eval("Array.from(document.querySelectorAll('.migration-stats strong'),el=>Number(el.innerText))"),[1,194,3,0]);
+    await has("monarch-e2e-session");
     await click("Import history");
     await has("Import Committed");
+    await has("View this batch");
+    assert.equal((await get("transactions?q=tag%3Amonarch-e2e-session")).length, 195);
     await click("Manage imports");
     await has("Reopen for cleanup");
     const completed = (await history()).find((item) => item.saved);
@@ -671,9 +693,12 @@ async function verifyLongReview(cdp, { get, click, has, ready, upload, fit, show
     await has("Match your accounts");
     await saved();
     assert.equal((await get("accounts")).some((acct) => acct.name===closed),false);
+    assert.equal((await get("accounts")).some((acct) => acct.name===car),false);
+    assert.equal((await get("transactions?q=tag%3Amonarch-e2e-session")).length,0);
     assert.equal((await get("transactions?q=is%3Amonarch")).length,baseline.length);
-    await click("Confirm & next");
-    await click("Confirm & next");
+    await click("Review in bulk \\(\\d+\\)");
+    await cdp.clickButtonByText("Confirm \\d+ ready accounts?", ".bulk-account-dialog");
+    await ready();
     await click("Choose categories");
     await click("Review import");
     await click("Edit 195 decisions");

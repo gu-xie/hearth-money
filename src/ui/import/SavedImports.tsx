@@ -41,7 +41,15 @@ export function DraftBar({ w }: { w: Wizard }) {
       if (alive.current) setReloading(false);
     }
   }
-  if (!d.enabled) return null;
+  if (!d.enabled) {
+    if (!w.draftOptOut) return null;
+    return <div className="migration-between draft-bar">
+      <span className="migration-icon-line" role="status">
+        <Icon name="alert" />
+        Continuing without saving a draft. Keep this tab open until you finish importing.
+      </span>
+    </div>;
+  }
   const statusText = d.error || (
     w.stale && !w.checking && d.stamp ? "Your last saved draft is safe. Refresh the preview to save these changes."
       : d.pending ? "Saving progress…"
@@ -69,6 +77,11 @@ export function DraftBar({ w }: { w: Wizard }) {
           {d.error ? "Retry save" : "Save progress"}
         </button>
       )}
+      {!d.stamp && d.error && !confirmDiscard && (
+        <button type="button" className="btn btn-sm" disabled={w.saving} onClick={w.continueWithoutDraft}>
+          Continue without saving draft
+        </button>
+      )}
       {d.error && !confirmDiscard && (
         <button type="button" className="btn btn-sm btn-ghost" disabled={reloading || w.saving} onClick={() => setConfirmDiscard(true)}>
           Discard &amp; exit
@@ -93,6 +106,18 @@ type Item = ImportHistoryItem;
 type Action = { item: Item; mode: "forget" | "purge" };
 const message = (err: unknown) => err instanceof Error ? err.message : "Unable to reach the vault. Try again.";
 const steps = { files: "Files", accounts: "Accounts", categories: "Categories", transactions: "Transactions", review: "Final review" };
+
+function draftProgressText(item: ImportHistoryItem): string {
+  const parts: string[] = [];
+  if (item.step) parts.push(steps[item.step]);
+  if (typeof item.accounts_total === "number" && item.accounts_total > 0 && typeof item.accounts_reviewed === "number") {
+    const counts = item.accounts_reviewed + " of " + item.accounts_total;
+    parts.push(item.step === "accounts" ? counts + " reviewed" : counts + " accounts");
+  }
+  if (item.remaining) parts.push(countLabel(item.remaining, "decision") + " left");
+  else if (parts.length <= 1) parts.push("Ready to resume");
+  return parts.join(" · ");
+}
 
 export function SavedImports({ w }: { w: Wizard }) {
   const [items, setItems] = useState<Item[]>([]);
@@ -143,7 +168,7 @@ export function SavedImports({ w }: { w: Wizard }) {
           <strong>{item.name}{item.file_count > 1 && " +" + (item.file_count - 1)}</strong>
           <p>{new Date(item.updated_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "medium" })} · {s
             ? [countLabel(s.new_rows, "new transaction"), countLabel(s.matched_rows, "match", "matches"), countLabel(s.balance_new, "balance")].join(" · ")
-            : [item.step && steps[item.step], item.remaining ? countLabel(item.remaining, "decision") + " left" : "Ready to resume"].filter(Boolean).join(" · ")}</p>
+            : draftProgressText(item)}</p>
         </div>
         <div className="migration-inline">
           {item.saved && <button className={"btn btn-sm" + (!s ? " btn-primary" : "")} disabled={disabled} onClick={() => void open(item.id)}>

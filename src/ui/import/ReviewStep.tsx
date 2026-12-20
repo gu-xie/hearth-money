@@ -5,6 +5,7 @@ import { useApp } from "../../state/AppContext";
 import { Icon } from "../shared/Icon";
 import { MoneyCell } from "../shared/MoneyCell";
 import { accountLabel, countLabel, Diagnostics, LinkHistory } from "./shared";
+import { buildCanonicalAccountLookup, resolveDestinationRoot } from "./accountReview";
 import type { Wizard } from "./useMonarch";
 
 function Totals({ data, linking }: { data: MonarchReceipt; linking?: boolean }) {
@@ -44,24 +45,30 @@ function AccountTotals({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
         <h3>Where your history will go</h3>
         {!w.input.attach && <button className="migration-link" disabled={w.saving} onClick={() => w.setStep("accounts")}>Edit accounts</button>}
       </div>
-      {plan.accounts.map((a) => {
-        const target = w.options.accounts.find((item) => item.id === a.target);
-        const skip = a.target === "skip" || (a.transactions === a.excluded_rows && (!a.balances || a.skip_balances));
-        const combined = a.target?.startsWith("source:") ? a.target.slice("source:".length) : "";
-        return (
-          <div key={a.name} className="migration-destination-total">
-            <div>
-              <strong>{a.name}</strong>
-              <p>{skip ? "Skipped" : target ? "→ " + accountLabel(target, a.visibility) + " · " + (a.visibility === "private" ? "Only me" : "Household") : combined ? "→ " + combined + " · Combined history" : (a.asset_kind ? "New · " + assetLabels[a.asset_kind] : "New manual account") + " · " + (a.visibility === "private" ? "Only me" : "Household")}</p>
+      {(() => {
+        const accountMap = new Map(plan.accounts.map((item) => [item.name, item]));
+        const byKey = buildCanonicalAccountLookup(plan.accounts, w.input.mappings);
+        return plan.accounts.map((a) => {
+          const target = w.options.accounts.find((item) => item.id === a.target);
+          const skip = a.target === "skip" || (a.transactions === a.excluded_rows && (!a.balances || a.skip_balances));
+          const combined = a.target?.startsWith("source:")
+            ? resolveDestinationRoot(a.name, accountMap, w.input.mappings, byKey)
+            : "";
+          return (
+            <div key={a.name} className="migration-destination-total">
+              <div>
+                <strong>{a.name}</strong>
+                <p>{skip ? "Skipped" : target ? "→ " + accountLabel(target, a.visibility) + " · " + (a.visibility === "private" ? "Only me" : "Household") : combined ? "→ " + combined + " · Combined history" : (a.asset_kind ? "New · " + assetLabels[a.asset_kind] : "New manual account") + " · " + (a.visibility === "private" ? "Only me" : "Household")}</p>
+              </div>
+              <div>{a.from}{a.to !== a.from && " – " + a.to}
+                {!skip && <p>{[a.transactions ? a.new_rows.toLocaleString() + (w.input.attach ? " moved" : " new") + " · " + a.matched_rows.toLocaleString() + " matched" : "",
+                  a.balances ? countLabel(a.balance_new, "balance") + " added" : ""].filter(Boolean).join(" · ")}</p>}
+              </div>
+              <div>{!skip && a.current_after !== null && <><MoneyCell cents={a.current_after} /><p>{a.closed_on ? "Closed on " + a.closed_on : target?.connection_id ? "Bank balance kept" : "Balance after import"}</p></>}</div>
             </div>
-            <div>{a.from}{a.to !== a.from && " – " + a.to}
-              {!skip && <p>{[a.transactions ? a.new_rows.toLocaleString() + (w.input.attach ? " moved" : " new") + " · " + a.matched_rows.toLocaleString() + " matched" : "",
-                a.balances ? countLabel(a.balance_new, "balance") + " added" : ""].filter(Boolean).join(" · ")}</p>}
-            </div>
-            <div>{!skip && a.current_after !== null && <><MoneyCell cents={a.current_after} /><p>{a.closed_on ? "Closed on " + a.closed_on : target?.connection_id ? "Bank balance kept" : "Balance after import"}</p></>}</div>
-          </div>
-        );
-      })}
+          );
+        });
+      })()}
       {conflicts.length > 0 && (
         <details className="migration-note warning">
           <summary>{countLabel(conflicts.length, "conflicting balance")} · {s.balance_replaced ? s.balance_replaced + " will be corrected" : "Keeping the existing value"}</summary>
@@ -94,6 +101,7 @@ function AccountTotals({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
 export function ReviewStep({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
   const s = plan.summary;
   const linking = Boolean(w.input.attach);
+  const sessionTag = w.input.session_tag?.trim() || "";
   const privateHistory = plan.accounts.some((a) => a.visibility === "private" && a.target && a.target !== "skip");
   const decisions = plan.rows.filter((row) => row.resolution || row.reason === "omitted").length;
   const nearby = plan.rows.filter((row) => row.nearby?.length).length;
@@ -130,6 +138,7 @@ export function ReviewStep({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
           <p>{s.matched_rows.toLocaleString()} already in Hearth · {s.repeated_rows.toLocaleString()} repeated in files · {countLabel(s.updated_rows, "existing transaction")} updated. Existing notes stay in place. {w.input.skip_tags ? "Monarch tags are excluded." : ""}</p>
         ) : <p>Balance history only. This import won’t create transactions or change a connected account’s current balance.</p>}
         {(s.notes_added > 0 || s.tags_added > 0) && <p>Adding {[s.notes_added > 0 && countLabel(s.notes_added, "note"), s.tags_added > 0 && countLabel(s.tags_added, "tag assignment")].filter(Boolean).join(" and ")}.</p>}
+        {w.options.session_tags === true && sessionTag && <p><span className="pill-badge tone-neutral">Session tag: {sessionTag}</span></p>}
         {s.marked_reviewed > 0 && <p>{countLabel(s.marked_reviewed, "new transaction")} will be marked as reviewed.</p>}
         {onlyMatching && !linking && <p>No new history to add. Save these matches so Hearth remembers the accounts and transactions on your next import.</p>}
         {!linking && <details className="migration-cutoff">
@@ -180,7 +189,9 @@ export function ReviewStep({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
         <span role="status">{w.saving ? "Saving history to your vault…" : w.checking ? "Rechecking choices…" :
           w.stale ? "Refresh your preview first" : s.needs_review ? countLabel(s.needs_review, "decision") + " left" :
           w.noChanges ? (s.excluded_rows || s.balance_excluded ? "No changes in the selected history" : "Everything is already up to date") :
-          w.draft.enabled && w.draft.error ? "Resolve the save issue before importing." :
+          w.draft.enabled && w.draft.error
+            ? (w.draft.stamp ? "Resolve the save issue before importing." : "Resolve the save issue or continue without saving a draft before importing.")
+            :
           w.draft.enabled && (w.draft.pending || w.draft.dirty) ? "Waiting for draft to finish saving…" :
           plan.warnings.length && !w.acknowledged ? "Review warnings first" :
           linking ? "One connected account will remain" : changes}</span>
@@ -194,9 +205,20 @@ export function ReviewStep({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
   );
 }
 
+function quoteTag(value: string): string {
+  return /[\s"'()\\]/u.test(value) ? `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"` : value;
+}
+
 export function SuccessStep({ w, receipt, connect }: { w: Wizard; receipt: MonarchReceipt; connect: () => void }) {
   const { navigateToTransactions, navigateToAccounts, setRoute, pendingNetWorthHistory, pendingConnectionHealth, currentUser } = useApp();
   const s = receipt.summary;
+  const sessionTag = receipt.session_tag?.trim() || "";
+  const sessionTagId = receipt.session_tag_id?.trim() || "";
+  const tagFilter = sessionTagId
+    ? `tag_id:${sessionTagId}`
+    : sessionTag
+      ? `tag:${quoteTag(sessionTag)}`
+      : "";
   const minutes = w.sync?.interval_minutes ?? 0;
   const period = minutes === 1440 ? "daily" : minutes === 60 ? "hourly" : minutes % 60 === 0 ? "every " + (minutes / 60) + " hours" : "every " + minutes + " minutes";
   const assetCount = new Set(w.preview?.accounts.filter((a) => a.asset_kind && a.target && a.target !== "skip"
@@ -222,8 +244,9 @@ export function SuccessStep({ w, receipt, connect }: { w: Wizard; receipt: Monar
         <p>{[s.recategorized > 0 && s.recategorized.toLocaleString() + " recategorized", s.marked_reviewed > 0 && s.marked_reviewed.toLocaleString() + " marked as reviewed", receipt.created_categories.length > 0 && countLabel(receipt.created_categories.length, "category", "categories") + " created", s.transfer_pairs > 0 && countLabel(s.transfer_pairs, "transfer pair"), s.invalid_rows > 0 && countLabel(s.invalid_rows, "invalid row") + " skipped"].filter(Boolean).join(" · ")}</p>
         <div className="migration-actions">
           {w.resume && <button className="btn btn-primary" onClick={w.resumeFiles}>Continue importing files</button>}
-          {s.uncategorized > 0 && <button className="btn btn-primary" onClick={() => navigateToTransactions("is:monarch is:uncategorized", "all")}>Review uncategorized</button>}
-          {s.new_rows + s.matched_rows > 0 && <button className={"btn" + (!s.uncategorized ? " btn-primary" : "")} onClick={() => navigateToTransactions("is:monarch", "all")}>View Transactions <Icon name="chevron-right" /></button>}
+          {tagFilter && <button className="btn btn-primary" onClick={() => navigateToTransactions(tagFilter, "all")}>{sessionTagId ? "View this batch" : "View tagged transactions"} <Icon name="chevron-right" /></button>}
+          {s.uncategorized > 0 && <button className={"btn" + (!tagFilter ? " btn-primary" : "")} onClick={() => navigateToTransactions("is:monarch is:uncategorized", "all")}>Review uncategorized</button>}
+          {s.new_rows + s.matched_rows > 0 && <button className={"btn" + (!s.uncategorized && !tagFilter ? " btn-primary" : "")} onClick={() => navigateToTransactions("is:monarch", "all")}>View Transactions <Icon name="chevron-right" /></button>}
           {s.balance_new + s.balance_duplicates + s.balance_conflicts > 0 && <button className="btn" onClick={() => { pendingNetWorthHistory.current = true; setRoute("reports"); }}>View net worth</button>}
           {assetCount > 0 && <button className="btn btn-primary" onClick={() => navigateToAccounts("property")}>Manage assets <Icon name="chevron-right" /></button>}
           {!w.resume && <button className="btn btn-ghost" onClick={w.reset}>Import Another File</button>}

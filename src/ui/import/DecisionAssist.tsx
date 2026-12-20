@@ -1,18 +1,38 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { api, ApiError } from "../../contracts/api";
+import { api, ApiError, getDecisionFailures } from "../../contracts/api";
 import type { DecisionReview, MonarchAccount, MonarchRow, ReviewAnswer, ReviewQuestion } from "../../contracts/monarch";
 import { Icon } from "../shared/Icon";
 import { countLabel } from "./shared";
 
-export function accountQuestions(a: MonarchAccount): ReviewQuestion[] {
+export interface DecisionRunResult {
+  status: "completed" | "aborted" | "error" | "conflict";
+  revision: string;
+  answers: Map<string, ReviewAnswer>;
+}
+
+export function accountQuestions(a: MonarchAccount, structuralClues = false): ReviewQuestion[] {
   if (!a.metadata || a.target === "skip" || a.target?.startsWith("source:")) return [];
   const m = a.metadata;
   const questions: ReviewQuestion[] = [];
   if (a.target === "new" || !a.target) {
-    questions.push({
-      kind: "account", name: a.name, institution: m.institution ?? "", declared_type: m.kind ?? "", subtype: m.subtype ?? "",
+    const base: ReviewQuestion = {
+      kind: "account",
+      name: a.name,
+      institution: m.institution ?? "",
+      declared_type: m.kind ?? "",
+      subtype: m.subtype ?? "",
       balance: a.latest_balance === null ? "unknown" : a.latest_balance === 0 ? "zero" : a.latest_balance < 0 ? "negative" : "positive",
-    });
+    };
+    if (structuralClues) {
+      const trimmed = a.name.trim();
+      const starts_with_year = /^(19[89]\d|20[0-3]\d)\b/.test(trimmed);
+      const starts_with_number = /^\d{1,6}\s+[A-Za-z]/.test(trimmed) && !starts_with_year;
+      base.has_transactions = a.transactions > 0;
+      base.has_balances = a.balances > 0;
+      base.starts_with_year = starts_with_year;
+      base.starts_with_number = starts_with_number;
+    }
+    questions.push(base);
   }
   if (m.status === "unknown" && (m.closed_label || (m.ended_early && a.latest_balance === 0))) {
     questions.push({
@@ -36,7 +56,8 @@ export function pairQuestion(row: MonarchRow): ReviewQuestion | undefined {
 }
 
 export const confidence = (answer: ReviewAnswer) => Math.round(answer.confidence * 100) + "%";
-const key = (q: ReviewQuestion) => JSON.stringify(q);
+export const questionKey = (q: ReviewQuestion) => JSON.stringify(q);
+const key = questionKey;
 
 function redactText(value: string): string {
   return value.replace(/\d{2,}/g, "••").trim();
@@ -71,64 +92,126 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
   const [error, setError] = useState("");
   const [conflict, setConflict] = useState(false);
   const active = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const revisionRef = useRef(provider?.revision ?? "");
+  revisionRef.current = provider?.revision ?? "";
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      active.current?.abort();
+      active.current = null;
+    };
+  }, []);
+  useEffect(() => {
+    active.current?.abort();
+    active.current = null;
     setAnswers(new Map());
     setRunning(undefined);
     setError("");
     setConflict(false);
     return () => { active.current?.abort(); active.current = null; };
   }, [provider?.revision]);
+  const isCurrent = (revision: string) => mountedRef.current && revisionRef.current === revision;
   const answer = (question?: ReviewQuestion) => question ? answers.get(key(question)) : undefined;
-  const run = async (questions: ReviewQuestion[]) => {
-    if (!provider || active.current || !questions.length) return;
+  const run = async (questions: ReviewQuestion[]): Promise<DecisionRunResult> => {
+    const startRevision = provider?.revision ?? "";
+    const staged = new Map<string, ReviewAnswer>();
+    if (!provider || active.current || !questions.length) {
+      return { status: "aborted", revision: startRevision, answers: staged };
+    }
     const request = new AbortController();
     active.current = request;
     setError("");
     setConflict(false);
     let failures = 0;
     let successes = 0;
+    let consecutiveFailureBatches = 0;
+    let status: DecisionRunResult["status"] = "completed";
     setRunning({ total: questions.length, completed: 0 });
     try {
       for (let at = 0; at < questions.length; at += 8) {
+        if (request.signal.aborted || !isCurrent(startRevision)) {
+          status = "aborted";
+          break;
+        }
         const batch = questions.slice(at, at + 8);
-        const results = await api.reviewMonarch(provider.revision, batch, request.signal);
-        if (request.signal.aborted) return;
-        const updates = new Map<string, ReviewAnswer>();
+        const results = await api.reviewMonarch(startRevision, batch, request.signal);
+        if (request.signal.aborted || !isCurrent(startRevision)) {
+          status = "aborted";
+          break;
+        }
+        let batchSuccesses = 0;
         batch.forEach((q, i) => {
           const result = results[i];
-          if (result) { updates.set(key(q), result); successes++; }
-          else failures++;
+          if (result) {
+            staged.set(key(q), result);
+            successes++;
+            batchSuccesses++;
+          } else failures++;
         });
-        setAnswers((prior) => new Map([...prior, ...updates]));
         setRunning({ total: questions.length, completed: at + batch.length });
-        if (!updates.size) break;
+        const batchProviderFailures = getDecisionFailures(results) ?? 0;
+        if (batchProviderFailures > 0 && batchSuccesses === 0) {
+          consecutiveFailureBatches += 1;
+        } else {
+          consecutiveFailureBatches = 0;
+        }
+        if (consecutiveFailureBatches >= 2) {
+          status = "error";
+          setError("The Decision provider isn't responding. Retry remaining questions or continue manually.");
+          break;
+        }
       }
-      if (failures) {
-        setError(successes === 0
-          ? "Suggestions were unavailable. You can retry or continue manually."
-          : "Some suggestions were unavailable. You can retry the remaining questions or continue manually.");
+      if (status === "completed" && !request.signal.aborted && isCurrent(startRevision)) {
+        if (staged.size) {
+          setAnswers((prior) => new Map([...prior, ...staged]));
+        }
+        if (failures) {
+          setError(successes === 0
+            ? "Suggestions were unavailable. You can retry or continue manually."
+            : "Some suggestions were unavailable. You can retry the remaining questions or continue manually.");
+        }
       }
     } catch (err) {
-      if (!request.signal.aborted) {
-        setConflict(err instanceof ApiError && err.status === 409);
+      if (request.signal.aborted || !isCurrent(startRevision)) {
+        status = "aborted";
+      } else if (err instanceof ApiError && err.status === 409) {
+        status = "conflict";
+        setAnswers(new Map());
+        setConflict(true);
+        setError(err.message);
+      } else {
+        status = "error";
         setError(err instanceof Error ? err.message : "Couldn’t get suggestions. Continue manually or retry.");
       }
     } finally {
-      if (active.current === request) { active.current = null; setRunning(undefined); }
+      if (active.current === request) {
+        active.current = null;
+        if (isCurrent(startRevision)) setRunning(undefined);
+      }
     }
+    const completed = status === "completed" && !request.signal.aborted && isCurrent(startRevision);
+    return {
+      status: request.signal.aborted && status === "completed" ? "aborted" : status,
+      revision: startRevision,
+      answers: completed ? staged : new Map(),
+    };
   };
-  return { provider, answer, run, running, error, conflict, stop: () => active.current?.abort() };
+  return { provider, answer, run, running, error, conflict, isCurrent, stop: () => active.current?.abort() };
 }
 
 export type Advisor = ReturnType<typeof useDecisionAssist>;
 
-export function DecisionAssist({ advisor, questions, accounts = false, disabled, skippedStatementCount = 0, onRefresh }: {
+export function DecisionAssist({ advisor, questions, accounts = false, disabled, skippedStatementCount = 0, onRefresh, onRunStart, onRunComplete }: {
   advisor: Advisor;
   questions: ReviewQuestion[];
   accounts?: boolean;
   disabled: boolean;
   skippedStatementCount?: number;
   onRefresh?: () => void;
+  onRunStart?: () => void;
+  onRunComplete?: (collected: Map<string, ReviewAnswer>) => void;
 }) {
   const [confirm, setConfirm] = useState(false);
   const disclosureId = useId();
@@ -160,7 +243,9 @@ export function DecisionAssist({ advisor, questions, accounts = false, disabled,
   return <div className="decision-assist">
     <div className="migration-inline">
       {running ? <>
-        <span role="status">{running.completed} of {running.total} questions checked</span>
+        <span role="status">{accounts
+          ? "Checking " + running.completed + " of " + running.total + "…"
+          : running.completed + " of " + running.total + " questions checked"}</span>
         <button className="btn btn-sm" onClick={advisor.stop}>Stop</button>
       </> : <button ref={triggerRef} type="button" className="btn btn-sm" aria-expanded={confirm}
         aria-controls={confirm ? disclosureId : undefined} disabled={disabled} onClick={() => setConfirm(!confirm)}>
@@ -172,14 +257,23 @@ export function DecisionAssist({ advisor, questions, accounts = false, disabled,
       <strong>{providerTitle(provider)}</strong>
       {reviewed > 0 && <p>{countLabel(suggested, "suggestion")} · {reviewed - suggested} unsure across {countLabel(reviewed, "unique question")}.</p>}
       <p>{accounts
-        ? "Use account labels, institution, type, subtype, balance sign and activity clues to suggest types and flag possible closures. You choose any closing date."
+        ? "Use account labels, institution, type, subtype, balance sign and activity clues to classify types, flip debt balance signs, and suggest closing dates on new manual accounts. You can undo auto-fill in one click."
         : "Compare merchant names and days apart for eligible pairs with equal signed amounts. The current filters limit which pairs are checked."}</p>
       {skippedStatementCount > 0 && <p>{countLabel(skippedStatementCount, "row")} using Original Statement text {skippedStatementCount === 1 ? "is" : "are"} excluded from this batch and kept for manual review.</p>}
       {samples.length > 0 && <p>Sample preview (digits redacted): {samples.join(" · ")}{ask.length > samples.length ? " · +" + (ask.length - samples.length) + " more" : ""}</p>}
-      <p>Numeric identifiers are stripped. No amounts, dates, notes or files are sent to the provider. {provider.demo ? "The demo stays on this device." : "The provider may charge for requests."} Suggestions never change your ledger.</p>
+      <p>Numeric identifiers are stripped. No amounts, dates, notes or files are sent to the provider. {provider.demo ? "The demo stays on this device." : "The provider may charge for requests."} {accounts ? "Existing accounts are never modified." : "Suggestions never change your ledger."}</p>
       <div className="migration-inline">
-        {!!ask.length && <button type="button" className="btn btn-sm" disabled={disabled} onClick={() => { setConfirm(false); void advisor.run(ask); }}>
-          Check {countLabel(ask.length, "question")}
+        {!!ask.length && <button type="button" className="btn btn-sm" disabled={disabled} onClick={() => {
+          const startRevision = provider.revision;
+          setConfirm(false);
+          onRunStart?.();
+          void advisor.run(ask).then((result) => {
+            if (result.status === "completed" && advisor.isCurrent(startRevision) && onRunComplete) {
+              onRunComplete(result.answers);
+            }
+          });
+        }}>
+          {accounts ? "Classify & prefill " : "Check "}{countLabel(ask.length, "question")}
         </button>}
         <button type="button" className="migration-link" onClick={closeDisclosure}>{ask.length ? "Cancel" : "Close"}</button>
       </div>

@@ -192,9 +192,15 @@ impl Plan {
             }
             retire_manual(conn, attach)?;
         }
+        let receipt_session_tag_id = self.session_tag_id;
+        let receipt_session_tag = self
+            .session_tag
+            .filter(|_| receipt_session_tag_id.is_some());
         Ok(Receipt {
             summary: self.preview.summary,
             created_categories: self.preview.created_categories,
+            session_tag: receipt_session_tag,
+            session_tag_id: receipt_session_tag_id,
         })
     }
 }

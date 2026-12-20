@@ -38,6 +38,7 @@ struct ListTransactionsQuery {
     unreviewed_only: Option<bool>,
     account_id: Option<String>,
     category_id: Option<String>,
+    tag_id: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
 }
@@ -55,6 +56,8 @@ struct ParsedSearch {
     exclude_accounts: Vec<String>,
     tag_filters: Vec<String>,
     exclude_tags: Vec<String>,
+    tag_id_filters: Vec<String>,
+    exclude_tag_ids: Vec<String>,
     month_filter: Option<String>,
     after_date: Option<String>,
     before_date: Option<String>,
@@ -87,8 +90,21 @@ fn tokenize_query(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
-    for ch in input.chars() {
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
         match ch {
+            '\\' if in_quotes => {
+                if let Some(next) = chars.next() {
+                    if next == '"' || next == '\\' {
+                        cur.push(next);
+                    } else {
+                        cur.push('\\');
+                        cur.push(next);
+                    }
+                } else {
+                    cur.push('\\');
+                }
+            }
             '"' => in_quotes = !in_quotes,
             c if c.is_whitespace() && !in_quotes => {
                 if !cur.is_empty() {
@@ -173,6 +189,16 @@ fn parse_search_query(raw: &str) -> ParsedSearch {
             let trimmed = rest.trim();
             if !trimmed.is_empty() {
                 parsed.exclude_accounts.push(trimmed.to_string());
+            }
+        } else if lower.starts_with("tag_id:") {
+            let trimmed = token["tag_id:".len()..].trim();
+            if !trimmed.is_empty() {
+                parsed.tag_id_filters.push(trimmed.to_string());
+            }
+        } else if lower.starts_with("-tag_id:") {
+            let trimmed = token["-tag_id:".len()..].trim();
+            if !trimmed.is_empty() {
+                parsed.exclude_tag_ids.push(trimmed.to_string());
             }
         } else if let Some(rest) = lower.strip_prefix("tag:") {
             let trimmed = rest.trim();
@@ -345,6 +371,13 @@ async fn list_transactions(
         params.push(cat_id.to_string().into());
     }
 
+    if let Some(tag_id) = q.tag_id.as_deref().filter(|s| !s.is_empty()) {
+        sql.push_str(
+            " AND EXISTS (SELECT 1 FROM transaction_tags tt WHERE tt.transaction_id = t.id AND tt.tag_id = ?)",
+        );
+        params.push(tag_id.to_string().into());
+    }
+
     if let Some(min_c) = parsed.amount_min_abs_cents {
         sql.push_str(" AND ABS(t.amount_cents) >= ?");
         params.push(min_c.into());
@@ -422,13 +455,33 @@ async fn list_transactions(
         params.push(acct_f.clone().into());
     }
 
+    if !parsed.tag_id_filters.is_empty() {
+        let mut clauses: Vec<&str> = Vec::new();
+        for tag_id in &parsed.tag_id_filters {
+            clauses.push(
+                "EXISTS (SELECT 1 FROM transaction_tags tt WHERE tt.transaction_id = t.id AND tt.tag_id = ?)",
+            );
+            params.push(tag_id.clone().into());
+        }
+        sql.push_str(" AND (");
+        sql.push_str(&clauses.join(" OR "));
+        sql.push(')');
+    }
+
+    for tag_id in &parsed.exclude_tag_ids {
+        sql.push_str(
+            " AND NOT EXISTS (SELECT 1 FROM transaction_tags tt WHERE tt.transaction_id = t.id AND tt.tag_id = ?)",
+        );
+        params.push(tag_id.clone().into());
+    }
+
     if !parsed.tag_filters.is_empty() {
         let mut clauses: Vec<&str> = Vec::new();
         for tag_f in &parsed.tag_filters {
             clauses.push(
-                "EXISTS (SELECT 1 FROM transaction_tags tt JOIN tags tg ON tg.id = tt.tag_id WHERE tt.transaction_id = t.id AND lower(tg.name) LIKE ?)",
+                "EXISTS (SELECT 1 FROM transaction_tags tt JOIN tags tg ON tg.id = tt.tag_id WHERE tt.transaction_id = t.id AND lower(tg.name) = lower(?))",
             );
-            params.push(format!("%{tag_f}%").into());
+            params.push(tag_f.clone().into());
         }
         sql.push_str(" AND (");
         sql.push_str(&clauses.join(" OR "));
@@ -437,9 +490,9 @@ async fn list_transactions(
 
     for tag_f in &parsed.exclude_tags {
         sql.push_str(
-            " AND NOT EXISTS (SELECT 1 FROM transaction_tags tt JOIN tags tg ON tg.id = tt.tag_id WHERE tt.transaction_id = t.id AND lower(tg.name) LIKE ?)",
+            " AND NOT EXISTS (SELECT 1 FROM transaction_tags tt JOIN tags tg ON tg.id = tt.tag_id WHERE tt.transaction_id = t.id AND lower(tg.name) = lower(?))",
         );
-        params.push(format!("%{tag_f}%").into());
+        params.push(tag_f.clone().into());
     }
 
     sql.push_str(" ORDER BY t.posted_date DESC, t.created_at DESC");

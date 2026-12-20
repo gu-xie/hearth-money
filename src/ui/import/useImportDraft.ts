@@ -18,6 +18,8 @@ interface Session {
 const NAV_SAVE_DEBOUNCE_MS = 250;
 
 function substantiveKey(cp: Checkpoint): string {
+  const autoFilled = cp.progress.auto_filled;
+  const clearedFields = cp.progress.cleared_fields;
   return JSON.stringify([
     cp.input.mappings,
     cp.input.category_mode,
@@ -25,6 +27,7 @@ function substantiveKey(cp: Checkpoint): string {
     cp.input.recategorize_matches,
     cp.input.mark_categorized_reviewed,
     cp.input.skip_tags,
+    cp.input.session_tag ?? null,
     cp.input.resolutions,
     cp.input.omitted_rows,
     cp.input.attach ?? null,
@@ -33,6 +36,8 @@ function substantiveKey(cp: Checkpoint): string {
     cp.progress.reviewed,
     cp.progress.queue?.filter ?? null,
     cp.progress.queue?.account ?? null,
+    ...(autoFilled && Object.keys(autoFilled).length ? [{ auto_filled: autoFilled }] : []),
+    ...(clearedFields && Object.keys(clearedFields).length ? [{ cleared_fields: clearedFields }] : []),
   ]);
 }
 
@@ -46,7 +51,13 @@ function navKey(cp: Checkpoint): string {
 
 // Serialize writes per draft. While one request is in flight, coalesce further
 // edits into the newest checkpoint. Never guess a version after a lost response.
-export function useImportDraft(input: MonarchInput, progress: ImportProgress, enabled: boolean, settled: boolean) {
+export function useImportDraft(
+  input: MonarchInput,
+  progress: ImportProgress,
+  enabled: boolean,
+  settled: boolean,
+  autoCreate = false,
+) {
   const session = useRef<Session>({});
   const snapshot = useMemo(() => ({ input, progress }), [input, progress]);
   const [stamp, setStamp] = useState<DraftStamp>();
@@ -184,13 +195,20 @@ export function useImportDraft(input: MonarchInput, progress: ImportProgress, en
       s.savedNavKey !== navKey(snapshot);
   }, [saved, snapshot]);
 
-  // Saving is opt-in. No file content is retained on a device or sent to a
-  // different service. A restored checkpoint uses its semantic baseline so
-  // reopening unchanged drafts triggers zero writes and zero 409 conflicts.
+  // No file content is retained on a device or sent to a different service.
+  // A restored checkpoint uses its semantic baseline so reopening unchanged
+  // drafts triggers zero writes and zero 409 conflicts.
   useEffect(() => {
     clearTimeout(navTimer.current);
     navTimer.current = undefined;
-    if (!enabled || !settled || !stamp || session.current.failed || sameAsSaved) return;
+    if (!enabled || !settled || session.current.failed) return;
+    if (!stamp) {
+      if (autoCreate && !session.current.saving) {
+        void save();
+      }
+      return;
+    }
+    if (sameAsSaved) return;
     if (onlyNavChanged) {
       navTimer.current = setTimeout(() => { void save(); }, NAV_SAVE_DEBOUNCE_MS);
       return () => {
@@ -199,7 +217,7 @@ export function useImportDraft(input: MonarchInput, progress: ImportProgress, en
       };
     }
     void save();
-  }, [enabled, settled, stamp, sameAsSaved, onlyNavChanged, snapshot]);
+  }, [enabled, settled, stamp, autoCreate, sameAsSaved, onlyNavChanged, snapshot]);
 
   const dirty = pending || (!!stamp && !sameAsSaved);
   useEffect(() => {

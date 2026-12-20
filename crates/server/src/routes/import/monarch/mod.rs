@@ -59,11 +59,17 @@ pub(super) struct SourceFile {
 struct Mapping {
     // "new", "skip", "source:<another new account>", or an existing account ID.
     target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     account_type: Option<AccountType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     asset_kind: Option<AssetKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     visibility: Option<AccountVisibility>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     closed_on: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     invert_balances: Option<bool>,
     #[serde(default)]
     skip_balances: bool,
@@ -114,6 +120,8 @@ pub(super) struct MigrationInput {
     recategorize_matches: bool,
     mark_categorized_reviewed: bool,
     skip_tags: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_tag: Option<String>,
     resolutions: BTreeMap<usize, Decision>,
     omitted_rows: BTreeSet<usize>,
     attach: Option<Attach>,
@@ -174,6 +182,9 @@ struct AccountPlan {
     candidates: Vec<suggestions::Candidate>,
     same_source_as: Option<String>,
     issues: Vec<String>,
+    bulk_ready: bool,
+    #[serde(skip)]
+    bulk_blocked: bool,
     remembered_id: Option<String>,
     account_type: AccountType,
     asset_kind: Option<AssetKind>,
@@ -264,6 +275,10 @@ pub(super) struct Preview {
 pub(super) struct Receipt {
     pub summary: Summary,
     pub created_categories: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_tag_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -273,6 +288,7 @@ struct Options {
     manual_ids: Vec<String>,
     link_suggestions: bool,
     saved_imports: bool,
+    session_tags: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     decision_review: Option<decisions::Disclosure>,
 }
@@ -295,6 +311,7 @@ fn load_options(conn: &Connection, user_id: &str) -> ApiResult<Options> {
         manual_ids,
         link_suggestions: true,
         saved_imports: true,
+        session_tags: true,
         decision_review: None,
     })
 }
@@ -530,6 +547,26 @@ struct Write {
     pending_history: Option<(String, i64)>,
 }
 
+fn normalize_session_tag(raw: Option<&str>) -> ApiResult<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.chars().count() > 64 {
+        return Err(ApiError::bad_request(
+            "Session tag must be 64 characters or fewer.",
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c == ',' || c == ';')
+    {
+        return Err(ApiError::bad_request(
+            "Session tag cannot contain control characters, commas, or semicolons.",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 #[derive(Default)]
 struct Plan {
     preview: Preview,
@@ -544,6 +581,8 @@ struct Plan {
     pairs: Vec<(String, String)>,
     create_categories: BTreeMap<String, Category>,
     create_tags: BTreeMap<String, String>,
+    session_tag: Option<String>,
+    session_tag_id: Option<String>,
 }
 
 impl MigrationInput {
@@ -630,7 +669,10 @@ impl Plan {
         input: &MigrationInput,
         cached: Option<&CachedSources>,
     ) -> ApiResult<Self> {
-        let mut plan = Self::default();
+        let mut plan = Self {
+            session_tag: normalize_session_tag(input.session_tag.as_deref())?,
+            ..Self::default()
+        };
         let ledger = Ledger::load(conn, user_id)?;
         let (sources, digest_bytes) = if let Some(attach) = &input.attach {
             if !input.files.is_empty()

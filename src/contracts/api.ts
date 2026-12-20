@@ -209,6 +209,29 @@ function importRequest<T>(route: string, data?: unknown, signal?: AbortSignal): 
 
 const historyPath = (id: string) => "history/" + encodeURIComponent(id);
 
+export const DECISION_FAILURES_KEY = Symbol("x-decision-failures");
+
+export type ReviewBatchResult = (ReviewAnswer | null)[] & {
+  [DECISION_FAILURES_KEY]?: number;
+};
+
+export function attachDecisionFailures(
+  results: (ReviewAnswer | null)[],
+  failures: number,
+): ReviewBatchResult {
+  Object.defineProperty(results, DECISION_FAILURES_KEY, {
+    value: failures,
+    enumerable: false,
+    configurable: true,
+  });
+  return results as ReviewBatchResult;
+}
+
+export function getDecisionFailures(results: ReviewBatchResult): number | undefined {
+  const count = results[DECISION_FAILURES_KEY];
+  return typeof count === "number" && Number.isFinite(count) && count >= 0 ? count : undefined;
+}
+
 export const api = {
   getAuthStatus: (): Promise<AuthStatus> =>
     withFallback(() => fetchJson<AuthStatus>("/auth/status"), () => demoApi.getAuthStatus()),
@@ -799,8 +822,29 @@ export const api = {
   purgeMonarch: ({ id, version }: DraftStamp, revision: string, keep_files: boolean) =>
     importRequest<{ purged: true; redo: boolean }>(historyPath(id) + "/purge", { version, revision, keep_files }),
 
-  reviewMonarch: (consent: string, questions: ReviewQuestion[], signal: AbortSignal) =>
-    importRequest<(ReviewAnswer | null)[]>("decisions", { consent, questions }, signal),
+  reviewMonarch: async (consent: string, questions: ReviewQuestion[], signal: AbortSignal): Promise<ReviewBatchResult> => {
+    if (forceDemoMode) throw new Error("This feature requires a connected vault.");
+    const res = await fetch(`${API_BASE}/import/monarch/decisions`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ consent, questions }),
+      signal,
+    });
+    if (!res.ok) {
+      const { message, code } = await parseErrorBody(res);
+      throw new ApiError(res.status, message, code);
+    }
+    const results = (await res.json()) as (ReviewAnswer | null)[];
+    const header = res.headers?.get?.("x-decision-failures");
+    if (header !== null && header !== undefined && header.trim() !== "") {
+      const parsed = Number(header);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        return attachDecisionFailures(results, Math.floor(parsed));
+      }
+    }
+    return results;
+  },
 
   commitMonarch: (input: MonarchInput, revision: string, draft?: DraftStamp, savedSource?: string): Promise<MonarchReceipt> =>
     withFallback(

@@ -26,6 +26,8 @@ export interface LedgerFilterState {
   excludeCategories: string[];
   tags: string[];
   excludeTags: string[];
+  tagIds?: string[];
+  excludeTagIds?: string[];
   month: string;
   afterDate: string;
   beforeDate: string;
@@ -62,6 +64,8 @@ export const EMPTY_LEDGER_FILTER_STATE: LedgerFilterState = {
   excludeCategories: [],
   tags: [],
   excludeTags: [],
+  tagIds: [],
+  excludeTagIds: [],
   month: "",
   afterDate: "",
   beforeDate: "",
@@ -99,8 +103,13 @@ export function shiftLocalDays(days: number, now = new Date()): string {
 }
 
 function quoteFilterValue(raw: string): string {
-  const cleaned = raw.replace(/"/g, "").trim();
-  return /\s/.test(cleaned) ? `"${cleaned}"` : cleaned;
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (/[\s"\\]/.test(trimmed)) {
+    const escaped = trimmed.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    return `"${escaped}"`;
+  }
+  return trimmed;
 }
 
 function pushUniqueCI(arr: string[], value: string): void {
@@ -116,8 +125,11 @@ export function tokenizeFilterQuery(input: string): string[] {
   const tokens: string[] = [];
   let cur = "";
   let inQuotes = false;
-  for (const ch of input) {
-    if (ch === '"') {
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inQuotes && ch === "\\" && i + 1 < input.length && (input[i + 1] === '"' || input[i + 1] === "\\")) {
+      cur += input[++i];
+    } else if (ch === '"') {
       inQuotes = !inQuotes;
     } else if (/\s/.test(ch) && !inQuotes) {
       if (cur) {
@@ -152,6 +164,8 @@ export function parseLedgerFilterQuery(raw: string): LedgerFilterState {
     excludeCategories: [],
     tags: [],
     excludeTags: [],
+    tagIds: [],
+    excludeTagIds: [],
   };
   const trimmed = raw.trim();
   if (!trimmed) return state;
@@ -214,6 +228,12 @@ export function parseLedgerFilterQuery(raw: string): LedgerFilterState {
     } else if (lower.startsWith("-account:")) {
       const val = token.slice("-account:".length).trim();
       if (val) pushUniqueCI(state.excludeAccounts, val);
+    } else if (lower.startsWith("tag_id:")) {
+      const val = token.slice("tag_id:".length).trim();
+      if (val && !state.tagIds!.includes(val)) state.tagIds!.push(val);
+    } else if (lower.startsWith("-tag_id:")) {
+      const val = token.slice("-tag_id:".length).trim();
+      if (val && !state.excludeTagIds!.includes(val)) state.excludeTagIds!.push(val);
     } else if (lower.startsWith("tag:")) {
       const val = token.slice("tag:".length).trim();
       if (val) pushUniqueCI(state.tags, val);
@@ -336,6 +356,12 @@ export function serializeLedgerFilterState(state: LedgerFilterState): string {
   for (const t of state.excludeTags) {
     const q = quoteFilterValue(t);
     if (q) parts.push(`-tag:${q}`);
+  }
+  for (const id of state.tagIds ?? []) {
+    if (id.trim()) parts.push(`tag_id:${id.trim()}`);
+  }
+  for (const id of state.excludeTagIds ?? []) {
+    if (id.trim()) parts.push(`-tag_id:${id.trim()}`);
   }
 
   if (state.text.trim()) {
@@ -658,6 +684,29 @@ export function buildActiveFilterChips(state: LedgerFilterState, now = new Date(
       remove: (s) => ({
         ...s,
         excludeTags: s.excludeTags.filter((x) => x.toLowerCase() !== tg.toLowerCase()),
+      }),
+    });
+  }
+  for (const id of state.tagIds ?? []) {
+    chips.push({
+      id: `tag_id:${id}`,
+      facet: "tag",
+      label: `Tag ID: ${id}`,
+      remove: (s) => ({
+        ...s,
+        tagIds: (s.tagIds ?? []).filter((x) => x !== id),
+      }),
+    });
+  }
+  for (const id of state.excludeTagIds ?? []) {
+    chips.push({
+      id: `ex-tag_id:${id}`,
+      facet: "tag",
+      label: `Not Tag ID: ${id}`,
+      exclude: true,
+      remove: (s) => ({
+        ...s,
+        excludeTagIds: (s.excludeTagIds ?? []).filter((x) => x !== id),
       }),
     });
   }

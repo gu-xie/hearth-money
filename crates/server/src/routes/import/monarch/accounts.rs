@@ -16,6 +16,8 @@ struct SourceSummary {
     transactions: usize,
     balances: usize,
     latest: Option<(String, i64)>,
+    has_positive_balance: bool,
+    has_negative_balance: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -25,8 +27,14 @@ pub(super) struct Metadata {
     subtype: Option<String>,
     status: &'static str,
     closed_on: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suggested_closed_on: Option<String>,
     closed_label: bool,
     ended_early: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_positive_balance: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_negative_balance: bool,
 }
 
 fn metadata(
@@ -48,15 +56,16 @@ fn metadata(
     let open = rows().any(|r| r.closed == Some(false));
     let closed = rows().any(|r| r.closed == Some(true) || r.closed_on.is_some());
     let date = one(|d| d.closed_on.as_deref());
-    let invalid_date = rows().any(|d| d.closed_on.is_some())
-        && date.as_ref().is_none_or(|d: &String| {
-            d < &group.last
-                || d > &Utc::now().date_naive().to_string()
-                || group
-                    .latest
-                    .as_ref()
-                    .is_some_and(|(day, value)| day == d && *value != 0)
-        });
+    let invalid_date = rows().any(|d| d.invalid_closed_on)
+        || (rows().any(|d| d.closed_on.is_some())
+            && date.as_ref().is_none_or(|d: &String| {
+                d < &group.last
+                    || d > &Utc::now().date_naive().to_string()
+                    || group
+                        .latest
+                        .as_ref()
+                        .is_some_and(|(day, value)| day == d && *value != 0)
+            }));
     let status = if invalid_date || (open && (closed || closed_label)) {
         "conflict"
     } else if open {
@@ -78,9 +87,12 @@ fn metadata(
         kind: one(|d| d.kind.as_deref()),
         subtype: one(|d| d.subtype.as_deref()),
         closed_on: date.filter(|_| status == "closed"),
+        suggested_closed_on: None,
         status,
         closed_label,
         ended_early,
+        has_positive_balance: group.has_positive_balance,
+        has_negative_balance: group.has_negative_balance,
     }
 }
 
@@ -94,6 +106,8 @@ fn summarize(sources: &Sources) -> BTreeMap<String, SourceSummary> {
             transactions: 0,
             balances: 0,
             latest: None,
+            has_positive_balance: false,
+            has_negative_balance: false,
         });
         if date < group.first.as_str() {
             group.first = date.into();
@@ -103,6 +117,11 @@ fn summarize(sources: &Sources) -> BTreeMap<String, SourceSummary> {
         }
         if let Some(value) = balance {
             group.balances += 1;
+            if value > 0 {
+                group.has_positive_balance = true;
+            } else if value < 0 {
+                group.has_negative_balance = true;
+            }
             if group.latest.as_ref().is_none_or(|(d, _)| date > d.as_str()) {
                 group.latest = Some((date.to_string(), value));
             }
@@ -383,6 +402,13 @@ impl Plan {
             let visibility = mapping
                 .and_then(|m| m.visibility)
                 .unwrap_or(AccountVisibility::Shared);
+            let link_first = remembered.is_some_and(|alias| {
+                let previous = &alias.target;
+                ledger.options.manual_ids.contains(previous)
+                    && selected
+                        .as_deref()
+                        .is_some_and(|target| target != previous && target != "skip")
+            });
             let mut info = AccountPlan {
                 metadata: metadata(&group, sources.details.get(&label), &horizon),
                 name: group.name.clone(),
@@ -393,6 +419,8 @@ impl Plan {
                 candidates,
                 same_source_as,
                 issues: self.preview.blockers[blocker_start..].to_vec(),
+                bulk_ready: false,
+                bulk_blocked: link_first,
                 asset_kind,
                 remembered_id: remembered.map(|a| a.target.clone()),
                 account_type,
@@ -418,7 +446,13 @@ impl Plan {
                 .as_deref()
                 .and_then(|id| id.strip_prefix("source:"))
             {
-                grouped.push((self.preview.accounts.len(), label, key(other)));
+                grouped.push((
+                    self.preview.accounts.len(),
+                    label,
+                    key(other),
+                    group.has_positive_balance,
+                    group.has_negative_balance,
+                ));
                 self.preview.accounts.push(info);
                 continue;
             }
@@ -459,6 +493,18 @@ impl Plan {
                 }
             };
             if let Some(account) = account {
+                if selected
+                    .as_deref()
+                    .is_some_and(|t| t != "new" && t != "skip")
+                    && (!suggestions::eligible(&account)
+                        || suggestions::destination_conflict(
+                            &label,
+                            sources.details.get(&label),
+                            &account,
+                        ))
+                {
+                    info.bulk_blocked = true;
+                }
                 info.account_type = account.account_type;
                 info.asset_kind = if account.account_type == AccountType::Other
                     && account.is_manual
@@ -489,45 +535,118 @@ impl Plan {
             }
             self.preview.accounts.push(info);
         }
-        // Resolve aliases only after every direct destination is known. The
-        // combined history shares one tag, transaction and balance namespace.
-        for (i, label, other) in grouped {
-            let destination = self
-                .destinations
-                .get(&other)
-                .and_then(|(_, id)| self.targets.get(id))
-                .filter(|target| target.create);
-            let info = &mut self.preview.accounts[i];
-            if let Some(target) = destination {
-                info.account_type = target.account.account_type;
-                info.asset_kind =
-                    AssetKind::from_subtype(target.account.account_subtype.as_deref());
-                info.visibility = target.account.visibility;
-                info.current_after = Some(target.account.current_balance_cents);
-                self.destinations
-                    .insert(label, (i, target.account.id.clone()));
-            } else {
-                self.preview.blockers.push(format!(
-                    "Choose a new manual account to combine with {}, or select a bank directly.",
-                    info.name
-                ));
-                info.target = None;
-                info.excluded_rows = info.transactions;
-                self.preview.summary.balance_excluded += info.balances;
+        // Track the ultimate root account index for each newly created destination
+        // so chained aliases (C -> B -> A) inherit sign inversion from A even if
+        // an intermediate alias B skips balances.
+        let mut root_by_target_id: HashMap<String, usize> = HashMap::new();
+        for &(idx, ref target_id) in self.destinations.values() {
+            if self.targets.get(target_id).is_some_and(|t| t.create) {
+                root_by_target_id.entry(target_id.clone()).or_insert(idx);
             }
+        }
+        // Resolve aliases iteratively so chained aliases (C -> B -> A) resolve
+        // regardless of source ordering.
+        let mut pending_grouped = grouped;
+        loop {
+            let mut unresolved = Vec::new();
+            let mut progressed = false;
+            for (i, label, other, has_positive_balance, has_negative_balance) in pending_grouped {
+                let destination = self.destinations.get(&other).and_then(|(parent_idx, id)| {
+                    self.targets
+                        .get(id)
+                        .filter(|target| target.create)
+                        .map(|target| (*parent_idx, target))
+                });
+                if let Some((parent_idx, target)) = destination {
+                    let root_idx = root_by_target_id
+                        .get(&target.account.id)
+                        .copied()
+                        .unwrap_or(parent_idx);
+                    let root_invert = self.preview.accounts[root_idx].invert_balances;
+                    let account_type = target.account.account_type;
+                    let asset_kind =
+                        AssetKind::from_subtype(target.account.account_subtype.as_deref());
+                    let visibility = target.account.visibility;
+                    let current_after = target.account.current_balance_cents;
+                    let target_id = target.account.id.clone();
+                    let info = &mut self.preview.accounts[i];
+                    info.account_type = account_type;
+                    info.asset_kind = asset_kind;
+                    info.visibility = visibility;
+                    // Untouched combined aliases inherit the ultimate destination's
+                    // balance-sign inversion only when historical balances have positive
+                    // nonzero evidence and no negative balances, avoiding inverting
+                    // already-negative paid-off debt histories (e.g. -500, -250, 0).
+                    let explicit_invert = input
+                        .mappings
+                        .get(&info.name)
+                        .and_then(|m| m.invert_balances);
+                    if explicit_invert.is_none()
+                        && info.balances > 0
+                        && !info.skip_balances
+                        && root_invert
+                        && has_positive_balance
+                        && !has_negative_balance
+                    {
+                        info.invert_balances = true;
+                        if let Some(bal) = info.latest_balance.as_mut() {
+                            *bal = -*bal;
+                        }
+                    }
+                    info.current_after = Some(current_after);
+                    self.destinations.insert(label, (i, target_id));
+                    progressed = true;
+                } else {
+                    unresolved.push((i, label, other, has_positive_balance, has_negative_balance));
+                }
+            }
+            if !progressed {
+                for (i, _, _, _, _) in unresolved {
+                    let info = &mut self.preview.accounts[i];
+                    self.preview.blockers.push(format!(
+                        "Choose a new manual account to combine with {}, or select a bank directly.",
+                        info.name
+                    ));
+                    info.target = None;
+                    info.excluded_rows = info.transactions;
+                    self.preview.summary.balance_excluded += info.balances;
+                }
+                break;
+            }
+            pending_grouped = unresolved;
         }
         // Some exports contain the same Monarch account under two names.
         // Do not count it twice just because the user renamed it mid-export.
-        let mut identities = HashMap::new();
+        let mut identities: BTreeMap<&String, Vec<(usize, &String)>> = BTreeMap::new();
         for (label, identity) in &sources.account_ids {
             if let Some((index, account)) = self.destinations.get(label) {
-                if let Some((prior, id)) = identities.insert(identity, (*index, account)) {
-                    if id != account {
-                        self.preview.blockers.push(format!(
-                            "{} and {} have the same Monarch account ID. Pick the same destination or skip one.",
-                            self.preview.accounts[prior].name, self.preview.accounts[*index].name
-                        ));
-                    }
+                identities
+                    .entry(identity)
+                    .or_default()
+                    .push((*index, account));
+            }
+        }
+        for members in identities.values() {
+            let (prior, first_id) = members[0];
+            if let Some(&(other, _)) = members[1..].iter().find(|&&(_, id)| id != first_id) {
+                let issue = if members.len() == 2 {
+                    format!(
+                        "{} and {} have the same Monarch account ID. Pick the same destination or skip one.",
+                        self.preview.accounts[prior].name, self.preview.accounts[other].name
+                    )
+                } else {
+                    format!(
+                        "{}, {} and {} other account(s) have the same Monarch account ID. Pick the same destination or skip extras.",
+                        self.preview.accounts[prior].name,
+                        self.preview.accounts[other].name,
+                        members.len() - 2
+                    )
+                };
+                self.preview.blockers.push(issue.clone());
+                for &(member, _) in members {
+                    let info = &mut self.preview.accounts[member];
+                    info.issues.push(issue.clone());
+                    info.bulk_blocked = true;
                 }
             }
         }
@@ -667,6 +786,174 @@ impl Plan {
                 last.clone_from(date);
             }
         }
+        let mut combined_latest: HashMap<String, (String, i64)> = HashMap::new();
+        let mut combined_signs: HashMap<String, (bool, bool)> = HashMap::new();
+        for ((acct_id, date), (balance, _)) in &seen {
+            let entry = combined_latest
+                .entry(acct_id.clone())
+                .or_insert_with(|| (date.clone(), *balance));
+            if date > &entry.0 {
+                *entry = (date.clone(), *balance);
+            }
+            let signs = combined_signs.entry(acct_id.clone()).or_default();
+            if *balance > 0 {
+                signs.0 = true;
+            } else if *balance < 0 {
+                signs.1 = true;
+            }
+        }
+        let mut dest_members: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, id) in self.destinations.values() {
+            dest_members.entry(id.clone()).or_default().push(*i);
+        }
+        let mut dest_has_open: HashSet<String> = HashSet::new();
+        let mut dest_status_conflict: HashSet<String> = HashSet::new();
+        let mut dest_sign_conflict: HashSet<String> = HashSet::new();
+        let mut dest_explicit_closed_on: HashMap<String, String> = HashMap::new();
+        let mut dest_raw_signs: HashMap<String, (bool, bool)> = HashMap::new();
+        for (id, members) in &dest_members {
+            let distinct_closed_dates: HashSet<&str> = members
+                .iter()
+                .filter_map(|&i| self.preview.accounts[i].metadata.closed_on.as_deref())
+                .collect();
+            if distinct_closed_dates.len() == 1 {
+                if let Some(&date) = distinct_closed_dates.iter().next() {
+                    dest_explicit_closed_on.insert(id.clone(), date.to_string());
+                }
+            }
+            let balance_members: Vec<usize> = members
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    self.preview.accounts[i].balances > 0
+                        && !self.preview.accounts[i].skip_balances
+                })
+                .collect();
+            if !balance_members.is_empty() {
+                let raw_pos = balance_members
+                    .iter()
+                    .any(|&i| self.preview.accounts[i].metadata.has_positive_balance);
+                let raw_neg = balance_members
+                    .iter()
+                    .any(|&i| self.preview.accounts[i].metadata.has_negative_balance);
+                dest_raw_signs.insert(id.clone(), (raw_pos, raw_neg));
+                let is_debt = matches!(
+                    self.preview.accounts[balance_members[0]].account_type,
+                    AccountType::Credit | AccountType::Loan | AccountType::Mortgage
+                );
+                let mixed_debt_signs = is_debt
+                    && ((raw_pos && raw_neg)
+                        || combined_signs
+                            .get(id)
+                            .is_some_and(|&(has_pos, has_neg)| has_pos && has_neg));
+                let mixed_inversion = balance_members.len() >= 2
+                    && balance_members
+                        .iter()
+                        .any(|&i| self.preview.accounts[i].invert_balances)
+                    && balance_members
+                        .iter()
+                        .any(|&i| !self.preview.accounts[i].invert_balances);
+                if mixed_inversion || mixed_debt_signs {
+                    dest_sign_conflict.insert(id.clone());
+                }
+            }
+            if members.len() < 2 {
+                continue;
+            }
+            let any_open = members
+                .iter()
+                .any(|&i| self.preview.accounts[i].metadata.status == "open");
+            let any_conflict = members
+                .iter()
+                .any(|&i| self.preview.accounts[i].metadata.status == "conflict");
+            let any_closed_signal = members.iter().any(|&i| {
+                let m = &self.preview.accounts[i].metadata;
+                m.status == "closed" || m.closed_on.is_some() || m.closed_label
+            });
+            let explicit_date_invalid = distinct_closed_dates.len() == 1
+                && distinct_closed_dates.iter().next().is_some_and(|&d| {
+                    let combined_last = last_activity.get(id).map(String::as_str).unwrap_or("");
+                    d.len() != 10
+                        || !NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok_and(|day| day <= today)
+                        || d < combined_last
+                        || seen
+                            .get(&(id.clone(), d.to_string()))
+                            .is_some_and(|(balance, _)| *balance != 0)
+                });
+            if any_open {
+                dest_has_open.insert(id.clone());
+            }
+            if any_conflict
+                || (any_open && any_closed_signal)
+                || distinct_closed_dates.len() > 1
+                || explicit_date_invalid
+            {
+                dest_status_conflict.insert(id.clone());
+            }
+        }
+        for info in &mut self.preview.accounts {
+            let Some((_, id)) = self.destinations.get(&key(&info.name)) else {
+                info.metadata.suggested_closed_on = None;
+                continue;
+            };
+            if let Some(&(raw_pos, raw_neg)) = dest_raw_signs.get(id) {
+                info.metadata.has_positive_balance = raw_pos;
+                info.metadata.has_negative_balance = raw_neg;
+            }
+            if dest_status_conflict.contains(id) || dest_sign_conflict.contains(id) {
+                info.bulk_blocked = true;
+            }
+            let eligible_for_suggestion = info.target.as_deref() == Some("new")
+                && info.balances > 0
+                && !info.skip_balances
+                && info.metadata.status != "open"
+                && info.metadata.status != "conflict"
+                && !dest_has_open.contains(id)
+                && !dest_status_conflict.contains(id);
+            if !eligible_for_suggestion {
+                info.metadata.suggested_closed_on = None;
+                continue;
+            }
+            let combined_last = last_activity
+                .get(id)
+                .map(String::as_str)
+                .unwrap_or(info.to.as_str());
+            let latest_balance = combined_latest.get(id).map(|(_, v)| *v);
+            let explicit_closed_on = dest_explicit_closed_on
+                .get(id)
+                .map(String::as_str)
+                .or(info.metadata.closed_on.as_deref());
+            let explicit_valid = explicit_closed_on.filter(|d| {
+                d.len() == 10
+                    && NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok_and(|day| day <= today)
+                    && *d >= combined_last
+                    && seen
+                        .get(&(id.clone(), (*d).to_string()))
+                        .is_none_or(|(balance, _)| *balance == 0)
+            });
+            info.metadata.suggested_closed_on = if let Some(d) = explicit_valid {
+                Some(d.to_string())
+            } else if explicit_closed_on.is_none()
+                && (info.metadata.closed_label
+                    || (info.metadata.ended_early && latest_balance == Some(0)))
+            {
+                NaiveDate::parse_from_str(combined_last, "%Y-%m-%d")
+                    .ok()
+                    .and_then(|last| {
+                        if latest_balance == Some(0) && last <= today {
+                            Some(last.to_string())
+                        } else if latest_balance.is_some_and(|v| v != 0) && last < today {
+                            last.succ_opt()
+                                .filter(|d| *d <= today)
+                                .map(|d| d.to_string())
+                        } else {
+                            None
+                        }
+                    })
+            } else {
+                None
+            };
+        }
         for info in &mut self.preview.accounts {
             let Some(date) = info.closed_on.as_ref() else {
                 continue;
@@ -699,6 +986,12 @@ impl Plan {
             if let Some(value) = self.targets[id].current {
                 self.preview.accounts[*index].current_after = Some(value);
             }
+        }
+        for info in &mut self.preview.accounts {
+            info.bulk_ready = !info.bulk_blocked
+                && info.issues.is_empty()
+                && info.metadata.status != "conflict"
+                && info.target.as_deref().is_some_and(|t| !t.trim().is_empty());
         }
         Ok(())
     }

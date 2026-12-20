@@ -46,6 +46,63 @@ enum Step {
     Review,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ClearedField {
+    InvertBalances,
+    ClosedOn,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AutoFillBadge {
+    confidence: f64,
+    #[serde(default, rename = "typeLabel", skip_serializing_if = "Option::is_none")]
+    type_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inverted: Option<bool>,
+    #[serde(default, rename = "closedOn", skip_serializing_if = "Option::is_none")]
+    closed_on: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AutoFillTypeOwner {
+    #[serde(default, rename = "beforeType", skip_serializing_if = "Option::is_none")]
+    before_type: Option<AccountType>,
+    #[serde(default, rename = "beforeAsset", skip_serializing_if = "Option::is_none")]
+    before_asset: Option<AssetKind>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AutoFillBoolOwner {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AutoFillDateOwner {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct AutoFillFields {
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    account_type: Option<AutoFillTypeOwner>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invert_balances: Option<AutoFillBoolOwner>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closed_on: Option<AutoFillDateOwner>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AutoFillEntry {
+    badge: AutoFillBadge,
+    #[serde(default)]
+    fields: AutoFillFields,
+    #[serde(default)]
+    created_mapping: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Progress {
     step: Step,
@@ -55,6 +112,14 @@ struct Progress {
     automatic: Vec<String>,
     #[serde(default)]
     remaining: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accounts_reviewed: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accounts_total: Option<usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    auto_filled: BTreeMap<String, AutoFillEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    cleared_fields: BTreeMap<String, Vec<ClearedField>>,
     #[serde(default)]
     revision: String,
     account: Option<String>,
@@ -80,27 +145,57 @@ fn changed() -> ApiError {
     ApiError::conflict("This saved import changed in another session. Reopen the latest version or save your work as a copy.")
 }
 
+#[derive(Serialize)]
+struct ImportHistoryItem {
+    id: String,
+    version: i64,
+    name: String,
+    file_count: i64,
+    updated_at: String,
+    saved: bool,
+    step: Option<String>,
+    remaining: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accounts_reviewed: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accounts_total: Option<usize>,
+    summary: Option<Value>,
+}
+
 async fn list(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
-) -> ApiResult<Json<Vec<Value>>> {
+) -> ApiResult<Json<Vec<ImportHistoryItem>>> {
     let db = state.lock_db()?;
     // Never fetch CSV content or row-level choices just to render the list.
     let mut stmt = db.conn().prepare(
         "SELECT id, version, name, file_count, updated_at, choices_json IS NOT NULL,
-                json_extract(progress_json, '$.step'), json_extract(progress_json, '$.remaining'), summary_json
+                json_extract(progress_json, '$.step'), json_extract(progress_json, '$.remaining'),
+                json_extract(progress_json, '$.accounts_reviewed'),
+                json_extract(progress_json, '$.accounts_total'),
+                summary_json
          FROM monarch_imports WHERE user_id=?1 ORDER BY updated_at DESC, id"
     )?;
     let rows = stmt
         .query_map([user.id], |row| {
-            let summary = row.get::<_, Option<String>>(8)?;
-            Ok(json!({
-                "id":row.get::<_,String>(0)?, "version":row.get::<_,i64>(1)?,
-                "name":row.get::<_,String>(2)?, "file_count":row.get::<_,i64>(3)?,
-                "updated_at":row.get::<_,String>(4)?, "saved":row.get::<_,bool>(5)?,
-                "step":row.get::<_,Option<String>>(6)?, "remaining":row.get::<_,Option<i64>>(7)?,
-                "summary":summary.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
-            }))
+            let summary = row.get::<_, Option<String>>(10)?;
+            Ok(ImportHistoryItem {
+                id: row.get(0)?,
+                version: row.get(1)?,
+                name: row.get(2)?,
+                file_count: row.get(3)?,
+                updated_at: row.get(4)?,
+                saved: row.get(5)?,
+                step: row.get(6)?,
+                remaining: row.get(7)?,
+                accounts_reviewed: row
+                    .get::<_, Option<i64>>(8)?
+                    .and_then(|v| usize::try_from(v).ok()),
+                accounts_total: row
+                    .get::<_, Option<i64>>(9)?
+                    .and_then(|v| usize::try_from(v).ok()),
+                summary: summary.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+            })
         })?
         .collect::<Result<_, _>>()?;
     Ok(Json(rows))
@@ -385,11 +480,44 @@ pub(super) fn start(
         input.saved_source = None;
         let files = serde_json::to_string(source_files)?;
         let choices = serde_json::to_string(&input)?;
+        let stored_choices: Option<String> = conn
+            .query_row(
+                "SELECT choices_json FROM monarch_imports
+                 WHERE id=?1 AND user_id=?2 AND version=?3 AND summary_json IS NULL
+                   AND EXISTS (SELECT 1 FROM monarch_import_files WHERE import_id=?1 AND files_json=?4)",
+                params![stamp.id, user, stamp.version, files],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(stored_raw) = stored_choices else {
+            return Err(changed());
+        };
+        // Normalize legacy stored choices (which may contain explicit JSON nulls
+        // for absent optional Mapping fields) by round-tripping through MigrationInput.
+        let stored_canonical = if stored_raw == choices {
+            Some(choices.clone())
+        } else {
+            serde_json::from_str::<MigrationInput>(&stored_raw)
+                .and_then(|mut parsed| {
+                    parsed.files.clear();
+                    parsed.saved_source = None;
+                    serde_json::to_string(&parsed)
+                })
+                .ok()
+        };
+        if stored_canonical.as_deref() != Some(choices.as_str()) {
+            return Err(changed());
+        }
         if conn.execute(
-            "UPDATE monarch_imports SET version=version+1,updated_at=?4,summary_json=?5
-             WHERE id=?1 AND user_id=?2 AND version=?3 AND summary_json IS NULL AND choices_json=?7 AND EXISTS (SELECT 1 FROM monarch_import_files WHERE import_id=?1 AND files_json=?6)",
-            params![stamp.id,user,stamp.version,now,totals,files,choices],
-        )? != 1 { return Err(changed()); }
+            "UPDATE monarch_imports SET version=version+1,updated_at=?4,summary_json=?5,choices_json=?6
+             WHERE id=?1 AND user_id=?2 AND version=?3 AND summary_json IS NULL AND choices_json=?7
+               AND EXISTS (SELECT 1 FROM monarch_import_files WHERE import_id=?1 AND files_json=?8)",
+            params![stamp.id, user, stamp.version, now, totals, choices, stored_raw, files],
+        )? != 1
+        {
+            return Err(changed());
+        }
         stamp.id.clone()
     } else {
         let id = Uuid::new_v4().to_string();

@@ -6,6 +6,7 @@ export interface MonarchOptions {
   manual_ids: string[];
   link_suggestions?: boolean;
   saved_imports?: boolean;
+  session_tags?: boolean;
   decision_review?: DecisionReview;
 }
 
@@ -38,6 +39,7 @@ export interface MonarchInput {
   recategorize_matches: boolean;
   mark_categorized_reviewed: boolean;
   skip_tags: boolean;
+  session_tag?: string | null;
   resolutions: Record<number, { action: Resolution; match_id: string; match_revision?: string }>;
   omitted_rows: number[];
   attach?: { manual_id: string; bank_id: string };
@@ -57,6 +59,7 @@ export interface MonarchAccount {
   suggested_id: string | null;
   // Optional while a hosted client may still be talking to an older Vault.
   candidates?: AccountCandidate[];
+  bulk_ready?: boolean;
   source_mask?: string | null;
   metadata?: {
     institution: string | null;
@@ -64,8 +67,11 @@ export interface MonarchAccount {
     subtype: string | null;
     status: "open" | "closed" | "conflict" | "unknown";
     closed_on: string | null;
+    suggested_closed_on?: string | null;
     closed_label: boolean;
     ended_early: boolean;
+    has_positive_balance?: boolean;
+    has_negative_balance?: boolean;
   };
   same_source_as?: string | null;
   issues?: string[];
@@ -150,6 +156,8 @@ export interface MonarchSummary {
 export interface MonarchReceipt {
   summary: MonarchSummary;
   created_categories: string[];
+  session_tag?: string | null;
+  session_tag_id?: string | null;
 }
 
 export interface MonarchPreview extends MonarchReceipt {
@@ -172,6 +180,27 @@ export interface ReviewQueue {
   search: string;
   row: number | null;
 }
+export type ClearedField = "invert_balances" | "closed_on";
+
+export interface AutoFillBadge {
+  confidence: number;
+  typeLabel?: string;
+  inverted?: boolean;
+  closedOn?: string;
+}
+
+export interface AutoFillFieldOwnership {
+  type?: { beforeType?: AccountType; beforeAsset?: AssetKind | null };
+  invert_balances?: { before?: boolean };
+  closed_on?: { before?: string | null };
+}
+
+export interface AutoFillAccountEntry {
+  badge: AutoFillBadge;
+  fields: AutoFillFieldOwnership;
+  created_mapping?: boolean;
+}
+
 export interface ImportProgress {
   step: MonarchStep;
   reviewed: Record<string, string>;
@@ -180,6 +209,10 @@ export interface ImportProgress {
   revision: string;
   account: string | null;
   queue: ReviewQueue | null;
+  accounts_reviewed?: number;
+  accounts_total?: number;
+  auto_filled?: Record<string, AutoFillAccountEntry>;
+  cleared_fields?: Record<string, ClearedField[]>;
 }
 export interface DraftStamp { id: string; version: number; source_token?: string }
 export interface ImportHistoryItem extends DraftStamp {
@@ -190,6 +223,8 @@ export interface ImportHistoryItem extends DraftStamp {
   summary: MonarchSummary | null;
   step: MonarchStep | null;
   remaining: number | null;
+  accounts_reviewed?: number | null;
+  accounts_total?: number | null;
 }
 export interface SavedImport {
   input: MonarchInput;
@@ -208,9 +243,21 @@ export interface DecisionReview {
   mode?: "single" | "fallback" | "compare" | "demo";
   minimum: number;
   demo: boolean;
+  structural_clues?: boolean;
 }
 export type ReviewQuestion =
-  | { kind: "account"; name: string; institution: string; declared_type: string; subtype: string; balance: "positive" | "negative" | "zero" | "unknown" }
+  | {
+    kind: "account";
+    name: string;
+    institution: string;
+    declared_type: string;
+    subtype: string;
+    balance: "positive" | "negative" | "zero" | "unknown";
+    has_transactions?: boolean;
+    has_balances?: boolean;
+    starts_with_year?: boolean;
+    starts_with_number?: boolean;
+  }
   | { kind: "closure"; name: string; closed_label: boolean; ended_early: boolean; zero: boolean }
   | { kind: "pair"; monarch: string; hearth: string; days_apart: number };
 export interface ReviewAnswer { label: string; confidence: number }

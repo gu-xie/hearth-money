@@ -2071,3 +2071,1558 @@ async fn dense_all_ineligible_nearby_scan_stays_bounded() {
         "dense all-ineligible nearby preview too slow: {elapsed_ms}ms"
     );
 }
+
+#[tokio::test]
+async fn decision_account_structural_clues_send_booleans_without_digits_or_pii() {
+    use axum::{routing::post, Json};
+    use hearth_core::config::{DecisionEndpointConfig, DecisionRouterMode};
+    use std::sync::{Arc, Mutex};
+
+    let (state, app) = fixture();
+    let wire = Arc::new(Mutex::new(Vec::new()));
+    let requests = wire.clone();
+    let service = Router::new().route(
+        "/decide",
+        post(move |Json(body): Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                let label = if body["context"]["starts_with_year"] == true {
+                    "vehicle"
+                } else if body["context"]["starts_with_street_number"] == true
+                    && body["context"]["has_balances"] == true
+                    && body["context"]["has_transactions"] == false
+                {
+                    "real_estate"
+                } else {
+                    "unsure"
+                };
+                requests.lock().unwrap().push(body);
+                Json(json!({"label":label,"confidence":0.95}))
+            }
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/decide", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(socket, service).await.unwrap();
+    });
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.privacy.local_only_mode = true;
+        cfg.ai.decision.mode = DecisionRouterMode::JevCompatible;
+        cfg.ai.decision.primary = Some(DecisionEndpointConfig {
+            provider_id: "local".into(),
+            kind: DecisionRouterMode::JevCompatible,
+            endpoint,
+            model: "fixture".into(),
+            secret_key_name: None,
+        });
+    }
+    let disclosure =
+        call(&app, "import/monarch", None, StatusCode::OK).await["decision_review"].clone();
+    let result = call(
+        &app,
+        "import/monarch/decisions",
+        Some(json!({
+            "consent": disclosure["revision"],
+            "questions": [
+                {
+                    "kind": "account",
+                    "name": "2024 Lexus GX Luxury",
+                    "institution": "",
+                    "declared_type": "",
+                    "subtype": "",
+                    "balance": "positive",
+                    "has_transactions": false,
+                    "has_balances": true,
+                    "starts_with_year": true,
+                    "starts_with_number": true
+                },
+                {
+                    "kind": "account",
+                    "name": "10206 Hunters Run Dr",
+                    "institution": "Private #8811",
+                    "declared_type": "",
+                    "subtype": "",
+                    "balance": "positive",
+                    "has_transactions": false,
+                    "has_balances": true,
+                    "starts_with_year": false,
+                    "starts_with_number": true
+                }
+            ]
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    server.abort();
+    assert_eq!(result[0]["label"], "vehicle", "{result}");
+    assert_eq!(result[1]["label"], "real_estate", "{result}");
+
+    let bodies = wire.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    for body in bodies.iter() {
+        let ctx = &body["context"];
+        assert!(ctx["has_transactions"].is_boolean(), "{ctx}");
+        assert!(ctx["has_balances"].is_boolean(), "{ctx}");
+        assert!(ctx["starts_with_year"].is_boolean(), "{ctx}");
+        assert!(ctx["starts_with_street_number"].is_boolean(), "{ctx}");
+        let prompt = body["prompt"].as_str().unwrap();
+        assert!(!prompt.chars().any(char::is_numeric), "digit leaked: {prompt}");
+        let serialized = ctx.to_string();
+        for forbidden in ["2024", "10206", "8811"] {
+            assert!(!serialized.contains(forbidden), "PII leaked: {serialized}");
+        }
+    }
+    assert_eq!(bodies[0]["context"]["has_transactions"], false);
+    assert_eq!(bodies[0]["context"]["has_balances"], true);
+    assert_eq!(bodies[0]["context"]["starts_with_year"], true);
+    assert_eq!(bodies[0]["context"]["starts_with_street_number"], true);
+    assert_eq!(bodies[1]["context"]["starts_with_year"], false);
+    assert_eq!(bodies[1]["context"]["starts_with_street_number"], true);
+}
+
+#[tokio::test]
+async fn session_tag_applies_to_new_and_linked_rows_survives_skip_tags_and_reverses_on_purge() {
+    let (_, app) = fixture();
+
+    // Validation: reject >64 chars, control chars, commas, semicolons.
+    let base_csv = csv("Date,Account,Merchant,Category,Amount,Tags,ID\n2025-03-01,Spending,Beans,Coffee,-2.25,CsvTag,one");
+    for bad in [
+        "a".repeat(65),
+        "bad\ntag".to_string(),
+        "bad,tag".to_string(),
+        "bad;tag".to_string(),
+    ] {
+        call(
+            &app,
+            "import/monarch/preview",
+            Some(json!({
+                "files": [base_csv],
+                "mappings": {"Spending": {"target": "acct-checking"}},
+                "session_tag": bad
+            })),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+
+    // Whitespace-only session_tag normalizes to None.
+    let blank_input = json!({
+        "files": [base_csv],
+        "mappings": {"Spending": {"target": "acct-checking"}},
+        "skip_tags": true,
+        "session_tag": "   "
+    });
+    let blank_plan = preview(&app, &blank_input).await;
+    assert_eq!(blank_plan["created_tags"], json!([]));
+    let blank_receipt = commit(&app, &blank_input, &blank_plan, StatusCode::OK).await;
+    assert!(blank_receipt.get("session_tag").is_none(), "{blank_receipt}");
+
+    // Fresh fixture for full new + linked + private warning + search + replay + purge flow.
+    let (state, app) = fixture();
+    let input = json!({
+        "files": [
+            csv("Date,Account,Merchant,Category,Amount,Tags,ID\n\
+                2025-03-01,Spending,Beans,Coffee,-2.25,CsvIgnored,link-1\n\
+                2025-03-05,Private Card,Roaster,Coffee,-12.50,CsvIgnored,new-1\n\
+                2025-03-06,Excluded Acct,Nope,Coffee,-5.00,CsvIgnored,excl-1")
+        ],
+        "mappings": {
+            "Spending": {"target": "acct-checking"},
+            "Private Card": {"target": "new", "visibility": "private"},
+            "Excluded Acct": {"target": "skip"}
+        },
+        "skip_tags": true,
+        "session_tag": "  monarch-2026-12  "
+    });
+    let plan = preview(&app, &input).await;
+    assert_eq!(plan["created_tags"], json!(["monarch-2026-12"]), "{plan}");
+    assert_eq!(plan["summary"]["tags_added"], 2, "{plan}");
+    assert_eq!(plan["rows"][0]["tags"], json!(["CsvIgnored", "monarch-2026-12"]));
+    assert_eq!(plan["rows"][1]["tags"], json!(["CsvIgnored", "monarch-2026-12"]));
+    assert_eq!(plan["rows"][2]["tags"], json!(["CsvIgnored"]));
+    assert!(
+        plan["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("visible to your household"))),
+        "expected private-account household visibility warning: {}",
+        plan["warnings"]
+    );
+
+    let receipt = commit(&app, &input, &plan, StatusCode::OK).await;
+    assert_eq!(receipt["session_tag"], "monarch-2026-12", "{receipt}");
+    assert_eq!(
+        count(&state, "SELECT count(*) FROM tags WHERE name='monarch-2026-12'"),
+        1
+    );
+    assert_eq!(
+        count(&state, "SELECT count(*) FROM tags WHERE name='CsvIgnored'"),
+        0
+    );
+    assert_eq!(
+        count(
+            &state,
+            "SELECT count(*) FROM transaction_tags tt JOIN tags t ON t.id=tt.tag_id WHERE t.name='monarch-2026-12'"
+        ),
+        2
+    );
+
+    // Searchable via transactions?q=tag:monarch-2026-12
+    let searched = call(
+        &app,
+        "transactions?q=tag:monarch-2026-12",
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let items = searched["transactions"]
+        .as_array()
+        .or_else(|| searched["items"].as_array())
+        .or_else(|| searched.as_array())
+        .expect("transactions list");
+    assert_eq!(items.len(), 2, "{searched}");
+
+    // Replay with same session_tag adds 0 duplicate tags.
+    let replay_same = preview(&app, &input).await;
+    assert_eq!(replay_same["created_tags"], json!([]));
+    assert_eq!(replay_same["summary"]["tags_added"], 0);
+    commit(&app, &input, &replay_same, StatusCode::OK).await;
+    assert_eq!(
+        count(
+            &state,
+            "SELECT count(*) FROM transaction_tags tt JOIN tags t ON t.id=tt.tag_id WHERE t.name='monarch-2026-12'"
+        ),
+        2
+    );
+
+    // Replay with no session_tag adds 0 duplicate tags.
+    let mut input_no_tag = input.clone();
+    input_no_tag.as_object_mut().unwrap().remove("session_tag");
+    let replay_none = preview(&app, &input_no_tag).await;
+    assert_eq!(replay_none["summary"]["tags_added"], 0);
+    let replay_receipt = commit(&app, &input_no_tag, &replay_none, StatusCode::OK).await;
+    assert!(replay_receipt.get("session_tag").is_none());
+
+    // Purge removes both transaction_tags rows AND the newly created tag row cleanly.
+    let batch = list(&app).await[0].clone();
+    let p = purge(&app, &batch, None, StatusCode::OK).await;
+    assert_eq!(p["blockers"], json!([]), "{p}");
+    purge(&app, &batch, Some(&p["revision"]), StatusCode::OK).await;
+    assert_eq!(
+        count(&state, "SELECT count(*) FROM tags WHERE name='monarch-2026-12'"),
+        0
+    );
+    assert_eq!(
+        count(
+            &state,
+            "SELECT count(*) FROM transaction_tags tt JOIN tags t ON t.id=tt.tag_id WHERE t.name='monarch-2026-12'"
+        ),
+        0
+    );
+    assert_eq!(count(&state, "SELECT count(*) FROM transaction_tags"), 1);
+    assert_eq!(count(&state, "SELECT count(*) FROM transactions"), 1);
+    assert_eq!(
+        count(&state, "SELECT count(*) FROM pragma_foreign_key_check"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn import_history_item_round_trips_accounts_progress() {
+    let (_, app) = fixture();
+    let input = mixed();
+
+    // Draft without accounts_reviewed / accounts_total omits both fields.
+    let without = call(
+        &app,
+        HISTORY,
+        Some(json!({"input": input, "progress": {"step": "accounts"}})),
+        StatusCode::OK,
+    )
+    .await;
+    let items = list(&app).await;
+    assert!(items[0].get("accounts_reviewed").is_none(), "{}", items[0]);
+    assert!(items[0].get("accounts_total").is_none(), "{}", items[0]);
+
+    // Update draft with accounts_reviewed and accounts_total and verify round-trip.
+    call(
+        &app,
+        HISTORY,
+        Some(json!({
+            "draft": without,
+            "input": {"mappings": input["mappings"]},
+            "progress": {
+                "step": "accounts",
+                "remaining": 1,
+                "accounts_reviewed": 2,
+                "accounts_total": 5
+            }
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    let updated = list(&app).await;
+    assert_eq!(updated[0]["accounts_reviewed"], 2, "{}", updated[0]);
+    assert_eq!(updated[0]["accounts_total"], 5, "{}", updated[0]);
+    assert_eq!(updated[0]["remaining"], 1, "{}", updated[0]);
+}
+
+#[tokio::test]
+async fn astra_m1_suggested_closed_on_uses_combined_history_and_abstains_when_invalid() {
+    let (_state, app) = fixture();
+    let today = chrono::Utc::now().date_naive();
+    let today_s = today.to_string();
+    let future_s = today.checked_add_signed(chrono::Duration::days(5)).unwrap().to_string();
+
+    let bal_csv = format!(
+        "Date,Account,Balance,Account Status,Closed On\n\
+         2024-06-01,Closed Zero Card,0.00,Closed,\n\
+         2024-06-10,Closed Nonzero Card,-42.50,Closed,\n\
+         {today_s},Closed Today Nonzero,-10.00,Closed,\n\
+         2024-05-01,Closed Future Tx Card,0.00,Closed,\n\
+         2024-06-01,Closed Combined Primary,0.00,Closed,\n\
+         2024-08-10,Closed Combined Extra,25.00,,\n\
+         2024-05-01,Open Old Card,0.00,Open,\n\
+         2024-05-01,Conflict Status Card,0.00,Open,2024-05-01\n\
+         2024-05-01,Closed Early Valid,0.00,Closed,2024-07-01"
+    );
+    let tx_csv = format!(
+        "Date,Account,Merchant,Amount,ID\n\
+         {future_s},Closed Future Tx Card,Pending Co,-5.00,fut-1\n\
+         2024-08-12,Closed Combined Extra,Late Fee,-1.00,comb-1\n\
+         2025-03-01,Open Old Card,Recent,-2.00,open-1"
+    );
+    let input = json!({
+        "files": [csv(&bal_csv), csv(&tx_csv)],
+        "mappings": {
+            "Closed Combined Primary": {"target": "new"},
+            "Closed Combined Extra": {"target": "source:Closed Combined Primary"}
+        }
+    });
+    let plan = preview(&app, &input).await;
+    let find = |name: &str| {
+        plan["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap_or_else(|| panic!("missing account {name}"))
+            .clone()
+    };
+
+    assert_eq!(find("Closed Zero Card")["metadata"]["suggested_closed_on"], "2024-06-01");
+    assert_eq!(find("Closed Nonzero Card")["metadata"]["suggested_closed_on"], "2024-06-11");
+    assert!(find("Closed Today Nonzero")["metadata"].get("suggested_closed_on").is_none());
+    assert!(find("Closed Future Tx Card")["metadata"].get("suggested_closed_on").is_none());
+    assert_eq!(find("Closed Combined Primary")["metadata"]["suggested_closed_on"], "2024-08-13");
+    assert!(find("Open Old Card")["metadata"].get("suggested_closed_on").is_none());
+    assert!(find("Conflict Status Card")["metadata"].get("suggested_closed_on").is_none());
+    assert_eq!(find("Closed Early Valid")["metadata"]["suggested_closed_on"], "2024-07-01");
+}
+
+#[tokio::test]
+async fn astra_m2_m6_street_addresses_are_stripped_and_capability_flags_exposed() {
+    use axum::{routing::post, Json};
+    use hearth_core::config::{DecisionEndpointConfig, DecisionRouterMode};
+    use std::sync::{Arc, Mutex};
+
+    let (state, app) = fixture();
+    let wire = Arc::new(Mutex::new(Vec::new()));
+    let requests = wire.clone();
+    let service = Router::new().route(
+        "/decide",
+        post(move |Json(body): Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                requests.lock().unwrap().push(body);
+                Json(json!({"label": "real_estate", "confidence": 0.96}))
+            }
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/decide", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(socket, service).await.unwrap();
+    });
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.privacy.local_only_mode = true;
+        cfg.ai.decision.mode = DecisionRouterMode::JevCompatible;
+        cfg.ai.decision.primary = Some(DecisionEndpointConfig {
+            provider_id: "local".into(),
+            kind: DecisionRouterMode::JevCompatible,
+            endpoint,
+            model: "fixture".into(),
+            secret_key_name: None,
+        });
+    }
+    let options = call(&app, "import/monarch", None, StatusCode::OK).await;
+    assert_eq!(options["session_tags"], true, "{options}");
+    let disclosure = options["decision_review"].clone();
+    assert_eq!(disclosure["structural_clues"], true, "{disclosure}");
+
+    call(
+        &app,
+        "import/monarch/decisions",
+        Some(json!({
+            "consent": disclosure["revision"],
+            "questions": [
+                {
+                    "kind": "account",
+                    "name": "123 Maple Street",
+                    "institution": "",
+                    "declared_type": "",
+                    "subtype": "",
+                    "balance": "positive",
+                    "has_transactions": false,
+                    "has_balances": true,
+                    "starts_with_year": false,
+                    "starts_with_number": false
+                },
+                {
+                    "kind": "account",
+                    "name": "307 Ringtail Stream",
+                    "institution": "",
+                    "declared_type": "",
+                    "subtype": "",
+                    "balance": "positive",
+                    "has_transactions": false,
+                    "has_balances": true,
+                    "starts_with_year": false,
+                    "starts_with_number": true
+                },
+                {
+                    "kind": "closure",
+                    "name": "123 Maple Street",
+                    "closed_label": true,
+                    "ended_early": false,
+                    "zero": true
+                }
+            ]
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    server.abort();
+
+    let bodies = wire.lock().unwrap();
+    // Both address-like account questions redact to the exact same payload and deduplicate to 1 request (+ 1 closure request).
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    for body in bodies.iter() {
+        let prompt_lc = body["prompt"].as_str().unwrap().to_lowercase();
+        let ctx_lc = body["context"].to_string().to_lowercase();
+        for forbidden in ["maple", "ringtail", "123", "307"] {
+            assert!(!prompt_lc.contains(forbidden), "leaked {forbidden} in prompt: {prompt_lc}");
+            assert!(!ctx_lc.contains(forbidden), "leaked {forbidden} in ctx: {ctx_lc}");
+        }
+        assert_eq!(body["context"]["product"], "", "{body}");
+        assert_eq!(body["context"]["starts_with_street_number"], true, "{body}");
+        assert_eq!(body["context"]["has_street_suffix"], true, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn astra_m3_bulk_ready_catches_4th_ranked_conflict_ambiguous_metadata_and_link_first() {
+    let (state, app) = fixture();
+    // Create 3 matching checking accounts so a 4th conflicting credit card falls outside top-3 candidates.
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute_batch(
+            "UPDATE accounts SET name='Checking A', mask='1111', account_type='checking' WHERE id='acct-checking';
+             INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, mask, created_at, updated_at)
+             VALUES
+               ('acct-chk-2', 'user-alex', 'shared', 'Checking B', 'Chase', 'checking', 'USD', 0, '1111', '2025-01-01', '2025-01-01'),
+               ('acct-chk-3', 'user-alex', 'shared', 'Checking C', 'Chase', 'checking', 'USD', 0, '1111', '2025-01-01', '2025-01-01'),
+               ('acct-card-4', 'user-alex', 'shared', 'Everyday Card', 'Chase', 'credit', 'USD', 0, '9999', '2025-01-01', '2025-01-01');
+             INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, created_at, updated_at)
+             VALUES ('acct-manual-prev', 'user-alex', 'shared', 'Old Manual', 'Monarch Import', 'checking', 'USD', 0, 1, '2025-01-01', '2025-01-01');
+             INSERT INTO monarch_manual_accounts (account_id) VALUES ('acct-manual-prev');
+             INSERT INTO monarch_account_links (user_id, source_name, account_id, invert_balances)
+             VALUES ('user-alex', 'link first card', 'acct-manual-prev', 0);"
+        )
+        .unwrap();
+
+    let input = json!({
+        "files": [csv(
+            "Date,Account,Balance,Account Type,Account Status,Closed On\n\
+             2025-01-01,Chase 1111,100,Checking,,\n\
+             2025-01-01,Ambiguous Unmapped,100,,,\n\
+             2025-01-01,Checking A,100,Checking,,\n\
+             2025-01-01,Conflict Meta,100,Checking,Open,2024-01-01\n\
+             2025-01-01,Link First Card,100,Checking,,\n\
+             2025-01-01,Clean New Checking,100,Checking,,"
+        )],
+        "mappings": {
+            "Chase 1111": {"target": "acct-card-4"},
+            "Link First Card": {"target": "acct-chk-2"}
+        }
+    });
+    let plan = preview(&app, &input).await;
+    let find = |name: &str| {
+        plan["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap_or_else(|| panic!("missing account {name}"))
+            .clone()
+    };
+
+    // 4th-ranked conflicting destination must NOT be bulk_ready.
+    let fourth = find("Chase 1111");
+    assert_eq!(fourth["target"], "acct-card-4", "{fourth}");
+    assert_eq!(fourth["bulk_ready"], false, "{fourth}");
+
+    // Conflicting metadata status must NOT be bulk_ready.
+    assert_eq!(find("Conflict Meta")["metadata"]["status"], "conflict");
+    assert_eq!(find("Conflict Meta")["bulk_ready"], false);
+
+    // link_first (remembered manual account != selected connected account) must NOT be bulk_ready.
+    assert_eq!(find("Link First Card")["bulk_ready"], false);
+
+    // Clean new account MUST be bulk_ready.
+    assert_eq!(find("Clean New Checking")["bulk_ready"], true);
+
+    // Ambiguous unmapped account must NOT be bulk_ready.
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, created_at, updated_at)
+             VALUES ('acct-amb-2', 'user-alex', 'shared', 'Checking A', 'Other Bank', 'checking', 'USD', 0, '2025-01-01', '2025-01-01')",
+            [],
+        )
+        .unwrap();
+    let amb_input = json!({
+        "files": [csv("Date,Account,Balance\n2025-01-01,Checking A,100")]
+    });
+    let amb_plan = preview(&app, &amb_input).await;
+    assert_eq!(amb_plan["accounts"][0]["reason"], "ambiguous");
+    assert!(amb_plan["accounts"][0]["target"].is_null());
+    assert_eq!(amb_plan["accounts"][0]["bulk_ready"], false);
+}
+
+#[tokio::test]
+async fn astra_m5_exact_tag_filtering_wildcards_quotes_and_session_tag_id() {
+    let (state, app) = fixture();
+    // Seed tags batch-1, batch-10, 100%_done, 100Xdone, and a quoted tag name.
+    let input = json!({
+        "files": [csv("Date,Account,Merchant,Amount,ID\n2025-03-10,Spending,BatchOne Coffee,-5.00,b1")],
+        "mappings": {"Spending": {"target": "acct-checking"}},
+        "session_tag": "batch-1"
+    });
+    let p = preview(&app, &input).await;
+    let receipt = commit(&app, &input, &p, StatusCode::OK).await;
+    assert_eq!(receipt["session_tag"], "batch-1", "{receipt}");
+    let session_tag_id = receipt["session_tag_id"].as_str().expect("session_tag_id").to_string();
+
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute_batch(
+            "INSERT INTO tags (id, name) VALUES
+               ('t-b10', 'batch-10'),
+               ('t-pct', '100%_done'),
+               ('t-x', '100Xdone'),
+               ('t-quote', 'alpha \"quoted\" tag');
+             INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, raw_name, merchant_name, created_at, updated_at)
+             VALUES
+               ('tx-b10', 'acct-checking', 'fp-b10', '2025-03-11', -100, 'Ten', 'Ten', '2025-03-11', '2025-03-11'),
+               ('tx-pct', 'acct-checking', 'fp-pct', '2025-03-12', -200, 'Pct', 'Pct', '2025-03-12', '2025-03-12'),
+               ('tx-x', 'acct-checking', 'fp-x', '2025-03-13', -300, 'Cross', 'Cross', '2025-03-13', '2025-03-13'),
+               ('tx-quote', 'acct-checking', 'fp-q', '2025-03-14', -400, 'Quote', 'Quote', '2025-03-14', '2025-03-14');
+             INSERT INTO transaction_tags (transaction_id, tag_id) VALUES
+               ('tx-b10', 't-b10'),
+               ('tx-pct', 't-pct'),
+               ('tx-x', 't-x'),
+               ('tx-quote', 't-quote');",
+        )
+        .unwrap();
+
+    let count_tx = |uri: &str| {
+        let app = app.clone();
+        let uri = uri.to_string();
+        async move {
+            let res = call(&app, &uri, None, StatusCode::OK).await;
+            res.as_array().expect("tx array").clone()
+        }
+    };
+
+    // batch-1 must NOT match batch-10.
+    let b1 = count_tx("transactions?q=tag:batch-1").await;
+    assert_eq!(b1.len(), 1, "{b1:?}");
+    assert_eq!(b1[0]["merchant_name"], "BatchOne Coffee");
+
+    // % and _ must match literally, NOT as SQL wildcards.
+    let pct = count_tx("transactions?q=tag%3A100%25_done").await;
+    assert_eq!(pct.len(), 1, "{pct:?}");
+    assert_eq!(pct[0]["id"], "tx-pct");
+
+    // Quoted tag containing escaped \" must match.
+    let quoted = count_tx("transactions?q=tag%3A%22alpha+%5C%22quoted%5C%22+tag%22").await;
+    assert_eq!(quoted.len(), 1, "{quoted:?}");
+    assert_eq!(quoted[0]["id"], "tx-quote");
+
+    // Exact tag_id via q token and via query parameter.
+    let by_q = count_tx(&format!("transactions?q=tag_id:{session_tag_id}")).await;
+    assert_eq!(by_q.len(), 1, "{by_q:?}");
+    assert_eq!(by_q[0]["merchant_name"], "BatchOne Coffee");
+
+    let by_param = count_tx(&format!("transactions?tag_id={session_tag_id}")).await;
+    assert_eq!(by_param.len(), 1, "{by_param:?}");
+    assert_eq!(by_param[0]["merchant_name"], "BatchOne Coffee");
+}
+
+#[tokio::test]
+async fn astra_m7_decision_failures_header_distinguishes_abstentions_from_errors() {
+    use axum::{response::IntoResponse, routing::post, Json};
+    use hearth_core::config::{DecisionEndpointConfig, DecisionRouterMode};
+    use std::sync::{Arc, Mutex};
+
+    let (state, app) = fixture();
+    let mode = Arc::new(Mutex::new("unsure"));
+    let mode_srv = mode.clone();
+    let service = Router::new().route(
+        "/decide",
+        post(move |Json(_body): Json<Value>| {
+            let mode_srv = mode_srv.clone();
+            async move {
+                if *mode_srv.lock().unwrap() == "error" {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response()
+                } else {
+                    Json(json!({"label": "unsure", "confidence": 0.4})).into_response()
+                }
+            }
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/decide", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(socket, service).await.unwrap();
+    });
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.privacy.local_only_mode = true;
+        cfg.ai.decision.mode = DecisionRouterMode::JevCompatible;
+        cfg.ai.decision.primary = Some(DecisionEndpointConfig {
+            provider_id: "local".into(),
+            kind: DecisionRouterMode::JevCompatible,
+            endpoint,
+            model: "fixture".into(),
+            secret_key_name: None,
+        });
+    }
+    let disclosure =
+        call(&app, "import/monarch", None, StatusCode::OK).await["decision_review"].clone();
+    let payload = json!({
+        "consent": disclosure["revision"],
+        "questions": [{"kind":"pair","monarch":"Alpha","hearth":"Beta","days_apart":1}]
+    });
+
+    // Abstention -> 200 OK with x-decision-failures: 0.
+    let resp_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/import/monarch/decisions")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+    assert_eq!(
+        resp_ok
+            .headers()
+            .get("x-decision-failures")
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+
+    // Provider HTTP 500 -> 200 OK with x-decision-failures: 1.
+    *mode.lock().unwrap() = "error";
+    let resp_err = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/import/monarch/decisions")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_err.status(), StatusCode::OK);
+    assert_eq!(
+        resp_err
+            .headers()
+            .get("x-decision-failures")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn astra_h3_street_address_redaction_beats_vehicle_and_covers_all_fields() {
+    use axum::{routing::post, Json};
+    use hearth_core::config::{DecisionEndpointConfig, DecisionRouterMode};
+    use std::sync::{Arc, Mutex};
+
+    let (state, app) = fixture();
+    let wire = Arc::new(Mutex::new(Vec::new()));
+    let requests = wire.clone();
+    let service = Router::new().route(
+        "/decide",
+        post(move |Json(body): Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                let label = if body["task"] == "monarch_account_status" {
+                    "closed"
+                } else if body["context"]["product"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("lexus"))
+                {
+                    "vehicle"
+                } else {
+                    "real_estate"
+                };
+                requests.lock().unwrap().push(body);
+                Json(json!({"label": label, "confidence": 0.96}))
+            }
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/decide", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(socket, service).await.unwrap();
+    });
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.privacy.local_only_mode = true;
+        cfg.ai.decision.mode = DecisionRouterMode::JevCompatible;
+        cfg.ai.decision.primary = Some(DecisionEndpointConfig {
+            provider_id: "local".into(),
+            kind: DecisionRouterMode::JevCompatible,
+            endpoint,
+            model: "fixture".into(),
+            secret_key_name: None,
+        });
+    }
+    let disclosure =
+        call(&app, "import/monarch", None, StatusCode::OK).await["decision_review"].clone();
+
+    let address_cases = [
+        ("2024 Lincoln Avenue", "", "", true),
+        ("2020 Ford Road", "", "", true),
+        ("2024 Lincoln Highway", "", "", true),
+        ("Home - 123 Main Street", "Main Street Trust", "Maple Street", false),
+        ("Home - 123 Hartwell Hwy", "", "", false),
+        ("123A Maple Street", "", "", false),
+        ("Rental Unit", "2024 Lincoln Avenue", "123A Maple Street", false),
+    ];
+
+    for (name, institution, subtype, starts_with_year) in address_cases {
+        let answers = call(
+            &app,
+            "import/monarch/decisions",
+            Some(json!({
+                "consent": disclosure["revision"],
+                "questions": [
+                    {
+                        "kind": "account",
+                        "name": name,
+                        "institution": institution,
+                        "declared_type": "",
+                        "subtype": subtype,
+                        "balance": "positive",
+                        "has_transactions": false,
+                        "has_balances": true,
+                        "starts_with_year": starts_with_year,
+                        "starts_with_number": false
+                    },
+                    {
+                        "kind": "closure",
+                        "name": name,
+                        "closed_label": true,
+                        "ended_early": false,
+                        "zero": true
+                    }
+                ]
+            })),
+            StatusCode::OK,
+        )
+        .await;
+        if name != "Rental Unit" {
+            assert_eq!(answers[0]["label"], "real_estate", "{name}: {answers}");
+            assert_eq!(answers[1]["label"], "closed", "{name}: {answers}");
+        }
+    }
+
+    // Genuine vehicle without a street suffix keeps its vehicle text and classifies as vehicle.
+    let vehicle_res = call(
+        &app,
+        "import/monarch/decisions",
+        Some(json!({
+            "consent": disclosure["revision"],
+            "questions": [{
+                "kind": "account",
+                "name": "2024 Lexus GX Luxury",
+                "institution": "",
+                "declared_type": "",
+                "subtype": "",
+                "balance": "positive",
+                "has_transactions": false,
+                "has_balances": true,
+                "starts_with_year": true,
+                "starts_with_number": true
+            }]
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(vehicle_res[0]["label"], "vehicle", "{vehicle_res}");
+    server.abort();
+
+    let bodies = wire.lock().unwrap();
+    let (vehicle_reqs, address_reqs): (Vec<&Value>, Vec<&Value>) = bodies
+        .iter()
+        .partition(|b| b["context"]["product"].as_str() == Some("lexus gx luxury"));
+    assert_eq!(vehicle_reqs.len(), 1, "{bodies:?}");
+    assert_eq!(vehicle_reqs[0]["context"]["starts_with_year"], true);
+    assert_eq!(vehicle_reqs[0]["context"]["has_street_suffix"], false);
+    assert!(!address_reqs.is_empty());
+
+    let forbidden = [
+        "lincoln", "avenue", "highway", "hwy", "hartwell", "ford", "road", "main", "maple", "123",
+        "123a", "2024", "2020",
+    ];
+    for body in address_reqs {
+        let prompt_lc = body["prompt"].as_str().unwrap().to_lowercase();
+        let ctx_lc = body["context"].to_string().to_lowercase();
+        for word in forbidden {
+            assert!(!prompt_lc.contains(word), "leaked {word} in prompt: {prompt_lc}");
+            assert!(!ctx_lc.contains(word), "leaked {word} in ctx: {ctx_lc}");
+        }
+        // Check all dynamic string values (including for "street" without hitting schema key names).
+        for field in ["product", "institution", "type", "subtype"] {
+            if let Some(val) = body["context"][field].as_str() {
+                assert!(
+                    !val.to_lowercase().contains("street"),
+                    "leaked street in context.{field}: {val}"
+                );
+            }
+        }
+        if body["context"]["product"] != "rental unit" {
+            assert_eq!(body["context"]["product"], "", "{body}");
+            assert_eq!(body["context"]["starts_with_street_number"], true, "{body}");
+            assert_eq!(body["context"]["has_street_suffix"], true, "{body}");
+            if body["task"] == "monarch_account_type" {
+                assert_eq!(body["context"]["starts_with_year"], false, "{body}");
+            }
+        } else if body["task"] == "monarch_account_type" {
+            assert_eq!(body["context"]["institution"], "", "{body}");
+            assert_eq!(body["context"]["subtype"], "", "{body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn astra_m2_mapping_omits_nulls_and_progress_persists_auto_fill_ownership() {
+    let (_state, app) = fixture();
+    let input = json!({
+        "files": [csv("Date,Account,Balance\n2025-01-01,Private Acct,500")],
+        "mappings": {
+            "Private Acct": {"target": "new", "visibility": "private"}
+        }
+    });
+    let progress = json!({
+        "step": "accounts",
+        "reviewed": {},
+        "automatic": [],
+        "remaining": 0,
+        "accounts_reviewed": 1,
+        "accounts_total": 1,
+        "auto_filled": {
+            "Private Acct": {
+                "badge": {
+                    "confidence": 0.96,
+                    "typeLabel": "Savings",
+                    "inverted": true,
+                    "closedOn": "2024-09-01"
+                },
+                "fields": {
+                    "type": { "beforeType": "checking" },
+                    "invert_balances": { "before": false },
+                    "closed_on": {}
+                },
+                "created_mapping": true
+            }
+        },
+        "cleared_fields": {
+            "Private Acct": ["invert_balances", "closed_on"]
+        },
+        "revision": "rev-1",
+        "account": "Private Acct",
+        "queue": null
+    });
+    let saved = call(
+        &app,
+        HISTORY,
+        Some(json!({"input": input, "progress": progress})),
+        StatusCode::OK,
+    )
+    .await;
+    let opened = call(
+        &app,
+        &format!("{HISTORY}/{}", saved["id"].as_str().unwrap()),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let mapping = opened["input"]["mappings"]["Private Acct"]
+        .as_object()
+        .expect("mapping object");
+    assert_eq!(mapping["target"], "new");
+    assert_eq!(mapping["visibility"], "private");
+    for omitted in [
+        "invert_balances",
+        "closed_on",
+        "account_type",
+        "asset_kind",
+        "before",
+    ] {
+        assert!(!mapping.contains_key(omitted), "expected {omitted} omitted: {mapping:?}");
+    }
+    assert_eq!(opened["progress"]["auto_filled"], progress["auto_filled"]);
+    assert_eq!(
+        opened["progress"]["cleared_fields"],
+        progress["cleared_fields"]
+    );
+}
+
+#[tokio::test]
+async fn astra_m4_shared_source_identity_conflict_blocks_both_accounts() {
+    let (_state, app) = fixture();
+    let input = json!({
+        "files": [csv(
+            "Date,Account,Account ID,Balance\n\
+             2025-01-01,Old Name,mon-dup-1,100\n\
+             2025-02-01,New Name,mon-dup-1,200"
+        )],
+        "mappings": {
+            "Old Name": {"target": "acct-checking"},
+            "New Name": {"target": "new"}
+        }
+    });
+    let plan = preview(&app, &input).await;
+    assert!(!plan["blockers"].as_array().unwrap().is_empty(), "{plan}");
+    for name in ["Old Name", "New Name"] {
+        let acct = plan["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert_eq!(acct["bulk_ready"], false, "{acct}");
+        assert!(
+            !acct["issues"].as_array().unwrap().is_empty(),
+            "expected non-empty issues for {name}: {acct}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn astra_m6_session_tag_id_tracks_exact_assignment_without_name_fallback() {
+    // Case 1: Hidden-only matched replay + new balance date + existing same-name tag on unrelated tx.
+    {
+        let (state, app) = fixture();
+        state
+            .lock_db()
+            .unwrap()
+            .conn()
+            .execute_batch(
+                "UPDATE transactions SET is_hidden = 1 WHERE id = 'original';
+                 INSERT INTO tags (id, name) VALUES ('tag-unrelated', 'monarch-dup');
+                 INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, raw_name, merchant_name, created_at, updated_at)
+                 VALUES ('tx-unrelated', 'acct-checking', 'fp-unrel', '2025-03-05', -999, 'Other', 'Other', '2025-03-05', '2025-03-05');
+                 INSERT INTO transaction_tags (transaction_id, tag_id) VALUES ('tx-unrelated', 'tag-unrelated');",
+            )
+            .unwrap();
+        let input = json!({
+            "files": [
+                csv("Date,Account,Merchant,Amount,ID\n2025-03-01,Spending,Beans,-2.25,hid-1"),
+                csv("Date,Account,Balance\n2025-03-10,Spending,450")
+            ],
+            "mappings": {"Spending": {"target": "acct-checking"}},
+            "resolutions": {"0": {"action": "match", "match_id": "original"}},
+            "session_tag": "monarch-dup"
+        });
+        let p = preview(&app, &input).await;
+        // Force match_revision if required by planner.
+        let mut input = input;
+        if p["summary"]["needs_review"] == 1 {
+            let m = &p["rows"][0]["matched"];
+            input["resolutions"]["0"]["match_revision"] = m["revision"].clone();
+        }
+        let p = preview(&app, &input).await;
+        assert_eq!(p["summary"]["needs_review"], 0, "{p}");
+        assert_eq!(p["summary"]["matched_rows"], 1, "{p}");
+        assert_eq!(p["summary"]["balance_new"], 1, "{p}");
+        let receipt = commit(&app, &input, &p, StatusCode::OK).await;
+        assert!(receipt.get("session_tag_id").is_none(), "{receipt}");
+        assert!(receipt.get("session_tag").is_none(), "{receipt}");
+        assert_eq!(
+            count(
+                &state,
+                "SELECT count(*) FROM transaction_tags WHERE transaction_id = 'original' AND tag_id = 'tag-unrelated'"
+            ),
+            0
+        );
+    }
+
+    // Case 2: Mixed visible + hidden matched transactions.
+    {
+        let (state, app) = fixture();
+        state
+            .lock_db()
+            .unwrap()
+            .conn()
+            .execute_batch(
+                "INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, raw_name, merchant_name, is_hidden, created_at, updated_at)
+                 VALUES ('tx-hidden', 'acct-checking', 'fp-hid', '2025-03-02', -300, 'Hidden', 'Hidden', 1, '2025-03-02', '2025-03-02');",
+            )
+            .unwrap();
+        let input = json!({
+            "files": [csv(
+                "Date,Account,Merchant,Amount,ID\n\
+                 2025-03-01,Spending,Beans,-2.25,vis-1\n\
+                 2025-03-02,Spending,Hidden,-3.00,hid-2"
+            )],
+            "mappings": {"Spending": {"target": "acct-checking"}},
+            "session_tag": "monarch-mixed"
+        });
+        let p = preview(&app, &input).await;
+        assert_eq!(p["summary"]["matched_rows"], 2, "{p}");
+        let receipt = commit(&app, &input, &p, StatusCode::OK).await;
+        assert_eq!(receipt["session_tag"], "monarch-mixed", "{receipt}");
+        let tag_id = receipt["session_tag_id"]
+            .as_str()
+            .expect("exact session_tag_id")
+            .to_string();
+        assert_eq!(
+            count(
+                &state,
+                &format!(
+                    "SELECT count(*) FROM transaction_tags WHERE transaction_id = 'original' AND tag_id = '{tag_id}'"
+                )
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &state,
+                &format!(
+                    "SELECT count(*) FROM transaction_tags WHERE transaction_id = 'tx-hidden' AND tag_id = '{tag_id}'"
+                )
+            ),
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn astra_r3_legacy_draft_with_null_mapping_fields_commits_and_rejects_modified_choices() {
+    let (state, app) = fixture();
+    let input = json!({
+        "files": [csv("Date,Account,Balance\n2025-02-01,Legacy Null Acct,500")],
+        "mappings": {
+            "Legacy Null Acct": {"target": "new", "visibility": "private"}
+        }
+    });
+    let progress = json!({
+        "step": "review",
+        "reviewed": {},
+        "automatic": [],
+        "remaining": 0,
+        "revision": "rev-legacy",
+        "account": null,
+        "queue": null
+    });
+    let saved = call(
+        &app,
+        HISTORY,
+        Some(json!({"input": input, "progress": progress})),
+        StatusCode::OK,
+    )
+    .await;
+    let draft_id = saved["id"].as_str().unwrap().to_string();
+
+    // Rewrite stored choices_json into the legacy format with explicit null optional fields.
+    let legacy_choices = json!({
+        "files": [],
+        "mappings": {
+            "Legacy Null Acct": {
+                "target": "new",
+                "account_type": null,
+                "asset_kind": null,
+                "visibility": "private",
+                "before": null,
+                "closed_on": null,
+                "invert_balances": null,
+                "skip_balances": false,
+                "replace_imported_balances": false
+            }
+        },
+        "category_mode": "hearth",
+        "category_mappings": {},
+        "recategorize_matches": false,
+        "mark_categorized_reviewed": false,
+        "skip_tags": false,
+        "resolutions": {},
+        "omitted_rows": []
+    });
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute(
+            "UPDATE monarch_imports SET choices_json = ?1 WHERE id = ?2",
+            rusqlite::params![legacy_choices.to_string(), &draft_id],
+        )
+        .unwrap();
+
+    // Submitting a different semantic choice must still fail with 409 Conflict.
+    let modified = json!({
+        "files": [csv("Date,Account,Balance\n2025-02-01,Legacy Null Acct,500")],
+        "mappings": {
+            "Legacy Null Acct": {"target": "new", "visibility": "shared"}
+        }
+    });
+    let mod_plan = preview(&app, &modified).await;
+    call(
+        &app,
+        "import/monarch/commit",
+        Some(json!({
+            "input": modified,
+            "revision": mod_plan["revision"],
+            "draft": saved
+        })),
+        StatusCode::CONFLICT,
+    )
+    .await;
+
+    // Submitting the semantically unchanged legacy draft must succeed with 200 OK.
+    let plan = preview(&app, &input).await;
+    let receipt = call(
+        &app,
+        "import/monarch/commit",
+        Some(json!({
+            "input": input,
+            "revision": plan["revision"],
+            "draft": saved
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(receipt["summary"]["accounts_created"], 1, "{receipt}");
+}
+
+#[tokio::test]
+async fn astra_r3_shared_source_conflict_emits_single_issue_per_member() {
+    let (_state, app) = fixture();
+    let input = json!({
+        "files": [csv(
+            "Date,Account,Account ID,Balance\n\
+             2025-01-01,Alias A,mon-group-1,100\n\
+             2025-02-01,Alias B,mon-group-1,200\n\
+             2025-03-01,Alias C,mon-group-1,300\n\
+             2025-04-01,Alias D,mon-group-1,400"
+        )],
+        "mappings": {
+            "Alias A": {"target": "acct-checking"},
+            "Alias B": {"target": "new"},
+            "Alias C": {"target": "new"},
+            "Alias D": {"target": "new"}
+        }
+    });
+    let plan = preview(&app, &input).await;
+    assert_eq!(plan["blockers"].as_array().unwrap().len(), 1, "{plan}");
+    for name in ["Alias A", "Alias B", "Alias C", "Alias D"] {
+        let acct = plan["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert_eq!(acct["bulk_ready"], false, "{acct}");
+        assert_eq!(
+            acct["issues"].as_array().unwrap().len(),
+            1,
+            "expected exactly 1 group conflict issue for {name}: {acct}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn astra_r4_combined_status_disagreement_suppresses_closure_and_blocks_bulk() {
+    let (_state, app) = fixture();
+    let input = json!({
+        "files": [csv(
+            "Date,Account,Account ID,Account Status,Closed Date,Balance\n\
+             2024-06-01,Old Checking,mon-comb-status,closed,2024-06-01,500\n\
+             2024-09-01,Active Checking,mon-comb-status,open,,500"
+        )],
+        "mappings": {
+            "Old Checking": {"target": "new"},
+            "Active Checking": {"target": "source:Old Checking"}
+        }
+    });
+    let plan = preview(&app, &input).await;
+    for name in ["Old Checking", "Active Checking"] {
+        let acct = plan["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap();
+        assert!(
+            acct["metadata"].get("suggested_closed_on").is_none(),
+            "combined open+closed destination must not suggest a closing date for {name}: {acct}"
+        );
+        assert_eq!(acct["bulk_ready"], false, "{acct}");
+    }
+    let primary = plan["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "Old Checking")
+        .unwrap();
+    assert_eq!(primary["current_after"], 50000, "{primary}");
+}
+
+#[tokio::test]
+async fn astra_r4_combined_debt_alias_inherits_inversion_and_blocks_explicit_mixed_signs() {
+    let (_state, app) = fixture();
+    // Case 1: Primary positive-balance loan inverted, untouched alias inherits inversion consistently.
+    let consistent = json!({
+        "files": [csv(
+            "Date,Account,Account ID,Balance\n\
+             2024-01-31,Old Auto Loan,mon-loan-comb,20000\n\
+             2024-06-30,New Auto Loan,mon-loan-comb,18000"
+        )],
+        "mappings": {
+            "Old Auto Loan": {"target": "new", "account_type": "loan", "invert_balances": true},
+            "New Auto Loan": {"target": "source:Old Auto Loan"}
+        }
+    });
+    let plan_ok = preview(&app, &consistent).await;
+    let alias_ok = plan_ok["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "New Auto Loan")
+        .unwrap();
+    assert_eq!(alias_ok["invert_balances"], true, "{alias_ok}");
+    assert_eq!(alias_ok["latest_balance"], -1_800_000, "{alias_ok}");
+    assert_eq!(alias_ok["current_after"], -1_800_000, "{alias_ok}");
+    assert_eq!(alias_ok["bulk_ready"], true, "{alias_ok}");
+
+    // Case 2: Explicit mixed inversion on combined debt aliases forces individual review.
+    let mixed = json!({
+        "files": [csv(
+            "Date,Account,Account ID,Balance\n\
+             2024-01-31,Old Auto Loan,mon-loan-comb,20000\n\
+             2024-06-30,New Auto Loan,mon-loan-comb,18000"
+        )],
+        "mappings": {
+            "Old Auto Loan": {"target": "new", "account_type": "loan", "invert_balances": true},
+            "New Auto Loan": {"target": "source:Old Auto Loan", "invert_balances": false}
+        }
+    });
+    let plan_mixed = preview(&app, &mixed).await;
+    for name in ["Old Auto Loan", "New Auto Loan"] {
+        let acct = plan_mixed["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap();
+        assert_eq!(acct["bulk_ready"], false, "mixed sign must block bulk for {name}: {acct}");
+    }
+}
+
+#[tokio::test]
+async fn astra_r5_combined_alias_explicit_closed_date_wins_over_inferred_date() {
+    let (_state, app) = fixture();
+    // Primary is labeled closed without an explicit date; alias carries latest nonzero
+    // balance on 2024-02-01 and an explicit closing date on 2024-03-01.
+    let input = json!({
+        "files": [csv(
+            "Date,Account,Account ID,Account Status,Closed Date,Balance\n\
+             2024-01-15,Closed Checking,mon-comb-close,closed,,500\n\
+             2024-02-01,Checking Alias,mon-comb-close,closed,2024-03-01,250"
+        )],
+        "mappings": {
+            "Closed Checking": {"target": "new"},
+            "Checking Alias": {"target": "source:Closed Checking"}
+        }
+    });
+    let plan = preview(&app, &input).await;
+    let primary = plan["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "Closed Checking")
+        .unwrap();
+    assert_eq!(
+        primary["metadata"]["suggested_closed_on"], "2024-03-01",
+        "must use alias explicit closing date rather than inferring 2024-02-02: {primary}"
+    );
+}
+
+#[tokio::test]
+async fn astra_r6_malformed_and_predating_combined_closing_dates_suppress_inference_and_block_bulk() {
+    let (_state, app) = fixture();
+
+    // Case 1: Malformed explicit closing date ("2024-02-30") on alias must NOT trigger inferred closure.
+    let malformed = json!({
+        "files": [csv(
+            "Date,Account,Account ID,Account Status,Closed Date,Balance\n\
+             2024-01-15,Closed Checking,mon-comb-bad-date,closed,,500\n\
+             2024-02-01,Checking Alias,mon-comb-bad-date,closed,2024-02-30,250"
+        )],
+        "mappings": {
+            "Closed Checking": {"target": "new"},
+            "Checking Alias": {"target": "source:Closed Checking"}
+        }
+    });
+    let plan_bad = preview(&app, &malformed).await;
+    for name in ["Closed Checking", "Checking Alias"] {
+        let acct = plan_bad["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap();
+        assert!(
+            acct["metadata"].get("suggested_closed_on").is_none(),
+            "malformed alias closing date must suppress inference for {name}: {acct}"
+        );
+        assert_eq!(acct["bulk_ready"], false, "{acct}");
+    }
+
+    // Case 2: Alias explicitly closed 2024-03-01 combined with primary carrying a 2024-04-01 balance.
+    let predating = json!({
+        "files": [csv(
+            "Date,Account,Account ID,Account Status,Closed Date,Balance\n\
+             2024-04-01,Primary Checking,mon-comb-predate,closed,,500\n\
+             2024-02-01,Earlier Alias,mon-comb-predate,closed,2024-03-01,250"
+        )],
+        "mappings": {
+            "Primary Checking": {"target": "new"},
+            "Earlier Alias": {"target": "source:Primary Checking"}
+        }
+    });
+    let plan_pre = preview(&app, &predating).await;
+    for name in ["Primary Checking", "Earlier Alias"] {
+        let acct = plan_pre["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap();
+        assert!(
+            acct["metadata"].get("suggested_closed_on").is_none(),
+            "predating combined closing date must suppress suggestion for {name}: {acct}"
+        );
+        assert_eq!(acct["bulk_ready"], false, "predating closing date must block bulk for {name}: {acct}");
+    }
+}
+
+#[tokio::test]
+async fn astra_r10_chained_debt_alias_inherits_root_inversion_past_skipped_middle_alias() {
+    let (_state, app) = fixture();
+    // Chain: Leaf Loan -> Middle Loan (skip_balances: true) -> Root Loan (invert_balances: true).
+    // Even though Middle Loan excludes balances and appears alphabetically after Leaf Loan,
+    // Leaf Loan must inherit Root Loan's inversion while an explicit override stays respected.
+    let input = json!({
+        "files": [csv(
+            "Date,Account,Account ID,Balance\n\
+             2024-01-31,Root Loan,mon-chain-loan,25000\n\
+             2024-03-31,Middle Loan,mon-chain-loan,22000\n\
+             2024-06-30,Leaf Loan,mon-chain-loan,19000"
+        )],
+        "mappings": {
+            "Root Loan": {"target": "new", "account_type": "loan", "invert_balances": true},
+            "Middle Loan": {"target": "source:Root Loan", "skip_balances": true},
+            "Leaf Loan": {"target": "source:Middle Loan"}
+        }
+    });
+    let plan = preview(&app, &input).await;
+    let leaf = plan["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "Leaf Loan")
+        .unwrap();
+    assert_eq!(leaf["invert_balances"], true, "{leaf}");
+    assert_eq!(leaf["latest_balance"], -1_900_000, "{leaf}");
+    assert_eq!(leaf["current_after"], -1_900_000, "{leaf}");
+    assert_eq!(leaf["bulk_ready"], true, "{leaf}");
+
+    // Explicit override on Leaf Loan (invert_balances: false) must remain respected and block bulk.
+    let mut overridden = input;
+    overridden["mappings"]["Leaf Loan"]["invert_balances"] = json!(false);
+    let plan_override = preview(&app, &overridden).await;
+    let leaf_ov = plan_override["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "Leaf Loan")
+        .unwrap();
+    assert_eq!(leaf_ov["invert_balances"], false, "{leaf_ov}");
+    assert_eq!(leaf_ov["latest_balance"], 1_900_000, "{leaf_ov}");
+    assert_eq!(leaf_ov["bulk_ready"], false, "{leaf_ov}");
+}
+
+#[tokio::test]
+async fn astra_r13_paid_off_alias_with_negative_history_does_not_inherit_inversion() {
+    let (state, app) = fixture();
+    // Root loan is inverted and skips balances (retaining transactions);
+    // paid-off alias has negative historical balances ending at 0 (-500, -250, 0).
+    // Alias must NOT inherit inversion (which would corrupt -500/-250 into +500/+250).
+    let input = json!({
+        "files": [
+            csv("Date,Account,Merchant,Amount,ID\n2024-01-10,Root Loan,Payment,-250.00,loan-tx-1"),
+            csv(
+                "Date,Account,Account ID,Balance\n\
+                 2024-01-31,Root Loan,mon-paidoff-loan,500\n\
+                 2024-01-31,Paid Off Alias,mon-paidoff-loan,-500\n\
+                 2024-02-29,Paid Off Alias,mon-paidoff-loan,-250\n\
+                 2024-03-31,Paid Off Alias,mon-paidoff-loan,0"
+            )
+        ],
+        "mappings": {
+            "Root Loan": {"target": "new", "account_type": "loan", "invert_balances": true, "skip_balances": true},
+            "Paid Off Alias": {"target": "source:Root Loan"}
+        }
+    });
+    let plan = preview(&app, &input).await;
+    let alias = plan["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "Paid Off Alias")
+        .unwrap();
+    assert_eq!(alias["invert_balances"], false, "{alias}");
+    assert_eq!(alias["latest_balance"], 0, "{alias}");
+    assert_eq!(alias["current_after"], 0, "{alias}");
+
+    commit(&app, &input, &plan, StatusCode::OK).await;
+    let balances: Vec<(String, i64)> = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .prepare(
+            "SELECT ab.as_of_date, ab.balance_cents
+             FROM account_balances ab
+             JOIN accounts a ON a.id = ab.account_id
+             WHERE a.name = 'Root Loan'
+             ORDER BY ab.as_of_date",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        balances,
+        vec![
+            ("2024-01-31".to_string(), -50_000),
+            ("2024-02-29".to_string(), -25_000),
+            ("2024-03-31".to_string(), 0),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn astra_r14_single_mixed_sign_debt_reports_historical_signs_and_blocks_bulk() {
+    let (_state, app) = fixture();
+    // Single credit card with overpayment (-500, -250, +25) must expose has_negative_balance: true,
+    // has_positive_balance: true, and bulk_ready: false.
+    let input = json!({
+        "files": [csv(
+            "Date,Account,Balance\n\
+             2024-01-31,Overpaid Card,-500\n\
+             2024-02-29,Overpaid Card,-250\n\
+             2024-03-31,Overpaid Card,25\n\
+             2024-01-31,Positive Loan,500\n\
+             2024-02-29,Positive Loan,250\n\
+             2024-03-31,Positive Loan,0"
+        )],
+        "mappings": {
+            "Overpaid Card": {"target": "new", "account_type": "credit"},
+            "Positive Loan": {"target": "new", "account_type": "loan"}
+        }
+    });
+    let plan = preview(&app, &input).await;
+    let card = plan["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "Overpaid Card")
+        .unwrap();
+    assert_eq!(card["metadata"]["has_negative_balance"], true, "{card}");
+    assert_eq!(card["metadata"]["has_positive_balance"], true, "{card}");
+    assert_eq!(card["bulk_ready"], false, "{card}");
+
+    let loan = plan["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "Positive Loan")
+        .unwrap();
+    assert_eq!(loan["metadata"]["has_positive_balance"], true, "{loan}");
+    assert!(loan["metadata"].get("has_negative_balance").is_none(), "{loan}");
+    assert_eq!(loan["bulk_ready"], true, "{loan}");
+}
+
+#[tokio::test]
+async fn astra_r15_overlapping_debt_exports_with_conflicting_signs_block_bulk() {
+    let (_state, app) = fixture();
+    // Overlapping credit card exports (+500 on Jan 31, +250 on Feb 29, and -250 on Feb 29 in a
+    // second export) must block bulk confirmation even when the first export's +250 row wins.
+    let input = json!({
+        "files": [
+            csv("Date,Account,Balance\n\
+                 2024-01-31,Overlap Card,500\n\
+                 2024-02-29,Overlap Card,250"),
+            csv("Date,Account,Balance\n\
+                 2024-02-29,Overlap Card,-250")
+        ],
+        "mappings": {
+            "Overlap Card": {"target": "new", "account_type": "credit"}
+        }
+    });
+    let plan = preview(&app, &input).await;
+    let card = plan["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "Overlap Card")
+        .unwrap();
+    assert_eq!(card["metadata"]["has_positive_balance"], true, "{card}");
+    assert_eq!(card["metadata"]["has_negative_balance"], true, "{card}");
+    assert_eq!(card["bulk_ready"], false, "{card}");
+}
