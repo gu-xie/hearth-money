@@ -3495,3 +3495,63 @@ async fn astra_r10_chained_debt_alias_inherits_root_inversion_past_skipped_middl
     assert_eq!(leaf_ov["latest_balance"], 1_900_000, "{leaf_ov}");
     assert_eq!(leaf_ov["bulk_ready"], false, "{leaf_ov}");
 }
+
+#[tokio::test]
+async fn astra_r13_paid_off_alias_with_negative_history_does_not_inherit_inversion() {
+    let (state, app) = fixture();
+    // Root loan is inverted and skips balances (retaining transactions);
+    // paid-off alias has negative historical balances ending at 0 (-500, -250, 0).
+    // Alias must NOT inherit inversion (which would corrupt -500/-250 into +500/+250).
+    let input = json!({
+        "files": [
+            csv("Date,Account,Merchant,Amount,ID\n2024-01-10,Root Loan,Payment,-250.00,loan-tx-1"),
+            csv(
+                "Date,Account,Account ID,Balance\n\
+                 2024-01-31,Root Loan,mon-paidoff-loan,500\n\
+                 2024-01-31,Paid Off Alias,mon-paidoff-loan,-500\n\
+                 2024-02-29,Paid Off Alias,mon-paidoff-loan,-250\n\
+                 2024-03-31,Paid Off Alias,mon-paidoff-loan,0"
+            )
+        ],
+        "mappings": {
+            "Root Loan": {"target": "new", "account_type": "loan", "invert_balances": true, "skip_balances": true},
+            "Paid Off Alias": {"target": "source:Root Loan"}
+        }
+    });
+    let plan = preview(&app, &input).await;
+    let alias = plan["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "Paid Off Alias")
+        .unwrap();
+    assert_eq!(alias["invert_balances"], false, "{alias}");
+    assert_eq!(alias["latest_balance"], 0, "{alias}");
+    assert_eq!(alias["current_after"], 0, "{alias}");
+
+    commit(&app, &input, &plan, StatusCode::OK).await;
+    let balances: Vec<(String, i64)> = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .prepare(
+            "SELECT ab.as_of_date, ab.balance_cents
+             FROM account_balances ab
+             JOIN accounts a ON a.id = ab.account_id
+             WHERE a.name = 'Root Loan'
+             ORDER BY ab.as_of_date",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        balances,
+        vec![
+            ("2024-01-31".to_string(), -50_000),
+            ("2024-02-29".to_string(), -25_000),
+            ("2024-03-31".to_string(), 0),
+        ]
+    );
+}

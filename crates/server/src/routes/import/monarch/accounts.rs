@@ -16,6 +16,8 @@ struct SourceSummary {
     transactions: usize,
     balances: usize,
     latest: Option<(String, i64)>,
+    has_positive_balance: bool,
+    has_negative_balance: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -98,6 +100,8 @@ fn summarize(sources: &Sources) -> BTreeMap<String, SourceSummary> {
             transactions: 0,
             balances: 0,
             latest: None,
+            has_positive_balance: false,
+            has_negative_balance: false,
         });
         if date < group.first.as_str() {
             group.first = date.into();
@@ -107,6 +111,11 @@ fn summarize(sources: &Sources) -> BTreeMap<String, SourceSummary> {
         }
         if let Some(value) = balance {
             group.balances += 1;
+            if value > 0 {
+                group.has_positive_balance = true;
+            } else if value < 0 {
+                group.has_negative_balance = true;
+            }
             if group.latest.as_ref().is_none_or(|(d, _)| date > d.as_str()) {
                 group.latest = Some((date.to_string(), value));
             }
@@ -431,7 +440,13 @@ impl Plan {
                 .as_deref()
                 .and_then(|id| id.strip_prefix("source:"))
             {
-                grouped.push((self.preview.accounts.len(), label, key(other)));
+                grouped.push((
+                    self.preview.accounts.len(),
+                    label,
+                    key(other),
+                    group.has_positive_balance,
+                    group.has_negative_balance,
+                ));
                 self.preview.accounts.push(info);
                 continue;
             }
@@ -529,7 +544,7 @@ impl Plan {
         loop {
             let mut unresolved = Vec::new();
             let mut progressed = false;
-            for (i, label, other) in pending_grouped {
+            for (i, label, other, has_positive_balance, has_negative_balance) in pending_grouped {
                 let destination = self.destinations.get(&other).and_then(|(parent_idx, id)| {
                     self.targets
                         .get(id)
@@ -553,8 +568,9 @@ impl Plan {
                     info.asset_kind = asset_kind;
                     info.visibility = visibility;
                     // Untouched combined aliases inherit the ultimate destination's
-                    // balance-sign inversion when both histories share a non-negative
-                    // balance convention, preventing mixed-sign debt histories.
+                    // balance-sign inversion only when historical balances have positive
+                    // nonzero evidence and no negative balances, avoiding inverting
+                    // already-negative paid-off debt histories (e.g. -500, -250, 0).
                     let explicit_invert = input
                         .mappings
                         .get(&info.name)
@@ -563,7 +579,8 @@ impl Plan {
                         && info.balances > 0
                         && !info.skip_balances
                         && root_invert
-                        && info.latest_balance.is_none_or(|b| b >= 0)
+                        && has_positive_balance
+                        && !has_negative_balance
                     {
                         info.invert_balances = true;
                         if let Some(bal) = info.latest_balance.as_mut() {
@@ -574,11 +591,11 @@ impl Plan {
                     self.destinations.insert(label, (i, target_id));
                     progressed = true;
                 } else {
-                    unresolved.push((i, label, other));
+                    unresolved.push((i, label, other, has_positive_balance, has_negative_balance));
                 }
             }
             if !progressed {
-                for (i, _, _) in unresolved {
+                for (i, _, _, _, _) in unresolved {
                     let info = &mut self.preview.accounts[i];
                     self.preview.blockers.push(format!(
                         "Choose a new manual account to combine with {}, or select a bank directly.",

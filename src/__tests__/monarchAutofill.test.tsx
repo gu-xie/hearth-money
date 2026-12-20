@@ -3185,6 +3185,8 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
             const b = w.preview?.accounts.find((a) => a.name === "Acct B");
             if (b) w.confirmAccount(b);
           }}>ConfirmB</button>
+          <span data-testid="checking-state">{String(w.checking)}</span>
+          <span data-testid="b-reviewed">{String(w.preview ? w.isReviewed(w.preview.accounts[2]) : false)}</span>
           <span data-testid="c-reviewed">{String(w.preview ? w.isReviewed(w.preview.accounts[3]) : false)}</span>
           <span data-testid="all-reviewed">{String(w.accountsReviewed)}</span>
         </div>
@@ -3193,18 +3195,23 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
 
     render(<AppProvider><Harness /></AppProvider>);
     fireEvent.click(screen.getByText("Load"));
+    await waitFor(() => expect(screen.getByTestId("checking-state")).toHaveTextContent("false"));
     await waitFor(() => expect(screen.getByTestId("all-reviewed")).toHaveTextContent("false"));
     fireEvent.click(screen.getByText("ConfirmAll"));
     await waitFor(() => expect(screen.getByTestId("all-reviewed")).toHaveTextContent("true"));
+    expect(screen.getByTestId("b-reviewed")).toHaveTextContent("true");
     expect(screen.getByTestId("c-reviewed")).toHaveTextContent("true");
 
-    // Redirect B -> D; both B and downstream C must become unreviewed!
+    // Redirect B -> D and wait for the debounced refreshed preview to settle.
     fireEvent.click(screen.getByText("RedirectB"));
-    await waitFor(() => expect(screen.getByTestId("c-reviewed")).toHaveTextContent("false"));
+    await waitFor(() => expect(screen.getByTestId("b-reviewed")).toHaveTextContent("false"));
+    await waitFor(() => expect(screen.getByTestId("checking-state")).toHaveTextContent("false"));
+    expect(screen.getByTestId("c-reviewed")).toHaveTextContent("false");
     expect(screen.getByTestId("all-reviewed")).toHaveTextContent("false");
 
-    // Reconfirming only B must STILL keep C unreviewed and accountsReviewed === false!
+    // Reconfirming only B after preview settles marks B reviewed while C stays unreviewed and accountsReviewed === false!
     fireEvent.click(screen.getByText("ConfirmB"));
+    await waitFor(() => expect(screen.getByTestId("b-reviewed")).toHaveTextContent("true"));
     expect(screen.getByTestId("c-reviewed")).toHaveTextContent("false");
     expect(screen.getByTestId("all-reviewed")).toHaveTextContent("false");
   });
