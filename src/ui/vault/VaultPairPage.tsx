@@ -4,6 +4,7 @@ import type { CloudVaultInfo, LatestVaultRelease } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
 import { clearDataCache } from "../../state/dataCache";
 import {
+  canonicalizePairCode,
   clearPendingPairCode,
   clearUrlPairCode,
   isPairCodeManualOnly,
@@ -407,31 +408,35 @@ export const VaultPage: React.FC = () => {
   // (in this tab or another tab) never auto-pairs it.
   useEffect(() => {
     if (incomingCode && activePrimary) {
-      manualConfirmOnlyCodesRef.current.add(incomingCode);
-      markPairCodeManualOnly(incomingCode);
+      const canonical = canonicalizePairCode(incomingCode);
+      if (canonical) {
+        manualConfirmOnlyCodesRef.current.add(canonical);
+        markPairCodeManualOnly(canonical);
+      }
     }
   }, [incomingCode, activePrimary]);
 
-  // H93/H106/H113: Streamlined one-click automatic pairing ONLY for unpaired Privacy Vault
+  // H93/H106/H113/H120: Streamlined one-click automatic pairing ONLY for unpaired Privacy Vault
   // households after authoritative vault status has loaded. Replacing an existing primary vault
-  // (or any Managed Cloud Vault household, or a code previously seen alongside an active primary)
-  // must never auto-confirm without explicit administrator approval.
+  // (or any Managed Cloud Vault household, or a code previously seen alongside an active primary
+  // under any equivalent formatting) must never auto-confirm without explicit admin approval.
   useEffect(() => {
+    const canonical = canonicalizePairCode(incomingCode);
     if (
       !isAdmin ||
-      !incomingCode ||
+      !canonical ||
       isManagedCloudVault ||
       !hasAuthoritativeLoad ||
       loading ||
       Boolean(activePrimary) ||
-      manualConfirmOnlyCodesRef.current.has(incomingCode) ||
-      isPairCodeManualOnly(incomingCode) ||
-      autoPairedCodeRef.current === incomingCode
+      manualConfirmOnlyCodesRef.current.has(canonical) ||
+      isPairCodeManualOnly(canonical) ||
+      autoPairedCodeRef.current === canonical
     ) {
       return;
     }
-    autoPairedCodeRef.current = incomingCode;
-    void confirmPairCode(incomingCode, undefined, true, false);
+    autoPairedCodeRef.current = canonical;
+    void confirmPairCode(canonical, undefined, true, false);
   }, [
     isAdmin,
     incomingCode,
@@ -461,8 +466,11 @@ export const VaultPage: React.FC = () => {
       // H106/H113: Revoking the current primary must NEVER authorize a pending replacement code;
       // persist its manual-only guard, clear storage, and scrub both `?code=` and hash `code=`.
       if (incomingCode) {
-        manualConfirmOnlyCodesRef.current.add(incomingCode);
-        markPairCodeManualOnly(incomingCode);
+        const canonical = canonicalizePairCode(incomingCode);
+        if (canonical) {
+          manualConfirmOnlyCodesRef.current.add(canonical);
+          markPairCodeManualOnly(canonical);
+        }
       }
       clearPendingPairCode();
       setIncomingCode("");

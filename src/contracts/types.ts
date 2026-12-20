@@ -579,6 +579,7 @@ export interface ImportPreviewRow {
   account_name: string;
   account_id?: string;
   account_visibility?: string;
+  matched_transaction_id?: string;
   amount_cents: number;
   currency?: string;
   tags: string[];

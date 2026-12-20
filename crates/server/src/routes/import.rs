@@ -76,6 +76,10 @@ pub struct ImportPreviewRow {
     /// (e.g. Private -> Shared) before mutating or reinserting transactions (H109).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_visibility: Option<String>,
+    /// Exact matched transaction ID captured at preview time for `duplicate` / `pending_match`
+    /// rows so commit rejects stale reconciliation swaps (H117).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_transaction_id: Option<String>,
     pub amount_cents: i64,
     /// Transaction currency preserved from the parsed statement (H103).
     #[serde(default = "default_usd")]
@@ -142,6 +146,7 @@ async fn preview_import(
                     account_name: row.account_name,
                     account_id: None,
                     account_visibility: None,
+                    matched_transaction_id: None,
                     amount_cents: row.amount_cents,
                     currency: "USD".to_string(),
                     tags: row.tags,
@@ -187,35 +192,52 @@ async fn preview_import(
         .map(|c| c.name.to_ascii_lowercase())
         .collect();
 
-    // Map account name (lowercased) -> (account_id, visibility) for visible accounts,
-    // detecting ambiguity (H102/H109).
+    // Map visible account display names AND preserved `provider_name` aliases (H102/H109/H116),
+    // detecting ambiguity so renamed Private accounts are never silently redirected into new
+    // Shared accounts.
     let mut acct_stmt = conn.prepare(
-        "SELECT id, lower(name), visibility FROM accounts
+        "SELECT id, lower(name), lower(COALESCE(provider_name, '')), visibility FROM accounts
          WHERE visibility = 'shared' OR owner_user_id = ?1",
     )?;
     let mut acct_map: HashMap<String, (String, String)> = HashMap::new();
     let mut ambiguous_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut provider_alias_map: HashMap<String, (String, String)> = HashMap::new();
+    let mut ambiguous_provider_names: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     for pair in acct_stmt.query_map([&user.id], |r| {
         Ok((
-            r.get::<_, String>(1)?,
             r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
         ))
     })? {
-        let (lname, id, vis) = pair?;
+        let (id, lname, prov_lname, vis) = pair?;
         match acct_map.entry(lname) {
             std::collections::hash_map::Entry::Occupied(e) => {
                 ambiguous_names.insert(e.key().clone());
             }
             std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert((id, vis));
+                e.insert((id.clone(), vis.clone()));
+            }
+        }
+        if !prov_lname.is_empty() {
+            match provider_alias_map.entry(prov_lname) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    if e.get().0 != id {
+                        ambiguous_provider_names.insert(e.key().clone());
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert((id, vis));
+                }
             }
         }
     }
 
-    // H100/H102/H103/H109: Group incoming transactions by resolved account_id and plan
-    // reconciliation ONCE per account with 1-to-1 assignments, binding `account_id`,
-    // `account_visibility`, and `currency`.
+    // H100/H102/H103/H109/H116/H117: Group incoming transactions by resolved account_id and
+    // plan reconciliation ONCE per account with 1-to-1 assignments, binding `account_id`,
+    // `account_visibility`, `matched_transaction_id`, and `currency`.
     let rec_cfg = ReconcileConfig::default();
 
     let mut missing_cats_set: BTreeSet<String> = BTreeSet::new();
@@ -247,7 +269,17 @@ async fn preview_import(
         }
         let (resolved_acct_id, resolved_acct_vis) = match acct_map.get(&acct_lower) {
             Some((id, vis)) => (Some(id.clone()), Some(vis.clone())),
-            None => (None, None),
+            None => {
+                if ambiguous_provider_names.contains(&acct_lower) {
+                    return Err(ApiError::conflict(format!(
+                        "Multiple visible accounts share the bank name '{acct_name}'. Rename or import via the guided importer."
+                    )));
+                }
+                match provider_alias_map.get(&acct_lower) {
+                    Some((id, vis)) => (Some(id.clone()), Some(vis.clone())),
+                    None => (None, None),
+                }
+            }
         };
         if let Some(ref acct_id) = resolved_acct_id {
             let mut preview_tx = tx.clone();
@@ -260,27 +292,32 @@ async fn preview_import(
         row_meta.push((acct_name, cat_name, resolved_acct_id, resolved_acct_vis));
     }
 
-    let mut row_status: Vec<(String, Option<String>)> =
-        vec![("new".to_string(), None); parsed_txs.len()];
+    let mut row_status: Vec<(String, Option<String>, Option<String>)> =
+        vec![("new".to_string(), None, None); parsed_txs.len()];
     for (acct_id, items) in grouped_by_acct {
         let existing = load_account_transactions(conn, &acct_id).unwrap_or_default();
         let batch: Vec<ConnectorTransaction> = items.iter().map(|(_, t)| t.clone()).collect();
         let plan = plan_reconciliation(&acct_id, &existing, &batch, &rec_cfg);
         for ((row_idx, _), decision) in items.into_iter().zip(plan.decisions) {
             row_status[row_idx] = match decision.action {
-                ReconcileAction::SkipDuplicate { stage, .. } => (
+                ReconcileAction::SkipDuplicate {
+                    existing_id, stage, ..
+                } => (
                     "duplicate".to_string(),
                     Some(format!("Matched existing transaction ({stage:?})")),
+                    Some(existing_id),
                 ),
-                ReconcileAction::PromotePending { .. } => (
+                ReconcileAction::PromotePending { existing_id, .. } => (
                     "pending_match".to_string(),
                     Some("Will promote pending charge to posted".to_string()),
+                    Some(existing_id),
                 ),
-                ReconcileAction::UpdateInPlace { .. } => (
+                ReconcileAction::UpdateInPlace { existing_id, .. } => (
                     "duplicate".to_string(),
                     Some("Exact external ID already imported".to_string()),
+                    Some(existing_id),
                 ),
-                ReconcileAction::Insert { .. } => ("new".to_string(), None),
+                ReconcileAction::Insert { .. } => ("new".to_string(), None, None),
             };
         }
     }
@@ -291,7 +328,10 @@ async fn preview_import(
 
     for (
         idx,
-        ((tx, (acct_name, cat_name, resolved_acct_id, resolved_acct_vis)), (status, reason)),
+        (
+            (tx, (acct_name, cat_name, resolved_acct_id, resolved_acct_vis)),
+            (status, reason, matched_tx_id),
+        ),
     ) in parsed_txs
         .iter()
         .zip(row_meta)
@@ -318,6 +358,7 @@ async fn preview_import(
             account_name: acct_name,
             account_id: resolved_acct_id,
             account_visibility: resolved_acct_vis,
+            matched_transaction_id: matched_tx_id,
             amount_cents: tx.amount_cents,
             currency,
             tags: tx.tags.clone(),
@@ -367,7 +408,8 @@ async fn commit_import(
         let matching_ids: Vec<String> = {
             let mut stmt = conn.prepare_cached(
                 "SELECT id FROM accounts
-                 WHERE lower(name) = ?1 AND (visibility = 'shared' OR owner_user_id = ?2)",
+                 WHERE (lower(name) = ?1 OR lower(COALESCE(provider_name, '')) = ?1)
+                   AND (visibility = 'shared' OR owner_user_id = ?2)",
             )?;
             let ids = stmt
                 .query_map(rusqlite::params![&acct_lower, &user.id], |r| r.get(0))?
@@ -376,18 +418,19 @@ async fn commit_import(
         };
         if matching_ids.len() > 1 {
             return Err(ApiError::conflict(format!(
-                "Multiple visible accounts are named '{acct_name}'. Rename one and preview again."
+                "Multiple visible accounts match '{acct_name}'. Rename one and preview again."
             )));
         }
         if let Some(ref expected_id) = row.account_id {
-            let live_acct: Option<(String, String, String)> = conn
+            let live_acct: Option<(String, String, String, String)> = conn
                 .query_row(
-                    "SELECT lower(name), visibility, owner_user_id FROM accounts WHERE id = ?1",
+                    "SELECT lower(name), lower(COALESCE(provider_name, '')), visibility, owner_user_id
+                     FROM accounts WHERE id = ?1",
                     [expected_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
-            let Some((live_lower, vis, owner)) = live_acct else {
+            let Some((live_lower, live_prov_lower, vis, owner)) = live_acct else {
                 return Err(ApiError::conflict(
                     "Import preview is stale because a target account was removed. Preview again before committing.",
                 ));
@@ -405,7 +448,8 @@ async fn commit_import(
                     ));
                 }
             }
-            if live_lower != acct_lower || matching_ids.first() != Some(expected_id) {
+            let name_still_matches = live_lower == acct_lower || live_prov_lower == acct_lower;
+            if !name_still_matches || matching_ids.first() != Some(expected_id) {
                 return Err(ApiError::conflict(
                     "Import preview is stale because a target account was renamed or reassigned. Preview again before committing.",
                 ));
@@ -420,13 +464,17 @@ async fn commit_import(
         }
     }
 
-    // H109: Verify per-account duplicate counts against live transactions BEFORE any writes so
-    // a row marked `duplicate` during preview can NEVER be resurrected if the original
-    // transaction was deleted between preview and commit.
+    // H109/H117: Compare EVERY individual row's preview decision and matched transaction ID
+    // against live reconciliation BEFORE any writes so neither deleted duplicates nor swapped
+    // duplicate identities (same aggregate count, different transactions) can resurrect rows.
     let rec_cfg = ReconcileConfig::default();
     {
-        let mut preview_check_by_acct: HashMap<String, (Vec<ConnectorTransaction>, usize)> =
-            HashMap::new();
+        struct PreviewRowExpectation {
+            tx: ConnectorTransaction,
+            expected_status: String,
+            expected_matched_id: Option<String>,
+        }
+        let mut preview_check_by_acct: HashMap<String, Vec<PreviewRowExpectation>> = HashMap::new();
         for (row, target_id_opt) in preview.rows.iter().zip(validated_targets.iter()) {
             let Some(ref acct_id) = target_id_opt else {
                 continue;
@@ -441,35 +489,65 @@ async fn commit_import(
             } else {
                 row.currency.trim().to_ascii_uppercase()
             };
-            let entry = preview_check_by_acct.entry(acct_id.clone()).or_default();
-            if row.status == "duplicate" {
-                entry.1 += 1;
-            }
-            entry.0.push(ConnectorTransaction {
-                external_id: None,
-                account_external_id: acct_name,
-                posted_date: row.posted_date.clone(),
-                authorized_date: None,
-                amount_cents: row.amount_cents,
-                currency,
-                raw_name: row.merchant_name.clone(),
-                merchant_name: row.merchant_name.clone(),
-                is_pending: false,
-                category_hint: Some(row.category_name.clone()),
-                notes: None,
-                tags: row.tags.clone(),
-            });
+            preview_check_by_acct
+                .entry(acct_id.clone())
+                .or_default()
+                .push(PreviewRowExpectation {
+                    tx: ConnectorTransaction {
+                        external_id: None,
+                        account_external_id: acct_name,
+                        posted_date: row.posted_date.clone(),
+                        authorized_date: None,
+                        amount_cents: row.amount_cents,
+                        currency,
+                        raw_name: row.merchant_name.clone(),
+                        merchant_name: row.merchant_name.clone(),
+                        is_pending: false,
+                        category_hint: Some(row.category_name.clone()),
+                        notes: None,
+                        tags: row.tags.clone(),
+                    },
+                    expected_status: row.status.clone(),
+                    expected_matched_id: row.matched_transaction_id.clone(),
+                });
         }
-        for (acct_id, (batch, expected_preview_dups)) in preview_check_by_acct {
-            if expected_preview_dups == 0 {
-                continue;
-            }
+        for (acct_id, expectations) in preview_check_by_acct {
             let existing = load_account_transactions(conn, &acct_id).unwrap_or_default();
+            let existing_ids: std::collections::HashSet<&str> =
+                existing.iter().map(|t| t.id.as_str()).collect();
+            let batch: Vec<ConnectorTransaction> =
+                expectations.iter().map(|e| e.tx.clone()).collect();
             let live_plan = plan_reconciliation(&acct_id, &existing, &batch, &rec_cfg);
-            if live_plan.summary.skipped_duplicates < expected_preview_dups {
+            if live_plan.decisions.len() != expectations.len() {
                 return Err(ApiError::conflict(
                     "Import preview is stale because existing transactions changed since preview. Preview again before committing.",
                 ));
+            }
+            for (exp, decision) in expectations.iter().zip(live_plan.decisions.iter()) {
+                let (live_status, live_matched_id) = match &decision.action {
+                    ReconcileAction::SkipDuplicate { existing_id, .. }
+                    | ReconcileAction::UpdateInPlace { existing_id, .. } => {
+                        ("duplicate", Some(existing_id.as_str()))
+                    }
+                    ReconcileAction::PromotePending { existing_id, .. } => {
+                        ("pending_match", Some(existing_id.as_str()))
+                    }
+                    ReconcileAction::Insert { .. } => ("new", None),
+                };
+                if live_status != exp.expected_status {
+                    return Err(ApiError::conflict(
+                        "Import preview is stale because existing transactions changed since preview. Preview again before committing.",
+                    ));
+                }
+                if let Some(ref exp_id) = exp.expected_matched_id {
+                    if !existing_ids.contains(exp_id.as_str())
+                        || live_matched_id != Some(exp_id.as_str())
+                    {
+                        return Err(ApiError::conflict(
+                            "Import preview is stale because a matched transaction changed or was deleted. Preview again before committing.",
+                        ));
+                    }
+                }
             }
         }
     }

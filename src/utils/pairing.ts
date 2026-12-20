@@ -1,13 +1,25 @@
 const PENDING_PAIR_CODE_KEY = "hearth_pending_pair_code";
 const MANUAL_CONFIRM_PAIR_CODES_KEY = "hearth_manual_confirm_pair_codes";
 
+/**
+ * H120: Match the Cloud Worker's `normalizePairingCode` semantics so equivalent spellings
+ * (`ABCD-EFGH`, `ABCDEFGH`, `abcd efgh`) always share one canonical key.
+ */
+export function canonicalizePairCode(raw: string): string {
+  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (cleaned.length === 8) {
+    return `${cleaned.slice(0, 4)}-${cleaned.slice(4)}`;
+  }
+  return cleaned;
+}
+
 export function readUrlPairCode(): string {
   if (typeof window === "undefined") return "";
   const hashQuery = window.location.hash.split("?")[1] ?? "";
   const fromHash = new URLSearchParams(hashQuery).get("code");
-  if (fromHash?.trim()) return fromHash.trim().toUpperCase();
+  if (fromHash?.trim()) return canonicalizePairCode(fromHash);
   const fromSearch = new URLSearchParams(window.location.search).get("code");
-  return fromSearch?.trim().toUpperCase() ?? "";
+  return fromSearch?.trim() ? canonicalizePairCode(fromSearch) : "";
 }
 
 export function clearUrlPairCode(): void {
@@ -33,13 +45,16 @@ export function clearUrlPairCode(): void {
 
 export function markPairCodeManualOnly(code: string): void {
   if (typeof window === "undefined") return;
-  const normalized = code.trim().toUpperCase();
+  const normalized = canonicalizePairCode(code);
   if (!normalized) return;
   try {
     const raw = window.sessionStorage.getItem(MANUAL_CONFIRM_PAIR_CODES_KEY);
     const parsed = raw ? (JSON.parse(raw) as unknown) : [];
     const list = Array.isArray(parsed)
-      ? parsed.filter((v): v is string => typeof v === "string")
+      ? parsed
+          .filter((v): v is string => typeof v === "string")
+          .map(canonicalizePairCode)
+          .filter(Boolean)
       : [];
     if (!list.includes(normalized)) {
       list.push(normalized);
@@ -56,13 +71,16 @@ export function markPairCodeManualOnly(code: string): void {
 
 export function isPairCodeManualOnly(code: string): boolean {
   if (typeof window === "undefined") return false;
-  const normalized = code.trim().toUpperCase();
+  const normalized = canonicalizePairCode(code);
   if (!normalized) return false;
   try {
     const raw = window.sessionStorage.getItem(MANUAL_CONFIRM_PAIR_CODES_KEY);
     if (!raw) return false;
     const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) && parsed.includes(normalized);
+    return (
+      Array.isArray(parsed) &&
+      parsed.some((v) => typeof v === "string" && canonicalizePairCode(v) === normalized)
+    );
   } catch {
     return false;
   }
@@ -70,7 +88,7 @@ export function isPairCodeManualOnly(code: string): boolean {
 
 export function savePendingPairCode(code: string): void {
   if (typeof window === "undefined") return;
-  const trimmed = code.trim().toUpperCase();
+  const trimmed = canonicalizePairCode(code);
   if (!trimmed) return;
   try {
     window.sessionStorage.setItem(PENDING_PAIR_CODE_KEY, trimmed);
@@ -87,7 +105,8 @@ export function readPendingPairCode(): string {
   }
   if (typeof window === "undefined") return "";
   try {
-    return window.sessionStorage.getItem(PENDING_PAIR_CODE_KEY)?.trim().toUpperCase() ?? "";
+    const stored = window.sessionStorage.getItem(PENDING_PAIR_CODE_KEY);
+    return stored ? canonicalizePairCode(stored) : "";
   } catch {
     return "";
   }

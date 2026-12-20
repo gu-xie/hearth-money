@@ -1953,6 +1953,15 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
     // Dismissing scrubs query-string ?code= as well as hash code=
     fireEvent.click(screen.getByRole("button", { name: /Use setup guide instead/i }));
     expect(window.location.search).toBe("");
+
+    // H120: Navigating to the hyphenless equivalent spelling (RLD12345) MUST STILL be blocked
+    // from auto-pairing because canonicalization matches RLD1-2345!
+    await act(async () => {
+      window.location.hash = "#/vault/pair?code=RLD12345";
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    await waitFor(() => expect(screen.getByTestId("instant-pair-card")).toBeInTheDocument());
+    expect(confirmPayloads).toEqual([]);
     reloaded.unmount();
   });
 });

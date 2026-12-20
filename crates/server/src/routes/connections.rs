@@ -1273,6 +1273,10 @@ fn normalize_institution_key(raw: &str) -> String {
         "wells fargo" | "wellsfargo" => "wellsfargo".to_string(),
         "citibank" | "citigroup" => "citi".to_string(),
         "usbank" => "usbank".to_string(),
+        "charles schwab" | "schwab" => "schwab".to_string(),
+        "fidelity investments" | "fidelity brokerage" | "fidelity" => "fidelity".to_string(),
+        "vanguard group" | "vanguard" => "vanguard".to_string(),
+        "discover financial" | "discover" => "discover".to_string(),
         _ => joined,
     }
 }
@@ -1343,25 +1347,14 @@ fn institutions_match(a: &str, b: &str) -> bool {
     if na.is_empty() || nb.is_empty() {
         return false;
     }
-    let set_a: HashSet<&str> = na.split_whitespace().collect();
-    let set_b: HashSet<&str> = nb.split_whitespace().collect();
-    if set_a.is_empty() || set_b.is_empty() {
+    // H105/H112/H121: Require exact canonical institution equality (never loose subset
+    // containment that conflates `Springfield Bank` with `Springfield CU`), and reject lone
+    // generic banking tokens (e.g. `First Bank` -> `first`) for automatic linking.
+    if na != nb {
         return false;
     }
-    if na == nb {
-        // H112: A lone generic banking token (e.g. `First Bank` -> `first`) is too ambiguous
-        // for automatic cross-connection linking without transaction corroboration.
-        return set_a.len() >= 2 || set_a.iter().any(|t| !is_generic_institution_token(t));
-    }
-    // H105: Require whole-token containment (never raw substring like `ally` in `valley`),
-    // and require at least one non-generic distinguishing brand token in the matched subset
-    // so `First Bank` / `First CU` / `First National Bank` / `First Financial Bank` never collide.
-    let (smaller, larger) = if set_a.len() <= set_b.len() {
-        (&set_a, &set_b)
-    } else {
-        (&set_b, &set_a)
-    };
-    smaller.is_subset(larger) && smaller.iter().any(|t| !is_generic_institution_token(t))
+    let set_a: HashSet<&str> = na.split_whitespace().collect();
+    set_a.len() >= 2 || set_a.iter().any(|t| !is_generic_institution_token(t))
 }
 
 /// Conservative institution compatibility strictly for same-owner privacy evidence
@@ -1673,14 +1666,19 @@ fn find_cross_connection_duplicate(
             0
         };
 
-        // H51/H55/H90/H94/H101: Conservative same-owner privacy evidence is evaluated
+        // H51/H55/H90/H94/H101/H115: Conservative same-owner privacy evidence is evaluated
         // independently of strict automatic-linking eligibility; >= 2 overlapping historical
-        // transactions ALWAYS preserve same-owner privacy regardless of institution label changes.
+        // transactions ALWAYS preserve same-owner privacy, and matching non-empty compact
+        // institution keys (e.g. `First Bank` == `First Bank` or `First National Bank` ==
+        // `firstnationalbank.com`) preserve privacy even on maskless active cross-connection feeds.
+        let compact_cand = compact_institution_key(&cand.institution_name);
+        let compact_inc = compact_institution_key(&acct.institution_name);
+        let compact_inst_eq = !compact_cand.is_empty() && compact_cand == compact_inc;
         let private_evidence = if !is_own_private {
             false
         } else if tx_overlap >= 2 {
             true
-        } else if same_conn || inst_matches {
+        } else if same_conn || inst_matches || compact_inst_eq {
             mask_matches || privacy_name_matches
         } else if privacy_inst_ok {
             (mask_matches && privacy_name_matches)

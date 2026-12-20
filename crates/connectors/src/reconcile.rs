@@ -577,11 +577,14 @@ fn plan_with_imports(
             let mut right_is_removed: Vec<bool> = Vec::with_capacity(right_rows.len());
 
             for (j, &ex) in right_rows.iter().enumerate() {
-                let is_rem = ex.is_pending
-                    && ex
-                        .external_id
-                        .as_deref()
-                        .is_some_and(|id| removed_external_ids.contains(id));
+                let ext_in_removed = ex
+                    .external_id
+                    .as_deref()
+                    .is_some_and(|id| removed_external_ids.contains(id));
+                // H118: Also treat a statement-promoted posted row whose retained pending
+                // `external_id` is now reported in `removed_external_ids` as eligible for
+                // provider-settlement handoff (`PromotePending` -> updates `external_id` to S).
+                let is_rem = ext_in_removed;
                 right_is_removed.push(is_rem);
                 right_same_state_idx
                     .entry((
@@ -592,7 +595,7 @@ fn plan_with_imports(
                     ))
                     .or_default()
                     .push(j);
-                if ex.is_pending {
+                if ex.is_pending || ext_in_removed {
                     right_pending_by_curr_date
                         .entry((ex.currency.as_str(), ex.posted_date.as_str()))
                         .or_default()
@@ -1189,6 +1192,110 @@ pub fn apply_reconciliation_to_db(
         Ok(())
     }
 
+    // H119: Recursively snapshot a Monarch transaction and all of its split descendants into
+    // `monarch_pending_history` before binding/modifying a pending authorization so withdrawal
+    // restores exact original split allocations even after a $0 intermediate update.
+    fn snapshot_monarch_subtree(
+        conn: &Connection,
+        root_id: &str,
+        account_id: &str,
+        visited: &mut HashSet<String>,
+    ) -> Result<(), ConnectorError> {
+        if !visited.insert(root_id.to_string()) {
+            return Ok(());
+        }
+        conn.prepare_cached(
+            "INSERT OR IGNORE INTO monarch_pending_history (transaction_id, posted_date, amount_cents)
+             SELECT id, posted_date, amount_cents FROM transactions WHERE id = ?1 AND account_id = ?2",
+        )?
+        .execute(rusqlite::params![root_id, account_id])?;
+        let child_ids: Vec<String> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id FROM transactions WHERE parent_transaction_id = ?1 ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map([root_id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for cid in child_ids {
+            snapshot_monarch_subtree(conn, &cid, account_id, visited)?;
+        }
+        Ok(())
+    }
+
+    // H119: Restore exact snapshotted split allocations from `monarch_pending_history` on
+    // pending withdrawal, falling back to proportional rebalancing only for descendants added
+    // after pending binding.
+    fn restore_monarch_subtree(
+        conn: &Connection,
+        parent_id: &str,
+        parent_amount: i64,
+        parent_date: &str,
+        updated_at: &str,
+        visited: &mut HashSet<String>,
+    ) -> Result<(), ConnectorError> {
+        if !visited.insert(parent_id.to_string()) {
+            return Ok(());
+        }
+        let child_ids: Vec<String> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id FROM transactions WHERE parent_transaction_id = ?1 ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map([parent_id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        if child_ids.is_empty() {
+            return Ok(());
+        }
+        let mut all_snapped = true;
+        let mut snaps: Vec<(String, String, i64)> = Vec::with_capacity(child_ids.len());
+        for cid in &child_ids {
+            let snap: Option<(String, i64)> = conn
+                .prepare_cached(
+                    "SELECT posted_date, amount_cents FROM monarch_pending_history WHERE transaction_id = ?1",
+                )?
+                .query_row([cid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            if let Some((d, a)) = snap {
+                snaps.push((cid.clone(), d, a));
+            } else {
+                all_snapped = false;
+                break;
+            }
+        }
+        let snap_sum: i128 = snaps.iter().map(|(_, _, a)| *a as i128).sum();
+        if all_snapped && snap_sum == parent_amount as i128 {
+            for (cid, d, a) in snaps {
+                conn.prepare_cached(
+                    "UPDATE transactions
+                     SET is_pending = 0, posted_date = ?2, amount_cents = ?3, updated_at = ?4
+                     WHERE id = ?1",
+                )?
+                .execute(rusqlite::params![&cid, &d, a, updated_at])?;
+                conn.prepare_cached(
+                    "DELETE FROM monarch_pending_history WHERE transaction_id = ?1",
+                )?
+                .execute([&cid])?;
+                restore_monarch_subtree(conn, &cid, a, &d, updated_at, visited)?;
+            }
+        } else {
+            let mut rebal_visited = HashSet::new();
+            rebalance_split_tree(
+                conn,
+                parent_id,
+                parent_amount,
+                parent_date,
+                false,
+                updated_at,
+                &mut rebal_visited,
+            )?;
+        }
+        Ok(())
+    }
+
     for (decision_idx, decision) in plan.decisions.iter().enumerate() {
         match &decision.action {
             ReconcileAction::Insert { fingerprint } => {
@@ -1239,12 +1346,20 @@ pub fn apply_reconciliation_to_db(
                 fingerprint,
             } => {
                 // A provider can report a settled ID as pending again. Keep
-                // its last settled values in case it later withdraws that ID.
+                // its last settled values (including split descendants, H119) in case it later withdraws that ID.
                 if decision.incoming.is_pending && imported.contains(existing_id) {
-                    conn.prepare_cached(
-                        "INSERT OR IGNORE INTO monarch_pending_history (transaction_id, posted_date, amount_cents)
-                         SELECT id, posted_date, amount_cents FROM transactions WHERE id = ?1 AND account_id = ?2 AND is_pending = 0",
-                    )?.execute(rusqlite::params![existing_id, account_id])?;
+                    let is_currently_posted: bool = conn
+                        .query_row(
+                            "SELECT is_pending = 0 FROM transactions WHERE id = ?1 AND account_id = ?2",
+                            rusqlite::params![existing_id, account_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .unwrap_or(false);
+                    if is_currently_posted {
+                        let mut snap_visited = HashSet::new();
+                        snapshot_monarch_subtree(conn, existing_id, account_id, &mut snap_visited)?;
+                    }
                 }
                 // Preserve category_id, notes, tags, splits, is_reviewed, is_hidden,
                 // user_locked_category, and user-edited merchant_name.
@@ -1366,10 +1481,23 @@ pub fn apply_reconciliation_to_db(
                         .filter(|s| !s.is_empty())
                     {
                         if decision.incoming.is_pending {
-                            conn.prepare_cached(
-                                "INSERT OR IGNORE INTO monarch_pending_history (transaction_id, posted_date, amount_cents)
-                                 SELECT id, posted_date, amount_cents FROM transactions WHERE id = ?1 AND account_id = ?2 AND external_id IS NULL",
-                            )?.execute(rusqlite::params![existing_id, account_id])?;
+                            let is_unbound: bool = conn
+                                .query_row(
+                                    "SELECT external_id IS NULL FROM transactions WHERE id = ?1 AND account_id = ?2",
+                                    rusqlite::params![existing_id, account_id],
+                                    |r| r.get(0),
+                                )
+                                .optional()?
+                                .unwrap_or(false);
+                            if is_unbound {
+                                let mut snap_visited = HashSet::new();
+                                snapshot_monarch_subtree(
+                                    conn,
+                                    existing_id,
+                                    account_id,
+                                    &mut snap_visited,
+                                )?;
+                            }
                         }
                         let bound_rows = conn.prepare_cached(
                             "UPDATE transactions SET external_id = ?1, updated_at = ?2, is_pending = ?5,
@@ -1377,6 +1505,28 @@ pub fn apply_reconciliation_to_db(
                              WHERE id = ?3 AND account_id = ?4 AND external_id IS NULL",
                         )?.execute(rusqlite::params![bank_id, now, existing_id, account_id, decision.incoming.is_pending, decision.incoming.authorized_date])?;
                         if bound_rows > 0 {
+                            // H119: Propagate `is_pending` immediately to split descendants too.
+                            if decision.incoming.is_pending {
+                                let parent_meta: Option<(i64, String)> = conn
+                                    .query_row(
+                                        "SELECT amount_cents, posted_date FROM transactions WHERE id = ?1",
+                                        [existing_id],
+                                        |r| Ok((r.get(0)?, r.get(1)?)),
+                                    )
+                                    .optional()?;
+                                if let Some((p_amt, p_date)) = parent_meta {
+                                    let mut visited = HashSet::new();
+                                    rebalance_split_tree(
+                                        conn,
+                                        existing_id,
+                                        p_amt,
+                                        &p_date,
+                                        true,
+                                        &now,
+                                        &mut visited,
+                                    )?;
+                                }
+                            }
                             conn.prepare_cached(
                                 "UPDATE op_log SET undone_at = ?1
                                  WHERE undone_at IS NULL AND entity_type = 'transaction'
@@ -1447,9 +1597,12 @@ pub fn apply_reconciliation_to_db(
                     amount_cents=?3, fingerprint=?4, updated_at=?5 WHERE id=?1",
                 rusqlite::params![id, date, cents, fp, now],
             )?;
-            // H111: Restore split subtree amounts/dates/pending flags alongside the parent.
+            conn.prepare_cached("DELETE FROM monarch_pending_history WHERE transaction_id = ?1")?
+                .execute([&id])?;
+            // H111/H119: Restore exact snapshotted split subtree allocations (even after a $0
+            // intermediate update), falling back to proportional rebalancing if unsnapshotted.
             let mut visited = HashSet::new();
-            rebalance_split_tree(conn, &id, cents, &date, false, &now, &mut visited)?;
+            restore_monarch_subtree(conn, &id, cents, &date, &now, &mut visited)?;
             continue;
         }
         // Only delete pending transactions that upstream explicitly removed (never delete
