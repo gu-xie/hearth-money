@@ -1252,9 +1252,27 @@ fn count_overlapping_transactions(
         Ok(rows) => rows.flatten().collect(),
         Err(_) => return 0,
     };
+    // H43: Canonicalize incoming transactions by non-empty provider external_id (last-version-wins,
+    // matching reconcile.rs) so one purchase reported twice (e.g. added + modified) can never
+    // satisfy the 2-transaction overlap threshold on its own.
+    let mut last_idx_by_ext: HashMap<&str, usize> = HashMap::new();
+    for (idx, inc) in incoming_txs.iter().enumerate() {
+        if let Some(ext) = inc.external_id.as_deref().filter(|s| !s.is_empty()) {
+            last_idx_by_ext.insert(ext, idx);
+        }
+    }
     let mut used_ids: HashSet<String> = HashSet::new();
     let mut matches = 0usize;
-    for inc in incoming_txs {
+    for (idx, inc) in incoming_txs.iter().enumerate() {
+        if inc
+            .external_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|ext| last_idx_by_ext.get(ext))
+            .is_some_and(|&last| last != idx)
+        {
+            continue;
+        }
         if let Some((ex_id, _, _, _, _, _)) = existing.iter().find(|(ex_id, date, amt, merch, raw, curr)| {
             !used_ids.contains(ex_id)
                 && curr.eq_ignore_ascii_case(&inc.currency)
@@ -1288,19 +1306,18 @@ fn find_cross_connection_duplicate(
     private_only: bool,
 ) -> ApiResult<DedupLookupResult> {
     // Inspect visible shared non-hidden accounts AND same-owner accounts (including already-hidden
-    // private accounts so connecting a second feed never exposes an already-hidden private account
-    // as a new Shared copy). Never inspect another user's private accounts.
+    // private accounts and same-connection private accounts so a replacement or additional external
+    // ID on the primary connection never exposes private activity as Shared — H41).
     let mut stmt = conn.prepare(
         "SELECT id, connection_id, owner_user_id, visibility, name, provider_name,
                 is_name_custom, is_hidden, mask, institution_name, account_type, currency,
                 current_balance_cents
          FROM accounts
          WHERE ((is_hidden = 0 AND visibility = 'shared') OR owner_user_id = ?1)
-           AND (connection_id IS NULL OR connection_id != ?2)
            AND (connection_id IS NOT NULL OR is_manual = 0)",
     )?;
     let candidates: Vec<DedupCandidate> = stmt
-        .query_map(rusqlite::params![&record.owner_user_id, &record.id], |r| {
+        .query_map(rusqlite::params![&record.owner_user_id], |r| {
             Ok(DedupCandidate {
                 id: r.get(0)?,
                 connection_id: r.get(1)?,
@@ -1327,7 +1344,14 @@ fn find_cross_connection_duplicate(
     let mut any_matched_private = false;
     let mut total_matches = 0usize;
     for cand in candidates {
-        if private_only && (cand.visibility != "private" || cand.owner_user_id != record.owner_user_id) {
+        let same_conn = cand.connection_id.as_deref() == Some(record.id.as_str());
+        let is_own_private = cand.visibility == "private" && cand.owner_user_id == record.owner_user_id;
+        // Same-connection accounts are never eligible for cross-connection auto-linking,
+        // but same-connection private accounts still contribute privacy evidence (H41).
+        if same_conn && !is_own_private {
+            continue;
+        }
+        if private_only && !is_own_private {
             continue;
         }
         if !cand.currency.eq_ignore_ascii_case(&acct.currency) {
@@ -1372,10 +1396,10 @@ fn find_cross_connection_duplicate(
 
         if let Some(r) = reason {
             total_matches += 1;
-            if cand.visibility == "private" && cand.owner_user_id == record.owner_user_id {
+            if is_own_private {
                 any_matched_private = true;
             }
-            if !claimed_targets.contains(&cand.id) {
+            if !same_conn && !claimed_targets.contains(&cand.id) {
                 unclaimed_matches.push((cand, r));
             }
         }
@@ -1629,10 +1653,16 @@ async fn run_connection_sync(
 
                     if let Some((id, existing_vis, existing_owner)) = existing_row {
                         if existing_vis == "private" && existing_owner != record.owner_user_id {
-                            // Defensive H26 guard: never let a foreign-owned feed write into
-                            // another member's private account. Detach and backfill cleanly.
+                            // Defensive H26/H42 guard: never let a foreign-owned feed write into
+                            // another member's private account. Detach, clear stale external_ids,
+                            // and backfill cleanly.
                             conn.execute(
                                 "UPDATE accounts SET connection_id = NULL, external_id = NULL, updated_at = ?1 WHERE id = ?2",
+                                rusqlite::params![now_str, &id],
+                            )?;
+                            conn.execute(
+                                "UPDATE transactions SET external_id = NULL, updated_at = ?1
+                                 WHERE account_id = ?2 AND external_id IS NOT NULL",
                                 rusqlite::params![now_str, &id],
                             )?;
                             ext_to_local_acct.remove(&acct.external_id);
@@ -1800,6 +1830,13 @@ async fn run_connection_sync(
                                             continue;
                                         } else {
                                             // Target account has no active primary connection — promote this feed!
+                                            // H42: Clear any remaining provider-scoped transaction external_ids
+                                            // from the previous feed before reconciling this feed's rows.
+                                            conn.execute(
+                                                "UPDATE transactions SET external_id = NULL, updated_at = ?1
+                                                 WHERE account_id = ?2 AND external_id IS NOT NULL",
+                                                rusqlite::params![now_str, &target_id],
+                                            )?;
                                             conn.execute(
                                                 "UPDATE accounts
                                                  SET connection_id = ?1, external_id = ?2,
@@ -2138,9 +2175,9 @@ fn count_account_tx_overlap(
     acct_a: &str,
     acct_b: &str,
 ) -> usize {
-    let load = |id: &str| -> Vec<(String, String, i64, String, String)> {
+    let load = |id: &str| -> Vec<(String, String, i64, String, String, String)> {
         let Ok(mut stmt) = conn.prepare(
-            "SELECT id, posted_date, amount_cents, merchant_name, raw_name
+            "SELECT id, posted_date, amount_cents, merchant_name, raw_name, currency
              FROM transactions WHERE account_id = ?1 AND is_hidden = 0 AND parent_transaction_id IS NULL",
         ) else {
             return Vec::new();
@@ -2152,6 +2189,7 @@ fn count_account_tx_overlap(
                 r.get::<_, i64>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
             ))
         }) {
             Ok(rows) => rows.flatten().collect(),
@@ -2163,9 +2201,10 @@ fn count_account_tx_overlap(
     let b_txs = load(acct_b);
     let mut used: HashSet<String> = HashSet::new();
     let mut count = 0usize;
-    for (_, date_a, amt_a, merch_a, raw_a) in &a_txs {
-        if let Some((id_b, _, _, _, _)) = b_txs.iter().find(|(id_b, date_b, amt_b, merch_b, raw_b)| {
+    for (_, date_a, amt_a, merch_a, raw_a, curr_a) in &a_txs {
+        if let Some((id_b, _, _, _, _, _)) = b_txs.iter().find(|(id_b, date_b, amt_b, merch_b, raw_b, curr_b)| {
             !used.contains(id_b)
+                && curr_a.eq_ignore_ascii_case(curr_b)
                 && date_a == date_b
                 && amt_a == amt_b
                 && merchant_similarity(merch_a, merch_b)

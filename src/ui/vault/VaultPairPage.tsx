@@ -28,6 +28,7 @@ function formatPairCode(raw: string): string {
 export const VaultPage: React.FC = () => {
   const {
     currentUser,
+    cloudHousehold,
     pushToast,
     setRoute,
     triggerRefresh,
@@ -999,9 +1000,9 @@ export const VaultPage: React.FC = () => {
           </details>
         ))}
 
-      {isAdmin && activePrimary && (
+      {isAdmin && (activePrimary || cloudHousehold?.storage_mode === "cloud_vault") && (
         <ResetVaultCard
-          disabled={!connected}
+          disabled={!connected && cloudHousehold?.storage_mode !== "cloud_vault"}
           disabledReason="Connect your Privacy Vault before resetting its data."
         />
       )}

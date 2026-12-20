@@ -947,4 +947,141 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
     expect(screen.getByText("Fresh Studio")).toBeInTheDocument();
     expect(screen.queryByText(/No Privacy Vault is paired yet/)).not.toBeInTheDocument();
   });
+
+  it("M35: watcher preemption does not stall subsequent ordinary refreshes or apply stale online phase", async () => {
+    setDemoAdapterMode(false);
+    window.location.hash = "#/vault/pair?code=PREM-5555";
+    let vaultFetches = 0;
+    let resolveWatcherFetch: ((res: Response) => void) | null = null;
+    let vaultOnlineNow = false;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/auth/status")) {
+          return Promise.resolve(
+            jsonResponse({
+              edition: "saas",
+              auth_mode: "google_oauth",
+              setup_required: false,
+              vault_locked: false,
+              demo_mode: false,
+              current_user: {
+                id: "u1",
+                email: "alex@example.com",
+                display_name: "Alex",
+                role: "admin",
+                platform_role: "user",
+                created_at: "2026-12-01T00:00:00Z",
+                updated_at: "2026-12-01T00:00:00Z",
+              },
+            }),
+          );
+        }
+        if (url.endsWith("/vaults/pair/confirm") && init?.method === "POST") {
+          return Promise.resolve(
+            jsonResponse({
+              ok: true,
+              vault: {
+                id: "v-prem",
+                household_id: "hh-1",
+                device_name: "Preempt Mac",
+                os: "macos",
+                app_version: "0.14.3",
+                is_primary: true,
+                last_seen_at: null,
+                revoked_at: null,
+                created_at: "2026-12-20T00:00:00Z",
+              },
+            }),
+          );
+        }
+        if (url.includes("/vaults")) {
+          vaultFetches += 1;
+          // Hold the watcher's first poll (fetch #3) so a later refresh preempts it
+          if (vaultFetches === 3) {
+            return new Promise<Response>((resolve) => {
+              resolveWatcherFetch = resolve;
+            });
+          }
+          return Promise.resolve(
+            jsonResponse({
+              connected: vaultOnlineNow,
+              vaults: [
+                {
+                  id: "v-prem",
+                  household_id: "hh-1",
+                  device_name: "Preempt Mac",
+                  os: "macos",
+                  app_version: "0.14.3",
+                  is_primary: true,
+                  last_seen_at: vaultOnlineNow ? "2026-12-20T00:00:00Z" : null,
+                  revoked_at: null,
+                  created_at: "2026-12-20T00:00:00Z",
+                  connected: vaultOnlineNow,
+                },
+              ],
+            }),
+          );
+        }
+        if (url.endsWith("/household/users")) return Promise.resolve(jsonResponse([]));
+        if (url.includes("/transactions")) return Promise.resolve(jsonResponse([]));
+        if (url.endsWith("/sandbox/status")) {
+          return Promise.resolve(jsonResponse({ has_sample_data: false }));
+        }
+        return Promise.resolve(jsonResponse({}));
+      }),
+    );
+
+    render(<App />);
+    expect(await screen.findByText("Preempt Mac")).toBeInTheDocument();
+
+    // Wait for watcher poll #3 to start in flight
+    await waitFor(
+      () => {
+        expect(resolveWatcherFetch).not.toBeNull();
+      },
+      { timeout: 2000 },
+    );
+
+    // Preempt with a manual check refresh that returns connected=false
+    fireEvent.click(screen.getByRole("button", { name: /Refresh|Check/i }));
+    await waitFor(() => {
+      expect(vaultFetches).toBeGreaterThanOrEqual(4);
+    });
+
+    // Now the superseded watcher response resolves claiming connected=true -> MUST be ignored!
+    resolveWatcherFetch!(
+      jsonResponse({
+        connected: true,
+        vaults: [
+          {
+            id: "v-prem",
+            household_id: "hh-1",
+            device_name: "Preempt Mac",
+            os: "macos",
+            app_version: "0.14.3",
+            is_primary: true,
+            last_seen_at: "2026-12-20T00:00:00Z",
+            revoked_at: null,
+            created_at: "2026-12-20T00:00:00Z",
+            connected: true,
+          },
+        ],
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    // Must still NOT have switched to stale online state
+    expect(screen.queryByText(/is online and connected/i)).not.toBeInTheDocument();
+
+    // Subsequent ordinary refresh (without manual focus) still executes and transitions online!
+    vaultOnlineNow = true;
+    await waitFor(
+      () => {
+        expect(screen.getAllByText(/Online/).length).toBeGreaterThan(0);
+      },
+      { timeout: 3000 },
+    );
+  });
 });

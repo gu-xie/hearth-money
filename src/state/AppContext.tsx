@@ -655,6 +655,49 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     };
   }, [authLoading, isAuthenticated, demoMode, currentUser?.id, refreshTick, pushToast]);
 
+  const vaultOverviewSeqRef = useRef(0);
+  const vaultOverviewInFlightRef = useRef<Promise<VaultListResponse | null> | null>(null);
+
+  const refreshVaultOverview = useCallback(
+    async (options?: {
+      refresh?: boolean;
+      force?: boolean;
+    }): Promise<VaultListResponse | null> => {
+      const forceRefresh = Boolean(options?.refresh);
+      const forceNew = forceRefresh || Boolean(options?.force);
+      // M34/M35: Share a single serialized in-flight fetch for timer polls, allow explicit focus/
+      // confirm/watcher refreshes to preempt, clear by promise identity so superseded requests
+      // never stall future refreshes, and discard stale out-of-order responses.
+      if (!forceNew && vaultOverviewInFlightRef.current) {
+        return vaultOverviewInFlightRef.current;
+      }
+      const seq = ++vaultOverviewSeqRef.current;
+      let run!: Promise<VaultListResponse | null>;
+      run = (async () => {
+        try {
+          const res = await api.getVaults(forceRefresh ? { refresh: true } : undefined);
+          if (vaultOverviewSeqRef.current !== seq) {
+            return null;
+          }
+          if (res && Array.isArray(res.vaults)) {
+            setVaultOverview(res);
+            return res;
+          }
+          return null;
+        } catch {
+          return null;
+        } finally {
+          if (vaultOverviewInFlightRef.current === run) {
+            vaultOverviewInFlightRef.current = null;
+          }
+        }
+      })();
+      vaultOverviewInFlightRef.current = run;
+      return run;
+    },
+    [],
+  );
+
   const beginVaultConnectionWatch = useCallback(
     (deviceName?: string) => {
       vaultWatchSeqRef.current += 1;
@@ -668,13 +711,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
       const checkOnce = async () => {
         if (vaultWatchSeqRef.current !== watchSeq) return;
         attempts += 1;
-        try {
-          const ovSeq = ++vaultOverviewSeqRef.current;
-          const res = await api.getVaults();
-          if (vaultWatchSeqRef.current !== watchSeq) return;
-          if (res && Array.isArray(res.vaults) && vaultOverviewSeqRef.current === ovSeq) {
-            setVaultOverview(res);
-          }
+        const res = await refreshVaultOverview({ force: true });
+        if (vaultWatchSeqRef.current !== watchSeq) return;
+        // M35: Only apply connection state transitions from a fresh, non-superseded overview response.
+        if (res && Array.isArray(res.vaults)) {
           const primary = res.vaults.find((v) => v.is_primary && !v.revoked_at);
           if (primary?.device_name) {
             setConnectingVaultName(primary.device_name);
@@ -689,8 +729,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
             );
             return;
           }
-        } catch {
-          // Keep polling until connected or timeout
         }
 
         if (vaultWatchSeqRef.current !== watchSeq) return;
@@ -707,49 +745,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
         void checkOnce();
       }, 600);
     },
-    [pushToast, triggerRefresh],
-  );
-
-  const vaultOverviewSeqRef = useRef(0);
-  const vaultOverviewInFlightRef = useRef<Promise<VaultListResponse | null> | null>(null);
-
-  const refreshVaultOverview = useCallback(
-    async (options?: {
-      refresh?: boolean;
-      force?: boolean;
-    }): Promise<VaultListResponse | null> => {
-      const forceRefresh = Boolean(options?.refresh);
-      const forceNew = forceRefresh || Boolean(options?.force);
-      // M34: Share a single serialized in-flight fetch for timer polls, allow explicit focus/
-      // confirm/manual refreshes to preempt, and guard every update with a monotonic sequence
-      // number so out-of-order responses can never overwrite newer vault state.
-      if (!forceNew && vaultOverviewInFlightRef.current) {
-        return vaultOverviewInFlightRef.current;
-      }
-      const seq = ++vaultOverviewSeqRef.current;
-      const run = (async () => {
-        try {
-          const res = await api.getVaults(forceRefresh ? { refresh: true } : undefined);
-          if (vaultOverviewSeqRef.current !== seq) {
-            return null;
-          }
-          if (res && Array.isArray(res.vaults)) {
-            setVaultOverview(res);
-            return res;
-          }
-          return null;
-        } catch {
-          return null;
-        } finally {
-          if (vaultOverviewSeqRef.current === seq) {
-            vaultOverviewInFlightRef.current = null;
-          }
-        }
-      })();
-      vaultOverviewInFlightRef.current = run;
-      return run;
-    },
-    [],
+    [pushToast, refreshVaultOverview, triggerRefresh],
   );
 
   const triggerVaultUpdate = useCallback(
@@ -809,40 +805,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
         const pollUntilUpdated = async () => {
           if (vaultUpdateWatchSeqRef.current !== seq) return;
           attempts += 1;
-          try {
-            const ovSeq = ++vaultOverviewSeqRef.current;
-            const latest = await api.getVaults();
-            if (vaultUpdateWatchSeqRef.current !== seq) return;
-            if (latest && Array.isArray(latest.vaults)) {
-              if (vaultOverviewSeqRef.current === ovSeq) {
-                setVaultOverview(latest);
-              }
-              const primary = latest.vaults.find((v) => v.is_primary && !v.revoked_at);
-              const reachedTarget =
-                latest.connected &&
-                primary &&
-                ((targetVersion && primary.app_version === targetVersion) ||
-                  primary.is_outdated === false);
-              if (reachedTarget && primary) {
-                setVaultUpdateProgress({
-                  phase: "completed",
-                  targetVersion: primary.app_version || targetVersion,
-                  message: primary.app_version
-                    ? `Hearth Vault updated to v${primary.app_version} and reconnected.`
-                    : "Hearth Vault updated and reconnected.",
-                  error: null,
-                });
-                pushToast(
-                  primary.app_version
-                    ? `Hearth Vault updated to v${primary.app_version}`
-                    : "Hearth Vault updated",
-                );
-                triggerRefresh();
-                return;
-              }
+          const latest = await refreshVaultOverview({ force: true });
+          if (vaultUpdateWatchSeqRef.current !== seq) return;
+          if (latest && Array.isArray(latest.vaults)) {
+            const primary = latest.vaults.find((v) => v.is_primary && !v.revoked_at);
+            const reachedTarget =
+              latest.connected &&
+              primary &&
+              ((targetVersion && primary.app_version === targetVersion) ||
+                primary.is_outdated === false);
+            if (reachedTarget && primary) {
+              setVaultUpdateProgress({
+                phase: "completed",
+                targetVersion: primary.app_version || targetVersion,
+                message: primary.app_version
+                  ? `Hearth Vault updated to v${primary.app_version} and reconnected.`
+                  : "Hearth Vault updated and reconnected.",
+                error: null,
+              });
+              pushToast(
+                primary.app_version
+                  ? `Hearth Vault updated to v${primary.app_version}`
+                  : "Hearth Vault updated",
+              );
+              triggerRefresh();
+              return;
             }
-          } catch {
-            // Vault may briefly be offline during restart; keep polling.
           }
 
           if (vaultUpdateWatchSeqRef.current !== seq) return;

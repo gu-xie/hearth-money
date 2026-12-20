@@ -84,6 +84,8 @@ pub enum ReconcileAction {
     SkipDuplicate {
         existing_id: String,
         stage: MatchStage,
+        #[serde(default)]
+        rebind_external_id: bool,
     },
 }
 
@@ -349,6 +351,25 @@ fn plan_with_imports(
     let mut decisions = Vec::with_capacity(incoming.len());
     let mut summary = ReconcileSummary::default();
     let mut matched_existing_ids: HashSet<String> = HashSet::new();
+    let mut rebound_external_ids: HashSet<String> = HashSet::new();
+    let mut incoming_bucket_counts: HashMap<(&str, i64, &str), usize> = HashMap::new();
+    for (row, inc) in incoming.iter().enumerate() {
+        if inc
+            .external_id
+            .as_deref()
+            .and_then(|id| reserved.get(id))
+            .is_some_and(|last| *last != row)
+        {
+            continue;
+        }
+        *incoming_bucket_counts
+            .entry((
+                inc.posted_date.as_str(),
+                inc.amount_cents,
+                inc.currency.as_str(),
+            ))
+            .or_insert(0) += 1;
+    }
 
     for (row, inc) in incoming.iter().enumerate() {
         if inc
@@ -395,6 +416,7 @@ fn plan_with_imports(
                         action: ReconcileAction::SkipDuplicate {
                             existing_id: ex.id.clone(),
                             stage: MatchStage::ExactExternalId,
+                            rebind_external_id: false,
                         },
                     });
                 }
@@ -484,31 +506,57 @@ fn plan_with_imports(
         })
         .is_empty();
         let has_statement = !normalize_merchant(&inc.raw_name).is_empty();
-        if let Some(ex) = overlaps.clone().find(|t| {
-            (has_merchant
-                && (t.fingerprint == fp
-                    || compute_fingerprint(
-                        account_id,
-                        &t.posted_date,
-                        t.amount_cents,
-                        &t.merchant_name,
-                    ) == fp))
-                || (has_statement
-                    && (t.fingerprint == raw_fp
+        let fp_matches: Vec<&Transaction> = overlaps
+            .clone()
+            .filter(|t| {
+                (has_merchant
+                    && (t.fingerprint == fp
                         || compute_fingerprint(
                             account_id,
                             &t.posted_date,
                             t.amount_cents,
-                            &t.raw_name,
-                        ) == raw_fp))
-        }) {
+                            &t.merchant_name,
+                        ) == fp))
+                    || (has_statement
+                        && (t.fingerprint == raw_fp
+                            || compute_fingerprint(
+                                account_id,
+                                &t.posted_date,
+                                t.amount_cents,
+                                &t.raw_name,
+                            ) == raw_fp))
+            })
+            .collect();
+        if let Some(&ex) = fp_matches.first() {
             matched_existing_ids.insert(ex.id.clone());
             summary.skipped_duplicates += 1;
+            let bucket_count = incoming_bucket_counts
+                .get(&(
+                    inc.posted_date.as_str(),
+                    inc.amount_cents,
+                    inc.currency.as_str(),
+                ))
+                .copied()
+                .unwrap_or(0);
+            let rebind_external_id = !imported.contains(&ex.id)
+                && ex.external_id.is_none()
+                && ex.is_pending == inc.is_pending
+                && fp_matches.len() == 1
+                && bucket_count == 1
+                && inc
+                    .external_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|bank_id| {
+                        !by_external.contains_key(bank_id)
+                            && rebound_external_ids.insert(bank_id.to_string())
+                    });
             decisions.push(ReconcileDecision {
                 incoming: inc.clone(),
                 action: ReconcileAction::SkipDuplicate {
                     existing_id: ex.id.clone(),
                     stage: MatchStage::FingerprintOverlap,
+                    rebind_external_id,
                 },
             });
             continue;
@@ -516,19 +564,45 @@ fn plan_with_imports(
 
         // Stage 3b: Cross-connector fuzzy overlap (same account, same posted_date, exact amount,
         // high merchant similarity — handles e.g. Plaid vs SimpleFIN slightly different merchant strings).
-        if let Some(ex) = overlaps.into_iter().find(|t| {
-            let sim = merchant_similarity(&t.merchant_name, &inc.merchant_name)
-                .max(merchant_similarity(&t.raw_name, &inc.raw_name))
-                .max(merchant_similarity(&t.merchant_name, &inc.raw_name));
-            sim >= config.min_cross_connector_similarity
-        }) {
+        let fuzzy_matches: Vec<&Transaction> = overlaps
+            .into_iter()
+            .filter(|t| {
+                let sim = merchant_similarity(&t.merchant_name, &inc.merchant_name)
+                    .max(merchant_similarity(&t.raw_name, &inc.raw_name))
+                    .max(merchant_similarity(&t.merchant_name, &inc.raw_name));
+                sim >= config.min_cross_connector_similarity
+            })
+            .collect();
+        if let Some(&ex) = fuzzy_matches.first() {
             matched_existing_ids.insert(ex.id.clone());
             summary.skipped_duplicates += 1;
+            let bucket_count = incoming_bucket_counts
+                .get(&(
+                    inc.posted_date.as_str(),
+                    inc.amount_cents,
+                    inc.currency.as_str(),
+                ))
+                .copied()
+                .unwrap_or(0);
+            let rebind_external_id = !imported.contains(&ex.id)
+                && ex.external_id.is_none()
+                && ex.is_pending == inc.is_pending
+                && fuzzy_matches.len() == 1
+                && bucket_count == 1
+                && inc
+                    .external_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|bank_id| {
+                        !by_external.contains_key(bank_id)
+                            && rebound_external_ids.insert(bank_id.to_string())
+                    });
             decisions.push(ReconcileDecision {
                 incoming: inc.clone(),
                 action: ReconcileAction::SkipDuplicate {
                     existing_id: ex.id.clone(),
                     stage: MatchStage::CrossConnectorFuzzy,
+                    rebind_external_id,
                 },
             });
             continue;
@@ -722,7 +796,11 @@ pub fn apply_reconciliation_to_db(
                     ],
                 )?;
             }
-            ReconcileAction::SkipDuplicate { existing_id, .. } => {
+            ReconcileAction::SkipDuplicate {
+                existing_id,
+                rebind_external_id,
+                ..
+            } => {
                 if imported.contains(existing_id) {
                     if let Some(bank_id) = decision
                         .incoming
@@ -741,6 +819,31 @@ pub fn apply_reconciliation_to_db(
                                 authorized_date = COALESCE(?6, authorized_date)
                              WHERE id = ?3 AND account_id = ?4 AND external_id IS NULL",
                         )?.execute(rusqlite::params![bank_id, now, existing_id, account_id, decision.incoming.is_pending, decision.incoming.authorized_date])?;
+                    }
+                } else if *rebind_external_id {
+                    // H44: Uniquely matched historical row from a previous feed handoff — rebind
+                    // the active provider's external_id so subsequent modifications & pending
+                    // removals reconcile in place without creating duplicates.
+                    if let Some(bank_id) = decision
+                        .incoming
+                        .external_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                    {
+                        conn.prepare_cached(
+                            "UPDATE transactions
+                             SET external_id = ?1,
+                                 authorized_date = COALESCE(?2, authorized_date),
+                                 updated_at = ?3
+                             WHERE id = ?4 AND account_id = ?5 AND external_id IS NULL",
+                        )?
+                        .execute(rusqlite::params![
+                            bank_id,
+                            decision.incoming.authorized_date,
+                            now,
+                            existing_id,
+                            account_id,
+                        ])?;
                     }
                 }
             }

@@ -314,6 +314,14 @@ async fn update_account(
                     "UPDATE accounts SET connection_id = NULL, external_id = NULL, updated_at = ?1 WHERE id = ?2",
                     rusqlite::params![&now_str, &id],
                 )?;
+                // H42: Clear stale provider-scoped transaction external_ids whenever a foreign
+                // primary feed detaches so a later promoted/reattached feed can never collide
+                // with the detached provider's external IDs and overwrite unrelated purchases.
+                tx.execute(
+                    "UPDATE transactions SET external_id = NULL, updated_at = ?1
+                     WHERE account_id = ?2 AND external_id IS NOT NULL",
+                    rusqlite::params![&now_str, &id],
+                )?;
                 tx.execute(
                     "UPDATE connections SET cursor_json = NULL, updated_at = ?1 WHERE id = ?2",
                     rusqlite::params![&now_str, conn_id],
