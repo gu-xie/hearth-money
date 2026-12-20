@@ -50,15 +50,16 @@ fn metadata(
     let open = rows().any(|r| r.closed == Some(false));
     let closed = rows().any(|r| r.closed == Some(true) || r.closed_on.is_some());
     let date = one(|d| d.closed_on.as_deref());
-    let invalid_date = rows().any(|d| d.closed_on.is_some())
-        && date.as_ref().is_none_or(|d: &String| {
-            d < &group.last
-                || d > &Utc::now().date_naive().to_string()
-                || group
-                    .latest
-                    .as_ref()
-                    .is_some_and(|(day, value)| day == d && *value != 0)
-        });
+    let invalid_date = rows().any(|d| d.invalid_closed_on)
+        || (rows().any(|d| d.closed_on.is_some())
+            && date.as_ref().is_none_or(|d: &String| {
+                d < &group.last
+                    || d > &Utc::now().date_naive().to_string()
+                    || group
+                        .latest
+                        .as_ref()
+                        .is_some_and(|(day, value)| day == d && *value != 0)
+            }));
     let status = if invalid_date || (open && (closed || closed_label)) {
         "conflict"
     } else if open {
@@ -782,10 +783,24 @@ impl Plan {
                 let m = &self.preview.accounts[i].metadata;
                 m.status == "closed" || m.closed_on.is_some() || m.closed_label
             });
+            let explicit_date_invalid = distinct_closed_dates.len() == 1
+                && distinct_closed_dates.iter().next().is_some_and(|&d| {
+                    let combined_last = last_activity.get(id).map(String::as_str).unwrap_or("");
+                    d.len() != 10
+                        || !NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok_and(|day| day <= today)
+                        || d < combined_last
+                        || seen
+                            .get(&(id.clone(), d.to_string()))
+                            .is_some_and(|(balance, _)| *balance != 0)
+                });
             if any_open {
                 dest_has_open.insert(id.clone());
             }
-            if any_conflict || (any_open && any_closed_signal) || distinct_closed_dates.len() > 1 {
+            if any_conflict
+                || (any_open && any_closed_signal)
+                || distinct_closed_dates.len() > 1
+                || explicit_date_invalid
+            {
                 dest_status_conflict.insert(id.clone());
             }
             let balance_members: Vec<usize> = members

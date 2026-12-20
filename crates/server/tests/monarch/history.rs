@@ -3390,3 +3390,62 @@ async fn astra_r5_combined_alias_explicit_closed_date_wins_over_inferred_date() 
         "must use alias explicit closing date rather than inferring 2024-02-02: {primary}"
     );
 }
+
+#[tokio::test]
+async fn astra_r6_malformed_and_predating_combined_closing_dates_suppress_inference_and_block_bulk() {
+    let (_state, app) = fixture();
+
+    // Case 1: Malformed explicit closing date ("2024-02-30") on alias must NOT trigger inferred closure.
+    let malformed = json!({
+        "files": [csv(
+            "Date,Account,Account ID,Account Status,Closed Date,Balance\n\
+             2024-01-15,Closed Checking,mon-comb-bad-date,closed,,500\n\
+             2024-02-01,Checking Alias,mon-comb-bad-date,closed,2024-02-30,250"
+        )],
+        "mappings": {
+            "Closed Checking": {"target": "new"},
+            "Checking Alias": {"target": "source:Closed Checking"}
+        }
+    });
+    let plan_bad = preview(&app, &malformed).await;
+    for name in ["Closed Checking", "Checking Alias"] {
+        let acct = plan_bad["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap();
+        assert!(
+            acct["metadata"].get("suggested_closed_on").is_none(),
+            "malformed alias closing date must suppress inference for {name}: {acct}"
+        );
+        assert_eq!(acct["bulk_ready"], false, "{acct}");
+    }
+
+    // Case 2: Alias explicitly closed 2024-03-01 combined with primary carrying a 2024-04-01 balance.
+    let predating = json!({
+        "files": [csv(
+            "Date,Account,Account ID,Account Status,Closed Date,Balance\n\
+             2024-04-01,Primary Checking,mon-comb-predate,closed,,500\n\
+             2024-02-01,Earlier Alias,mon-comb-predate,closed,2024-03-01,250"
+        )],
+        "mappings": {
+            "Primary Checking": {"target": "new"},
+            "Earlier Alias": {"target": "source:Primary Checking"}
+        }
+    });
+    let plan_pre = preview(&app, &predating).await;
+    for name in ["Primary Checking", "Earlier Alias"] {
+        let acct = plan_pre["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap();
+        assert!(
+            acct["metadata"].get("suggested_closed_on").is_none(),
+            "predating combined closing date must suppress suggestion for {name}: {acct}"
+        );
+        assert_eq!(acct["bulk_ready"], false, "predating closing date must block bulk for {name}: {acct}");
+    }
+}

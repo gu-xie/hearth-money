@@ -71,6 +71,7 @@ pub struct AccountDetails {
     pub subtype: Option<String>,
     pub closed: Option<bool>,
     pub closed_on: Option<String>,
+    pub invalid_closed_on: bool,
     pub mask: Option<String>,
 }
 
@@ -358,12 +359,16 @@ pub fn parse_monarch_export<R: Read>(
             };
             let flag = field(is_closed).and_then(parse_status);
             let state = field(status).and_then(parse_status);
+            let raw_closure = field(closure);
+            let parsed_closure = raw_closure.and_then(export_date);
+            let invalid_closed_on = raw_closure.is_some() && parsed_closure.is_none();
             let details = AccountDetails {
                 institution: field(institution).map(str::to_owned),
                 kind: field(account_type).map(str::to_owned),
                 subtype: field(subtype).map(str::to_owned),
                 closed: flag.or(state),
-                closed_on: field(closure).and_then(export_date),
+                closed_on: parsed_closure,
+                invalid_closed_on,
                 mask: field(mask)
                     .map(|s| s.trim_start_matches(['*', '•', 'X', 'x', ' ']))
                     .filter(|s| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()))
