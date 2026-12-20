@@ -2466,6 +2466,7 @@ export const demoApi = {
       balance_count: accounts.length,
       recurring_series_count: 0,
       linked_joint_account_count: 0,
+      incoming_linked_feed_count: 0,
       purge_blocked_reason,
       accounts,
     };

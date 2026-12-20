@@ -249,6 +249,7 @@ struct ConnectionPurgePreviewResponse {
     balance_count: i64,
     recurring_series_count: i64,
     linked_joint_account_count: i64,
+    incoming_linked_feed_count: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     purge_blocked_reason: Option<String>,
     accounts: Vec<ConnectionPurgeAccountItem>,
@@ -306,6 +307,20 @@ fn compute_purge_preview_revision(
         .query_map([connection_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<Vec<_>, _>>()?;
 
+    let mut incoming_link_stmt = conn.prepare(
+        "SELECT l.connection_id, l.external_id, l.account_id, l.action, l.match_reason
+         FROM connection_account_links l
+         JOIN accounts a ON a.id = l.account_id
+         WHERE a.connection_id = ?1 AND l.connection_id != ?1
+         ORDER BY l.connection_id ASC, l.external_id ASC",
+    )?;
+    type IncomingLinkRevisionRow = (String, String, Option<String>, String, Option<String>);
+    let incoming_links: Vec<IncomingLinkRevisionRow> = incoming_link_stmt
+        .query_map([connection_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
     let mut rec_stmt = conn.prepare(
         "SELECT r.id, r.account_id, r.updated_at
          FROM recurring_series r
@@ -323,6 +338,7 @@ fn compute_purge_preview_revision(
         transactions,
         balances,
         links,
+        incoming_links,
         recurring_series,
     ))?;
     Ok(hex::encode(Sha256::digest(bytes)))
@@ -420,6 +436,15 @@ async fn connection_purge_preview(
         rusqlite::params![&id, &user.id],
         |r| r.get(0),
     )?;
+    let incoming_linked_feed_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM connection_account_links l
+         JOIN accounts a ON a.id = l.account_id
+         WHERE a.connection_id = ?1 AND l.connection_id != ?1
+           AND l.action = 'linked'
+           AND (a.visibility = 'shared' OR a.owner_user_id = ?2)",
+        rusqlite::params![&id, &user.id],
+        |r| r.get(0),
+    )?;
 
     Ok(Json(ConnectionPurgePreviewResponse {
         connection_id: existing.id,
@@ -430,6 +455,7 @@ async fn connection_purge_preview(
         balance_count,
         recurring_series_count,
         linked_joint_account_count,
+        incoming_linked_feed_count,
         purge_blocked_reason,
         accounts,
     }))
@@ -781,9 +807,10 @@ async fn delete_connection(
                  WHERE account_id = ?2 AND external_id IS NOT NULL",
                 rusqlite::params![&now, &acct_id],
             )?;
-            let secondary: Option<(String, String)> = tx
+            type PromotedSecondary = (String, String, Option<String>, Option<String>, Option<String>);
+            let secondary: Option<PromotedSecondary> = tx
                 .query_row(
-                    "SELECT l.connection_id, l.external_id
+                    "SELECT l.connection_id, l.external_id, l.source_name, l.source_institution, l.source_mask
                      FROM connection_account_links l
                      JOIN connections c ON c.id = l.connection_id
                      WHERE l.account_id = ?1 AND l.action = 'linked' AND l.connection_id != ?2
@@ -796,15 +823,45 @@ async fn delete_connection(
                      ORDER BY CASE WHEN c.status = 'healthy' THEN 0 ELSE 1 END, l.created_at ASC
                      LIMIT 1",
                     rusqlite::params![&acct_id, &id, &visibility, &owner_user_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
-            if let Some((sec_conn_id, sec_ext_id)) = secondary {
+            if let Some((sec_conn_id, sec_ext_id, sec_src_name, sec_src_inst, sec_src_mask)) =
+                secondary
+            {
+                // H61: Atomically transfer the promoted secondary feed's provider identity
+                // (provider_name, institution_name, mask) onto the account while preserving
+                // its display `name` (including any custom nickname), so external-ID rotation
+                // on the promoted feed retains matching privacy evidence.
+                let has_sec_meta = sec_src_name
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || sec_src_mask
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                let sec_extracted_mask = extract_last4_mask(
+                    sec_src_mask.as_deref(),
+                    sec_src_name.as_deref().unwrap_or(""),
+                );
                 tx.execute(
                     "UPDATE accounts
-                     SET connection_id = ?1, external_id = ?2, updated_at = ?3
-                     WHERE id = ?4",
-                    rusqlite::params![&sec_conn_id, &sec_ext_id, &now, &acct_id],
+                     SET connection_id = ?1,
+                         external_id = ?2,
+                         provider_name = COALESCE(NULLIF(TRIM(?3), ''), provider_name),
+                         institution_name = COALESCE(NULLIF(TRIM(?4), ''), institution_name),
+                         mask = CASE WHEN ?5 THEN ?6 ELSE mask END,
+                         updated_at = ?7
+                     WHERE id = ?8",
+                    rusqlite::params![
+                        &sec_conn_id,
+                        &sec_ext_id,
+                        &sec_src_name,
+                        &sec_src_inst,
+                        has_sec_meta,
+                        &sec_extracted_mask,
+                        &now,
+                        &acct_id,
+                    ],
                 )?;
                 tx.execute(
                     "DELETE FROM connection_account_links
@@ -1116,10 +1173,10 @@ pub struct SyncResult {
 }
 
 fn normalize_institution_key(raw: &str) -> String {
-    let lower = raw.to_ascii_lowercase();
+    let lower = raw.to_lowercase();
     let cleaned: String = lower
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect();
     let all_tokens: Vec<&str> = cleaned.split_whitespace().collect();
     let all_joined = all_tokens.join(" ");
@@ -1188,7 +1245,9 @@ fn institutions_match(a: &str, b: &str) -> bool {
     if na == nb {
         return true;
     }
-    if (na.len() >= 4 && nb.contains(&na)) || (nb.len() >= 4 && na.contains(&nb)) {
+    if (na.chars().count() >= 4 && nb.contains(&na))
+        || (nb.chars().count() >= 4 && na.contains(&nb))
+    {
         return true;
     }
     let set_a: HashSet<&str> = na.split_whitespace().collect();
@@ -1203,10 +1262,12 @@ fn extract_last4_mask(mask: Option<&str>, name: &str) -> Option<String> {
 }
 
 fn normalize_account_label(name: &str) -> String {
+    // H60: Preserve Unicode alphanumeric characters (e.g. `普通預金`, `Épargne`) so non-ASCII
+    // bank labels retain conservative privacy evidence across external-ID rotations.
     let cleaned: String = name
-        .to_ascii_lowercase()
+        .to_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect();
     cleaned
         .split_whitespace()
@@ -1418,8 +1479,9 @@ fn find_cross_connection_duplicate(
                 continue;
             }
         }
-        let name_matches =
-            !inc_label.is_empty() && inc_label.len() >= 4 && inc_label == cand_provider_label;
+        let name_matches = !inc_label.is_empty()
+            && inc_label.chars().count() >= 4
+            && inc_label == cand_provider_label;
         // H55: Conservative privacy preservation also matches short legitimate provider labels
         // (e.g. `HSA`, `IRA`, `CD`) while keeping the 4-character floor for automatic linking.
         let privacy_name_matches = !inc_label.is_empty() && inc_label == cand_provider_label;
@@ -3383,7 +3445,24 @@ async fn merge_duplicate_account(
             rusqlite::params![&primary_id, &now, &dup_id],
         )?;
 
-        // 7. Record permanent deduplication link for the secondary feed so future syncs stay merged.
+        // 7. Record permanent deduplication link for the secondary feed using provider-sourced
+        // metadata (never a user-chosen display nickname, H62) so future syncs and external-ID
+        // rotations preserve accurate provider identity.
+        let dup_provider_name = if dup.cand.is_name_custom != 0 {
+            dup.cand
+                .provider_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("")
+        } else {
+            dup.cand
+                .provider_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(dup.cand.name.as_str())
+        };
         let linked_conn = if let Some(ref e_id) = dup.external_id {
             tx.execute(
                 "INSERT INTO connection_account_links (
@@ -3402,7 +3481,7 @@ async fn merge_duplicate_account(
                     dup_conn,
                     e_id,
                     &primary_id,
-                    &dup.cand.name,
+                    dup_provider_name,
                     &dup.cand.institution_name,
                     &dup.cand.mask,
                     &now,

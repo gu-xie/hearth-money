@@ -6250,3 +6250,684 @@ async fn test_astra_round11_h55_to_h58_and_m45() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn test_astra_round12_h60_to_h64_and_m47_m48() {
+    use hearth_connectors::reconcile::{apply_reconciliation_to_db, ReconcileConfig};
+    use hearth_connectors::ConnectorTransaction;
+
+    let (state, app, cookie_admin, cookie_member) = setup_household_with_two_users().await;
+    let feeds: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_fake_simplefin(Arc::clone(&feeds)).await;
+
+    // --- H60: Unicode-only account labels (`普通預金`) preserve privacy across ID rotation ---
+    feeds.lock().unwrap().insert(
+        "h60_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h60-orig",
+                "name": "普通預金",
+                "currency": "USD",
+                "balance": "3200.00",
+                "balance-date": 1739577600,
+                "org": { "name": "TokyoBank", "domain": "tokyobank.example" },
+                "transactions": [{
+                    "id": "h60-tx-1",
+                    "posted": 1739491200,
+                    "amount": "-25.00",
+                    "description": "RAMEN SHOP"
+                }]
+            }]
+        }),
+    );
+    let (_, _, c_h60) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Unicode Feed",
+            "credentials": { "access_url": format!("{base_url}/feed/h60_feed") }
+        })),
+    )
+    .await;
+    let h60_conn = c_h60["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h60_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h60_acct: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h60_conn], |r| r.get(0))
+        .unwrap();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h60_acct}"),
+        Some(&cookie_admin),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Rotate external ID keeping Unicode label `普通預金` and only new transactions
+    feeds.lock().unwrap().insert(
+        "h60_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h60-rotated",
+                "name": "普通預金",
+                "currency": "USD",
+                "balance": "3100.00",
+                "balance-date": 1739664000,
+                "org": { "name": "TokyoBank", "domain": "tokyobank.example" },
+                "transactions": [{
+                    "id": "h60-tx-2",
+                    "posted": 1739664000,
+                    "amount": "-100.00",
+                    "description": "PRIVATE UNICODE PURCHASE"
+                }]
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h60_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, member_txs_h60) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_member), None).await;
+    assert!(
+        !member_txs_h60.to_string().contains("PRIVATE UNICODE PURCHASE"),
+        "H60: Unicode-only private account label must stay invisible to member after ID rotation: {member_txs_h60}"
+    );
+
+    // --- H61: Secondary promotion transfers provider identity so ID rotation stays Private ---
+    feeds.lock().unwrap().insert(
+        "h61_primary".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h61-p1",
+                "name": "Everyday Checking",
+                "currency": "USD",
+                "balance": "1900.00",
+                "balance-date": 1739577600,
+                "org": { "name": "MetroBank", "domain": "metrobank.example" },
+                "transactions": [
+                    { "id": "h61-p-t1", "posted": 1739404800, "amount": "-19.00", "description": "METRO CAFE" },
+                    { "id": "h61-p-t2", "posted": 1739491200, "amount": "-22.00", "description": "METRO DELI" }
+                ]
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "h61_secondary".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h61-s1",
+                "name": "Personal Spending",
+                "currency": "USD",
+                "balance": "1900.00",
+                "balance-date": 1739577600,
+                "org": { "name": "MetroBank", "domain": "metrobank.example" },
+                "transactions": [
+                    { "id": "h61-s-t1", "posted": 1739404800, "amount": "-19.00", "description": "METRO CAFE" },
+                    { "id": "h61-s-t2", "posted": 1739491200, "amount": "-22.00", "description": "METRO DELI" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h61_p) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H61 Primary",
+            "credentials": { "access_url": format!("{base_url}/feed/h61_primary") }
+        })),
+    )
+    .await;
+    let h61_p_conn = c_h61_p["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h61_p_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h61_p_acct: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h61_p_conn], |r| r.get(0))
+        .unwrap();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h61_p_acct}"),
+        Some(&cookie_admin),
+        Some(json!({ "visibility": "private", "name": "My Custom Display" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (_, _, c_h61_s) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H61 Secondary",
+            "credentials": { "access_url": format!("{base_url}/feed/h61_secondary") }
+        })),
+    )
+    .await;
+    let h61_s_conn = c_h61_s["id"].as_str().unwrap().to_string();
+    let (st, _, sync_h61_s) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h61_s_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sync_h61_s["deduplicated_accounts"].as_u64(), Some(1));
+
+    // Disconnect primary without purging -> promotes secondary and transfers its provider_name
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/connections/{h61_p_conn}"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (promoted_name, promoted_provider_name): (String, Option<String>) = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT name, provider_name FROM accounts WHERE id = ?1", [&h61_p_acct], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(promoted_name, "My Custom Display", "H61: custom display name must survive promotion");
+    assert_eq!(promoted_provider_name.as_deref(), Some("Personal Spending"));
+
+    // Rotate promoted secondary's external ID before its next sync with only new private tx
+    feeds.lock().unwrap().insert(
+        "h61_secondary".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h61-s2-rotated",
+                "name": "Personal Spending",
+                "currency": "USD",
+                "balance": "1820.00",
+                "balance-date": 1739750400,
+                "org": { "name": "MetroBank", "domain": "metrobank.example" },
+                "transactions": [
+                    { "id": "h61-s-t3", "posted": 1739750400, "amount": "-80.00", "description": "PROMOTED SECRET BUY" }
+                ]
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h61_s_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, member_txs_h61) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_member), None).await;
+    assert!(
+        !member_txs_h61.to_string().contains("PROMOTED SECRET BUY"),
+        "H61: rotated promoted private account must stay invisible to member: {member_txs_h61}"
+    );
+
+    // --- H62: Merging a renamed private duplicate stores provider_name (not nickname) in source_name ---
+    feeds.lock().unwrap().insert(
+        "h62_feed1".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h62-1",
+                "name": "Alpha Checking",
+                "currency": "USD",
+                "balance": "1100.00",
+                "balance-date": 1739577600,
+                "org": { "name": "SummitBank", "domain": "summitbank.example" },
+                "transactions": [
+                    { "id": "h62-f1-t1", "posted": 1739404800, "amount": "-15.00", "description": "SUMMIT COFFEE" },
+                    { "id": "h62-f1-t2", "posted": 1739491200, "amount": "-25.00", "description": "SUMMIT MARKET" }
+                ]
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "h62_feed2".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h62-2",
+                "name": "Beta Reserve",
+                "currency": "USD",
+                "balance": "1100.00",
+                "balance-date": 1739577600,
+                "org": { "name": "SummitBank", "domain": "summitbank.example" },
+                "transactions": [
+                    { "id": "h62-f2-t0", "posted": 1739318400, "amount": "-5.00", "description": "INITIAL FEE" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h62_1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H62 Feed 1",
+            "credentials": { "access_url": format!("{base_url}/feed/h62_feed1") }
+        })),
+    )
+    .await;
+    let h62_c1 = c_h62_1["id"].as_str().unwrap().to_string();
+    let (_, _, c_h62_2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H62 Feed 2",
+            "credentials": { "access_url": format!("{base_url}/feed/h62_feed2") }
+        })),
+    )
+    .await;
+    let h62_c2 = c_h62_2["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h62_c1}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h62_c2}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h62_a1: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h62_c1], |r| r.get(0))
+        .unwrap();
+    let h62_a2: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h62_c2], |r| r.get(0))
+        .unwrap();
+    // Make both private, rename dup to "Vacation Fund", and seed 2 overlapping txs on dup so merge succeeds
+    for aid in [&h62_a1, &h62_a2] {
+        let (st, _, _) = send_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/accounts/{aid}"),
+            Some(&cookie_admin),
+            Some(json!({ "visibility": "private" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h62_a2}"),
+        Some(&cookie_admin),
+        Some(json!({ "name": "Vacation Fund" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Sync two overlapping transactions onto h62_a2 so merge suggestion accepts it
+    feeds.lock().unwrap().insert(
+        "h62_feed2".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h62-2",
+                "name": "Beta Reserve",
+                "currency": "USD",
+                "balance": "1100.00",
+                "balance-date": 1739577600,
+                "org": { "name": "SummitBank", "domain": "summitbank.example" },
+                "transactions": [
+                    { "id": "h62-f2-t1", "posted": 1739404800, "amount": "-15.00", "description": "SUMMIT COFFEE" },
+                    { "id": "h62-f2-t2", "posted": 1739491200, "amount": "-25.00", "description": "SUMMIT MARKET" }
+                ]
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h62_c2}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Fetch merge_revision from /api/v1/accounts/duplicates then merge h62_a2 into h62_a1
+    let (st, _, dups_list) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/accounts/duplicates",
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let h62_rev = dups_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| {
+            d["primary_account_id"].as_str() == Some(h62_a1.as_str())
+                && d["duplicate_account_id"].as_str() == Some(h62_a2.as_str())
+        })
+        .and_then(|d| d["merge_revision"].as_str())
+        .expect("H62 duplicate suggestion must exist")
+        .to_string();
+    let (st, _, merge_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts/merge-duplicate",
+        Some(&cookie_admin),
+        Some(json!({
+            "primary_account_id": h62_a1,
+            "duplicate_account_id": h62_a2,
+            "merge_revision": h62_rev
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "H62 merge failed: {merge_res}");
+    let stored_src_name: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT source_name FROM connection_account_links WHERE connection_id = ?1 AND external_id = 'sf-h62-2'",
+            [&h62_c2],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_src_name, "Beta Reserve", "H62: merged link must store provider_name, not custom nickname");
+
+    // Rotate duplicate feed external ID keeping "Beta Reserve" and only new private tx
+    feeds.lock().unwrap().insert(
+        "h62_feed2".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h62-2-rotated",
+                "name": "Beta Reserve",
+                "currency": "USD",
+                "balance": "1050.00",
+                "balance-date": 1739750400,
+                "org": { "name": "SummitBank", "domain": "summitbank.example" },
+                "transactions": [
+                    { "id": "h62-f2-t3", "posted": 1739750400, "amount": "-50.00", "description": "MERGED SECRET TX" }
+                ]
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h62_c2}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, member_txs_h62) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_member), None).await;
+    assert!(
+        !member_txs_h62.to_string().contains("MERGED SECRET TX"),
+        "H62: rotated merged private duplicate must stay invisible to member: {member_txs_h62}"
+    );
+
+    // --- H63: Competing incoming pending Q must NOT consume removed pending P in EITHER order [Q,B] or [B,Q] ---
+    for (suffix, q_first) in [("qb", true), ("bq", false)] {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let admin_id: String = conn
+            .query_row("SELECT id FROM users WHERE role = 'admin' LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let acct_id = format!("a-h63-{suffix}");
+        let now = "2026-04-02T12:00:00Z";
+        conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, account_type, institution_name, currency, current_balance_cents, is_hidden, created_at, updated_at)
+             VALUES (?1, ?2, 'shared', 'H63 Card', 'credit', 'Chase', 'USD', -3000, 0, ?3, ?3)",
+            rusqlite::params![&acct_id, &admin_id, now],
+        )
+        .unwrap();
+        // Existing unbound posted purchase A on Apr 2
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, is_pending, is_reviewed, is_hidden, is_transfer, user_locked_category, created_at, updated_at)
+             VALUES (?1, ?2, NULL, 'fp-h63-a', '2026-04-02', -1000, 'USD', 'CORNER CAFE', 'Corner Cafe', 'prior unbound A', 0, 1, 0, 0, 0, ?3, ?3)",
+            rusqlite::params![format!("t-h63-a-{suffix}"), &acct_id, now],
+        )
+        .unwrap();
+        // Existing annotated pending P on Apr 1
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, is_pending, is_reviewed, is_hidden, is_transfer, user_locked_category, created_at, updated_at)
+             VALUES (?1, ?2, 'plaid-h63-p', 'fp-h63-p', '2026-04-01', -1000, 'USD', 'CORNER CAFE', 'Corner Cafe', 'annotated pending P', 1, 1, 0, 0, 0, ?3, ?3)",
+            rusqlite::params![format!("t-h63-p-{suffix}"), &acct_id, now],
+        )
+        .unwrap();
+
+        let tx_q = ConnectorTransaction {
+            external_id: Some("plaid-h63-q".to_string()),
+            account_external_id: "plaid-acct-h63".to_string(),
+            posted_date: "2026-04-01".to_string(),
+            authorized_date: Some("2026-04-01".to_string()),
+            amount_cents: -1000,
+            currency: "USD".to_string(),
+            raw_name: "CORNER CAFE".to_string(),
+            merchant_name: "Corner Cafe".to_string(),
+            is_pending: true,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        };
+        let tx_b = ConnectorTransaction {
+            external_id: Some("plaid-h63-b".to_string()),
+            account_external_id: "plaid-acct-h63".to_string(),
+            posted_date: "2026-04-02".to_string(),
+            authorized_date: Some("2026-04-01".to_string()),
+            amount_cents: -1000,
+            currency: "USD".to_string(),
+            raw_name: "CORNER CAFE".to_string(),
+            merchant_name: "Corner Cafe".to_string(),
+            is_pending: false,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        };
+        let incoming = if q_first { vec![tx_q, tx_b] } else { vec![tx_b, tx_q] };
+        let removed = vec!["plaid-h63-p".to_string()];
+        let summary = apply_reconciliation_to_db(conn, &acct_id, &incoming, &removed, &ReconcileConfig::default()).unwrap();
+        assert_eq!(summary.promoted_pending, 1, "H63 ({suffix}): P must promote to B: {summary:?}");
+        assert_eq!(summary.inserted, 1, "H63 ({suffix}): distinct pending Q must be inserted: {summary:?}");
+        assert_eq!(summary.removed, 0, "H63 ({suffix}): promoted P must not be removed");
+
+        let rows: Vec<(Option<String>, i64, String)> = conn
+            .prepare("SELECT external_id, is_pending, notes FROM transactions WHERE account_id = ?1 ORDER BY COALESCE(external_id, '') ASC")
+            .unwrap()
+            .query_map([&acct_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (None, 0, "prior unbound A".to_string()),
+                (Some("plaid-h63-b".to_string()), 0, "annotated pending P".to_string()),
+                (Some("plaid-h63-q".to_string()), 1, "".to_string()),
+            ],
+            "H63 ({suffix}): all 3 purchases (A, P->B, Q) must survive cleanly: {rows:?}"
+        );
+    }
+
+    // --- H64: Same-feed Undo must NOT overwrite another member's retroactive `rule_apply` rename ---
+    // --- M48: Same-feed Undo restores manually assigned `is_transfer` flag when no conflicts exist ---
+    feeds.lock().unwrap().insert(
+        "h64_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h64",
+                "name": "H64 Shared Checking 6464",
+                "currency": "USD",
+                "balance": "1500.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Chase", "domain": "chase.com" },
+                "transactions": [
+                    { "id": "h64-tx-rule", "posted": 1739491200, "amount": "-33.00", "description": "RAW CORNER STORE" },
+                    { "id": "m48-tx-xfer", "posted": 1739491200, "amount": "-200.00", "description": "MANUAL XFER ITEM" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h64) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H64 Feed",
+            "credentials": { "access_url": format!("{base_url}/feed/h64_feed") }
+        })),
+    )
+    .await;
+    let h64_conn = c_h64["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h64_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (h64_acct, h64_tx_rule, m48_tx_xfer): (String, String, String) = {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let aid: String = conn.query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h64_conn], |r| r.get(0)).unwrap();
+        let t1: String = conn.query_row("SELECT id FROM transactions WHERE account_id = ?1 AND external_id = 'h64-tx-rule'", [&aid], |r| r.get(0)).unwrap();
+        let t2: String = conn.query_row("SELECT id FROM transactions WHERE account_id = ?1 AND external_id = 'm48-tx-xfer'", [&aid], |r| r.get(0)).unwrap();
+        (aid, t1, t2)
+    };
+
+    // M48: Mark m48_tx_xfer as transfer via transfer category (or direct flag), delete, resync, Undo -> is_transfer=1!
+    let transfer_cat_id: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM categories WHERE is_transfer = 1 LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/transactions/{m48_tx_xfer}"),
+        Some(&cookie_admin),
+        Some(json!({ "category_id": transfer_cat_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/transactions/{m48_tx_xfer}"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h64_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::POST, "/api/v1/undo", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let restored_is_transfer: i64 = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT is_transfer FROM transactions WHERE account_id = ?1 AND external_id = 'm48-tx-xfer'",
+            [&h64_acct],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(restored_is_transfer, 1, "M48: same-feed deletion Undo must restore manual is_transfer flag");
+
+    // H64: Alex deletes unreviewed h64_tx_rule -> feed reimports it -> Sam runs retroactive rule rename -> Alex Undo MUST 409!
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/transactions/{h64_tx_rule}"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h64_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    // Sam creates a rule that only renames RAW CORNER STORE -> "Sam's Corner Market" (no review, no tags, no category)
+    let (st, _, rule_created) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/rules",
+        Some(&cookie_member),
+        Some(json!({
+            "name": "Rename Corner Store",
+            "priority": 10,
+            "is_enabled": true,
+            "conditions": { "raw_name_contains": "RAW CORNER STORE" },
+            "actions": { "rename_merchant": "Sam's Corner Market" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "H64 create rule failed: {rule_created}");
+    let (st, _, apply_res) = send_json(&app, Method::POST, "/api/v1/rules/apply", Some(&cookie_member), None).await;
+    assert_eq!(st, StatusCode::OK, "H64 apply rules failed: {apply_res}");
+    assert_eq!(apply_res["updated_count"].as_u64(), Some(1));
+
+    // Alex invokes Undo -> MUST return 409 Conflict, keep Sam's renamed merchant, and NOT consume Alex's delete op
+    let (st, _, undo_h64) = send_json(&app, Method::POST, "/api/v1/undo", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::CONFLICT, "H64: Undo must 409 when retroactive rule_apply modified reimported row: {undo_h64}");
+    let kept_merchant: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT merchant_name FROM transactions WHERE account_id = ?1 AND external_id = 'h64-tx-rule'",
+            [&h64_acct],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept_merchant, "Sam's Corner Market");
+
+    // --- M47: Purge revision invalidates when another feed adds a new incoming secondary link ---
+    let (st, _, m47_prev1) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/connections/{h64_conn}/purge-preview"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(m47_prev1["incoming_linked_feed_count"].as_i64(), Some(0));
+    let m47_rev1 = m47_prev1["preview_revision"].as_str().unwrap().to_string();
+
+    // Sync a second feed B that links to h64_acct without altering h64_conn's own ledger rows
+    feeds.lock().unwrap().insert(
+        "m47_secondary".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-m47-sec",
+                "name": "H64 Shared Checking 6464",
+                "currency": "USD",
+                "balance": "1500.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Chase", "domain": "chase.com" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (_, _, c_m47_s) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_member),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "M47 Secondary",
+            "credentials": { "access_url": format!("{base_url}/feed/m47_secondary") }
+        })),
+    )
+    .await;
+    let m47_s_conn = c_m47_s["id"].as_str().unwrap().to_string();
+    let (st, _, sync_m47) = send_json(&app, Method::POST, &format!("/api/v1/connections/{m47_s_conn}/sync"), Some(&cookie_member), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sync_m47["deduplicated_accounts"].as_u64(), Some(1));
+
+    // Submitting original m47_rev1 MUST fail with 409 Conflict!
+    let (st, _, stale_m47) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/connections/{h64_conn}?purge=true&preview_revision={m47_rev1}"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "M47: new incoming secondary link must invalidate purge revision: {stale_m47}");
+
+    let (st, _, m47_prev2) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/connections/{h64_conn}/purge-preview"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(m47_prev2["incoming_linked_feed_count"].as_i64(), Some(1));
+    assert_ne!(m47_prev2["preview_revision"].as_str().unwrap(), m47_rev1);
+
+    server_handle.abort();
+}

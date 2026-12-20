@@ -643,6 +643,7 @@ export interface ConnectionPurgePreview {
   balance_count: number;
   recurring_series_count?: number;
   linked_joint_account_count: number;
+  incoming_linked_feed_count?: number;
   purge_blocked_reason?: string | null;
   accounts: { id: string; name: string; transaction_count: number }[];
 }

@@ -1968,6 +1968,23 @@ export const AccountsPage: React.FC = () => {
                 </div>
               )}
 
+              {currentPreview && (currentPreview.incoming_linked_feed_count ?? 0) > 0 && (
+                <div
+                  style={{
+                    fontSize: 12,
+                    color: "var(--text-secondary)",
+                    padding: "8px 10px",
+                    borderRadius: "var(--radius-sm)",
+                    background: "var(--bg-well)",
+                    border: "1px solid var(--border-hairline)",
+                  }}
+                >
+                  {currentPreview.incoming_linked_feed_count} secondary{" "}
+                  {currentPreview.incoming_linked_feed_count === 1 ? "link" : "links"} on other feeds pointing to these accounts will have{" "}
+                  {currentPreview.incoming_linked_feed_count === 1 ? "its" : "their"} sync cursor reset and re-evaluated on next sync.
+                </div>
+              )}
+
               {removeMode === "purge" && purgeReady && (
                 <label
                   style={{

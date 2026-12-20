@@ -1190,7 +1190,7 @@ async fn undo_last_operation(
                                       AND entity_type = 'transaction'
                                       AND (
                                           (entity_id = ?1 AND op_kind IN ('update', 'split'))
-                                          OR (op_kind = 'bulk_update' AND before_json LIKE ?2)
+                                          OR (op_kind IN ('bulk_update', 'rule_apply') AND before_json LIKE ?2)
                                       )
                                 )",
                                 rusqlite::params![&existing_id, format!("%{bulk_needle}%")],
@@ -1207,6 +1207,8 @@ async fn undo_last_operation(
                                     || existing_tx.notes != prev.notes
                                     || existing_tags != prev_tags))
                                 || (existing_tx.is_hidden && !prev.is_hidden)
+                                || existing_tx.transfer_pair_id.is_some()
+                                || (existing_tx.is_transfer && !prev.is_transfer)
                                 || (existing_tx.user_locked_category
                                     && existing_tx.category_id != prev.category_id)
                                 || (!existing_tx.notes.trim().is_empty()
@@ -1270,13 +1272,15 @@ fn replace_transaction_tags(conn: &Connection, tx_id: &str, tag_ids: &[String]) 
 fn restore_transaction_fields(conn: &Connection, tx: &Transaction) -> ApiResult<bool> {
     // A bulk edit can outlive an account merge. Leave retired duplicates and
     // newly split bank parents alone while still undoing the rest of the edit.
+    // Restore manual `is_transfer` when the row is not currently linked via `transfer_pair_id` (M48).
     let changed = conn.execute(
         "UPDATE transactions
          SET category_id = ?1, merchant_name = ?2, notes = ?3,
              is_reviewed = ?4, is_hidden = ?5, user_locked_category = ?6,
-             updated_at = ?7
-         WHERE id = ?8 AND (?5 OR NOT EXISTS (
-             SELECT 1 FROM transactions child WHERE child.parent_transaction_id = ?8
+             is_transfer = CASE WHEN transfer_pair_id IS NULL THEN ?7 ELSE is_transfer END,
+             updated_at = ?8
+         WHERE id = ?9 AND (?5 OR NOT EXISTS (
+             SELECT 1 FROM transactions child WHERE child.parent_transaction_id = ?9
          ))",
         rusqlite::params![
             tx.category_id,
@@ -1285,6 +1289,7 @@ fn restore_transaction_fields(conn: &Connection, tx: &Transaction) -> ApiResult<
             i32::from(tx.is_reviewed),
             i32::from(tx.is_hidden),
             i32::from(tx.user_locked_category),
+            i32::from(tx.is_transfer),
             Utc::now().to_rfc3339(),
             tx.id,
         ],

@@ -423,10 +423,8 @@ fn plan_with_imports(
             .count()
     };
 
-    // Pass 1 (H48 + H52): Resolve Stage 1 exact (account_id, external_id) matches AND reserve
-    // same-state (ex.is_pending == inc.is_pending) Stage 3a/3b matches ONLY for unbound
-    // historical handoff/import rows (`t.external_id.is_none()`). Never suppress pending
-    // settlement by claiming an already-bound distinct active provider row (H52).
+    // Pass 1a: Deduplicate repeated incoming external IDs and resolve Stage 1 exact
+    // `(account_id, external_id)` matches first.
     let mut pass1_resolved: Vec<bool> = vec![false; incoming.len()];
     for (row, inc) in incoming.iter().enumerate() {
         if inc
@@ -479,39 +477,100 @@ fn plan_with_imports(
                     });
                 }
                 pass1_resolved[row] = true;
-                continue;
             }
         }
+    }
 
-        // H57: When the provider explicitly removed a matching pending transaction in this
-        // same incremental batch (strong settlement evidence, e.g. Plaid `added: [B], removed: [P]`),
-        // defer `inc` to Pass 2 Stage 2 pending promotion so an unbound historical/manual posted
-        // purchase on the same day cannot hijack the settlement and lose P's annotations.
-        let has_removed_pending_settlement = !inc.is_pending
-            && !removed_external_ids.is_empty()
-            && pending.iter().any(|&ex| {
-                !matched_existing_ids.contains(&ex.id)
-                    && ex
-                        .external_id
-                        .as_deref()
-                        .is_some_and(|id| removed_external_ids.contains(id))
-                    && inc.currency == ex.currency
-                    && days_between(&ex.posted_date, &inc.posted_date)
-                        .is_some_and(|d| d <= config.pending_date_window_days)
-                    && amount_matches_pending(ex.amount_cents, inc.amount_cents, config)
-                    && merchant_similarity(&ex.merchant_name, &inc.merchant_name)
-                        .max(merchant_similarity(&ex.raw_name, &inc.raw_name))
-                        .max(merchant_similarity(&ex.merchant_name, &inc.raw_name))
-                        .max(merchant_similarity(&ex.raw_name, &inc.merchant_name))
-                        >= config.min_merchant_similarity
-            });
-        if has_removed_pending_settlement {
+    // Pass 1b (H57 + H63): Reserve and promote removed-pending settlements BEFORE any
+    // unbound historical overlap or ordinary pending-vs-pending duplicate check runs.
+    // This guarantees that `[Q, B]` and `[B, Q]` (with `removed = [P]`) both promote `P -> B`
+    // while keeping unbound posted `A` and distinct incoming pending `Q` intact.
+    if !removed_external_ids.is_empty() {
+        for (row, inc) in incoming.iter().enumerate() {
+            if pass1_resolved[row] || inc.is_pending {
+                continue;
+            }
+            let fp = compute_fingerprint(
+                account_id,
+                &inc.posted_date,
+                inc.amount_cents,
+                if inc.merchant_name.is_empty() {
+                    &inc.raw_name
+                } else {
+                    &inc.merchant_name
+                },
+            );
+            let mut best_removed: Option<(&Transaction, f64, i64)> = None;
+            for &ex in &pending {
+                if inc.currency != ex.currency || matched_existing_ids.contains(&ex.id) {
+                    continue;
+                }
+                if !ex
+                    .external_id
+                    .as_deref()
+                    .is_some_and(|id| removed_external_ids.contains(id))
+                {
+                    continue;
+                }
+                let Some(day_diff) = days_between(&ex.posted_date, &inc.posted_date) else {
+                    continue;
+                };
+                if day_diff > config.pending_date_window_days {
+                    continue;
+                }
+                if !amount_matches_pending(ex.amount_cents, inc.amount_cents, config) {
+                    continue;
+                }
+                let sim = merchant_similarity(&ex.merchant_name, &inc.merchant_name)
+                    .max(merchant_similarity(&ex.raw_name, &inc.raw_name))
+                    .max(merchant_similarity(&ex.merchant_name, &inc.raw_name))
+                    .max(merchant_similarity(&ex.raw_name, &inc.merchant_name));
+                if sim < config.min_merchant_similarity {
+                    continue;
+                }
+                let is_better = match best_removed {
+                    None => true,
+                    Some((_, best_sim, best_days)) => {
+                        sim > best_sim + 1e-6
+                            || ((sim - best_sim).abs() <= 1e-6 && day_diff < best_days)
+                    }
+                };
+                if is_better {
+                    best_removed = Some((ex, sim, day_diff));
+                }
+            }
+            if let Some((ex, _, _)) = best_removed {
+                matched_existing_ids.insert(ex.id.clone());
+                summary.promoted_pending += 1;
+                decisions_by_row[row] = Some(ReconcileDecision {
+                    incoming: inc.clone(),
+                    action: ReconcileAction::PromotePending {
+                        existing_id: ex.id.clone(),
+                        fingerprint: fp,
+                    },
+                });
+                pass1_resolved[row] = true;
+            }
+        }
+    }
+
+    // Pass 1c (H48 + H52): Same-state Stage 3a/3b reservation strictly for unbound historical
+    // rows (`external_id IS NULL`) so feed-handoff backfill stays order-independent without
+    // stealing pending settlement when a different active provider ID already exists.
+    for (row, inc) in incoming.iter().enumerate() {
+        if pass1_resolved[row] {
             continue;
         }
-
-        // Same-state Stage 3a/3b reservation strictly for unbound historical rows (`external_id IS NULL`)
-        // so feed-handoff backfill stays order-independent (H48) without stealing pending settlement
-        // when a different active provider ID already exists on the same day (H52).
+        let fp = compute_fingerprint(
+            account_id,
+            &inc.posted_date,
+            inc.amount_cents,
+            if inc.merchant_name.is_empty() {
+                &inc.raw_name
+            } else {
+                &inc.merchant_name
+            },
+        );
         let raw_fp = compute_fingerprint(
             account_id,
             &inc.posted_date,
