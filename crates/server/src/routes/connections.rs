@@ -1518,7 +1518,14 @@ fn find_cross_connection_duplicate(
         if !type_matches && !is_own_private {
             continue;
         }
-        if !institutions_match(&cand.institution_name, &acct.institution_name) {
+        let inst_matches = institutions_match(&cand.institution_name, &acct.institution_name);
+        // H82: For conservative same-connection private evidence only, allow matching when
+        // both institution identities are unavailable/blank (never for cross-connection auto-linking).
+        let same_feed_blank_inst = same_conn
+            && is_own_private
+            && normalize_institution_key(&cand.institution_name).is_empty()
+            && normalize_institution_key(&acct.institution_name).is_empty();
+        if !inst_matches && !same_feed_blank_inst {
             continue;
         }
 
@@ -1580,8 +1587,9 @@ fn find_cross_connection_duplicate(
     // accounts or rotated secondary external IDs never default to Shared or reattach to Shared.
     {
         let mut marker_stmt = conn.prepare(
-            "SELECT l.source_name,
-                    COALESCE(NULLIF(l.source_institution, ''), a.institution_name),
+            "SELECT l.connection_id,
+                    l.source_name,
+                    COALESCE(NULLIF(TRIM(l.source_institution), ''), a.institution_name),
                     l.source_mask
              FROM connection_account_links l
              JOIN connections c ON c.id = l.connection_id
@@ -1592,13 +1600,19 @@ fn find_cross_connection_duplicate(
                  OR (l.action = 'linked' AND a.visibility = 'private' AND a.owner_user_id = ?1)
                )",
         )?;
-        let markers: Vec<(Option<String>, Option<String>, Option<String>)> = marker_stmt
-            .query_map([&record.owner_user_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        type PrivacyMarkerRow = (String, Option<String>, Option<String>, Option<String>);
+        let markers: Vec<PrivacyMarkerRow> = marker_stmt
+            .query_map([&record.owner_user_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
-        for (src_name, src_inst, src_mask) in markers {
+        for (marker_conn_id, src_name, src_inst, src_mask) in markers {
             let inst_ok = src_inst
                 .as_deref()
-                .is_some_and(|si| institutions_match(si, &acct.institution_name));
+                .is_some_and(|si| institutions_match(si, &acct.institution_name))
+                || (marker_conn_id == record.id
+                    && normalize_institution_key(src_inst.as_deref().unwrap_or("")).is_empty()
+                    && normalize_institution_key(&acct.institution_name).is_empty());
             if !inst_ok {
                 continue;
             }
@@ -1621,12 +1635,15 @@ fn find_cross_connection_duplicate(
         }
     }
 
-    // H77: Also evaluate incoming provider metadata from existing same-owner private accounts
+    // H77/H82: Also evaluate incoming provider metadata from existing same-owner private accounts
     // (or live links to same-owner private accounts) present in the SAME sync batch so a
-    // simultaneous provider rename + new external ID never defaults to Shared.
+    // simultaneous provider rename + new external ID (even with blank institution) stays Private.
     if !any_matched_private {
         for (src_name, src_inst, src_mask) in incoming_private_identities {
-            if !institutions_match(src_inst, &acct.institution_name) {
+            let inst_ok = institutions_match(src_inst, &acct.institution_name)
+                || (normalize_institution_key(src_inst).is_empty()
+                    && normalize_institution_key(&acct.institution_name).is_empty());
+            if !inst_ok {
                 continue;
             }
             let fresh_mask = extract_last4_mask(src_mask.as_deref(), src_name);

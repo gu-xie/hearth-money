@@ -8708,3 +8708,510 @@ async fn test_astra_round16_h76_to_h80() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn test_astra_round17_h81_to_h86() {
+    use hearth_connectors::reconcile::{apply_reconciliation_to_db, ReconcileConfig};
+    use hearth_connectors::ConnectorTransaction;
+
+    let (state, app, cookie_admin, cookie_member) = setup_household_with_two_users().await;
+    let feeds: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_fake_simplefin(Arc::clone(&feeds)).await;
+
+    // --- H81: Bank modification changing pre-existing B (-$8 -> -$10) must NOT be collapsed by Undo of A (-$10) ---
+    feeds.lock().unwrap().insert(
+        "h81_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h81",
+                "name": "H81 Checking 8181",
+                "currency": "USD",
+                "balance": "500.00",
+                "balance-date": 1739577600,
+                "org": { "name": "H81Bank", "domain": "h81bank.example" },
+                "transactions": [
+                    { "id": "h81-tx-a", "posted": 1739491200, "amount": "-10.00", "description": "CORNER CAFE" },
+                    { "id": "h81-tx-b", "posted": 1739491200, "amount": "-8.00", "description": "CORNER CAFE" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h81) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H81 Feed",
+            "credentials": { "access_url": format!("{base_url}/feed/h81_feed") }
+        })),
+    )
+    .await;
+    let h81_conn = c_h81["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h81_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (h81_acct, h81_tx_a): (String, String) = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT t.account_id, t.id FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE a.connection_id = ?1 AND t.external_id = 'h81-tx-a'",
+            [&h81_conn],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    // Annotate A, delete A, then sync provider correction changing B from -$8 to -$10 (A omitted)
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/transactions/{h81_tx_a}"),
+        Some(&cookie_admin),
+        Some(json!({ "notes": "A latte" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/transactions/{h81_tx_a}"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    feeds.lock().unwrap().insert(
+        "h81_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h81",
+                "name": "H81 Checking 8181",
+                "currency": "USD",
+                "balance": "498.00",
+                "balance-date": 1739664000,
+                "org": { "name": "H81Bank", "domain": "h81bank.example" },
+                "transactions": [
+                    { "id": "h81-tx-b", "posted": 1739491200, "amount": "-10.00", "description": "CORNER CAFE" }
+                ]
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h81_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    // Undo A -> BOTH A and modified B must survive (2 rows, B must NOT receive A's notes)!
+    let (st, _, _) = send_json(&app, Method::POST, "/api/v1/undo", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h81_rows: Vec<(Option<String>, i64, String)> = {
+        let db = state.lock_db().unwrap();
+        let mut s = db
+            .conn()
+            .prepare("SELECT external_id, amount_cents, notes FROM transactions WHERE account_id = ?1 ORDER BY external_id ASC")
+            .unwrap();
+        s.query_map([&h81_acct], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        h81_rows,
+        vec![
+            (Some("h81-tx-a".to_string()), -1000, "A latte".to_string()),
+            (Some("h81-tx-b".to_string()), -1000, "".to_string()),
+        ],
+        "H81: Undo must restore A without collapsing pre-existing modified B: {h81_rows:?}"
+    );
+
+    // --- H82: Blank SimpleFIN org.name falls back to org.domain and preserves same-batch privacy ---
+    feeds.lock().unwrap().insert(
+        "h82_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h82-orig",
+                "name": "Everyday Checking",
+                "currency": "USD",
+                "balance": "1500.00",
+                "balance-date": 1739577600,
+                "org": { "name": "", "domain": "blankorg.example" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (_, _, c_h82) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H82 Blank Org",
+            "credentials": { "access_url": format!("{base_url}/feed/h82_feed") }
+        })),
+    )
+    .await;
+    let h82_conn = c_h82["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h82_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h82_acct: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h82_conn], |r| r.get(0))
+        .unwrap();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h82_acct}"),
+        Some(&cookie_admin),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    feeds.lock().unwrap().insert(
+        "h82_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [
+                {
+                    "id": "sf-h82-new",
+                    "name": "Personal Spending",
+                    "currency": "USD",
+                    "balance": "1400.00",
+                    "balance-date": 1739664000,
+                    "org": { "name": "", "domain": "blankorg.example" },
+                    "transactions": [{ "id": "h82-tx-secret", "posted": 1739664000, "amount": "-77.00", "description": "H82 BLANK ORG SECRET" }]
+                },
+                {
+                    "id": "sf-h82-orig",
+                    "name": "Personal Spending",
+                    "currency": "USD",
+                    "balance": "1500.00",
+                    "balance-date": 1739664000,
+                    "org": { "name": "", "domain": "blankorg.example" },
+                    "transactions": []
+                }
+            ]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h82_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, member_txs_h82) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_member), None).await;
+    assert!(
+        !member_txs_h82.to_string().contains("H82 BLANK ORG SECRET"),
+        "H82: blank org.name with valid org.domain must preserve private visibility: {member_txs_h82}"
+    );
+
+    // --- H83: One incoming pending Q (-$8) + two unbound pending (-$8) + removed P (-$10) + posted (-$10, -$12.50) ---
+    {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let admin_id: String = conn
+            .query_row("SELECT id FROM users WHERE role = 'admin' LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let now = "2026-04-02T12:00:00Z";
+        conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, account_type, institution_name, currency, current_balance_cents, is_hidden, created_at, updated_at)
+             VALUES ('a-h83', ?1, 'shared', 'H83 Card', 'credit', 'Chase', 'USD', -3050, 0, ?2, ?2)",
+            rusqlite::params![&admin_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, is_pending, is_reviewed, is_hidden, is_transfer, user_locked_category, created_at, updated_at)
+             VALUES ('t-h83-u1', 'a-h83', NULL, 'fp-h83-u1', '2026-04-01', -800, 'USD', 'CORNER CAFE', 'Corner Cafe', 'u1 -8', 1, 1, 0, 0, 0, ?1, ?1),
+                    ('t-h83-u2', 'a-h83', NULL, 'fp-h83-u2', '2026-04-01', -800, 'USD', 'CORNER CAFE', 'Corner Cafe', 'u2 -8', 1, 1, 0, 0, 0, ?1, ?1),
+                    ('t-h83-p',  'a-h83', 'plaid-h83-p', 'fp-h83-p', '2026-04-01', -1000, 'USD', 'CORNER CAFE', 'Corner Cafe', 'rem P -10', 1, 1, 0, 0, 0, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+
+        let incoming = vec![
+            ConnectorTransaction {
+                external_id: Some("plaid-h83-q".to_string()),
+                account_external_id: "plaid-acct-h83".to_string(),
+                posted_date: "2026-04-01".to_string(),
+                authorized_date: None,
+                amount_cents: -800,
+                currency: "USD".to_string(),
+                raw_name: "CORNER CAFE".to_string(),
+                merchant_name: "Corner Cafe".to_string(),
+                is_pending: true,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            },
+            ConnectorTransaction {
+                external_id: Some("plaid-h83-post-10".to_string()),
+                account_external_id: "plaid-acct-h83".to_string(),
+                posted_date: "2026-04-01".to_string(),
+                authorized_date: None,
+                amount_cents: -1000,
+                currency: "USD".to_string(),
+                raw_name: "CORNER CAFE".to_string(),
+                merchant_name: "Corner Cafe".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            },
+            ConnectorTransaction {
+                external_id: Some("plaid-h83-post-1250".to_string()),
+                account_external_id: "plaid-acct-h83".to_string(),
+                posted_date: "2026-04-01".to_string(),
+                authorized_date: None,
+                amount_cents: -1250,
+                currency: "USD".to_string(),
+                raw_name: "CORNER CAFE".to_string(),
+                merchant_name: "Corner Cafe".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            },
+        ];
+        let sum = apply_reconciliation_to_db(
+            conn,
+            "a-h83",
+            &incoming,
+            &["plaid-h83-p".to_string()],
+            &ReconcileConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(sum.promoted_pending, 2, "H83: both -8->-10 and P(-10)->-12.50 must promote: {sum:?}");
+        assert_eq!(sum.skipped_duplicates, 1, "H83: Q must match remaining -8 pending row");
+        assert_eq!(sum.inserted, 0, "H83: zero inserts expected");
+        assert_eq!(sum.removed, 0, "H83: zero removals expected");
+        let total_h83: i64 = conn.query_row("SELECT COUNT(*) FROM transactions WHERE account_id = 'a-h83'", [], |r| r.get(0)).unwrap();
+        let pend_h83: i64 = conn.query_row("SELECT COUNT(*) FROM transactions WHERE account_id = 'a-h83' AND is_pending = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(total_h83, 3);
+        assert_eq!(pend_h83, 1);
+    }
+
+    // --- H84: Exact O(V+E) forced-edge binding works above 128 edges (Metro + 12 Bakery = 147 edges) ---
+    {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let admin_id: String = conn
+            .query_row("SELECT id FROM users WHERE role = 'admin' LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let now = "2026-04-02T12:00:00Z";
+        conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, account_type, institution_name, currency, current_balance_cents, is_hidden, created_at, updated_at)
+             VALUES ('a-h84', ?1, 'shared', 'H84 Checking', 'checking', 'Chase', 'USD', 50000, 0, ?2, ?2)",
+            rusqlite::params![&admin_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, is_pending, is_reviewed, is_hidden, is_transfer, user_locked_category, created_at, updated_at)
+             VALUES ('t-h84-coffee', 'a-h84', NULL, 'fp-h84-coffee', '2026-04-02', -850, 'USD', 'Metro Coffee', 'Metro Coffee', '', 0, 1, 0, 0, 0, ?1, ?1),
+                    ('t-h84-transit', 'a-h84', NULL, 'fp-h84-transit', '2026-04-02', -850, 'USD', 'Metro Transit', 'Metro Transit', '', 0, 1, 0, 0, 0, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        let mut backfill = vec![
+            ConnectorTransaction {
+                external_id: Some("h84-ext-metro".to_string()),
+                account_external_id: "h84-acct".to_string(),
+                posted_date: "2026-04-02".to_string(),
+                authorized_date: None,
+                amount_cents: -850,
+                currency: "USD".to_string(),
+                raw_name: "Metro".to_string(),
+                merchant_name: "Metro".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            },
+            ConnectorTransaction {
+                external_id: Some("h84-ext-coffee".to_string()),
+                account_external_id: "h84-acct".to_string(),
+                posted_date: "2026-04-02".to_string(),
+                authorized_date: None,
+                amount_cents: -850,
+                currency: "USD".to_string(),
+                raw_name: "Metro Coffee".to_string(),
+                merchant_name: "Metro Coffee".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            },
+        ];
+        // Add 12 identical Bakery purchases on each side (12x12 = 144 edges + 3 Metro edges = 147 > 128)
+        for k in 0..12 {
+            conn.execute(
+                "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, is_pending, is_reviewed, is_hidden, is_transfer, user_locked_category, created_at, updated_at)
+                 VALUES (?1, 'a-h84', NULL, ?2, '2026-04-02', -850, 'USD', 'Corner Bakery', 'Corner Bakery', '', 0, 0, 0, 0, 0, ?3, ?3)",
+                rusqlite::params![format!("t-h84-bak-{k:02}"), format!("fp-h84-bak-{k:02}"), now],
+            )
+            .unwrap();
+            backfill.push(ConnectorTransaction {
+                external_id: Some(format!("h84-ext-bak-{k:02}")),
+                account_external_id: "h84-acct".to_string(),
+                posted_date: "2026-04-02".to_string(),
+                authorized_date: None,
+                amount_cents: -850,
+                currency: "USD".to_string(),
+                raw_name: "Corner Bakery".to_string(),
+                merchant_name: "Corner Bakery".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            });
+        }
+        apply_reconciliation_to_db(conn, "a-h84", &backfill, &[], &ReconcileConfig::default()).unwrap();
+        let coffee_ext: Option<String> = conn
+            .query_row("SELECT external_id FROM transactions WHERE id = 't-h84-coffee'", [], |r| r.get(0))
+            .unwrap();
+        let transit_ext: Option<String> = conn
+            .query_row("SELECT external_id FROM transactions WHERE id = 't-h84-transit'", [], |r| r.get(0))
+            .unwrap();
+        let bound_bakeries: i64 = conn
+            .query_row("SELECT COUNT(*) FROM transactions WHERE id LIKE 't-h84-bak-%' AND external_id IS NOT NULL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(coffee_ext.as_deref(), Some("h84-ext-coffee"), "H84: Metro Coffee must bind even with 147 bucket edges");
+        assert_eq!(transit_ext.as_deref(), Some("h84-ext-metro"), "H84: Metro Transit must bind even with 147 bucket edges");
+        assert_eq!(bound_bakeries, 0, "H84: interchangeable Bakery purchases must remain safely unbound");
+    }
+
+    // --- H85: Distinct bound active provider IDs are NOT suppressed by fuzzy Stage 3b ---
+    {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let admin_id: String = conn
+            .query_row("SELECT id FROM users WHERE role = 'admin' LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let now = "2026-04-02T12:00:00Z";
+        conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, account_type, institution_name, currency, current_balance_cents, is_hidden, created_at, updated_at)
+             VALUES ('a-h85', ?1, 'shared', 'H85 Card', 'credit', 'Chase', 'USD', -1450, 0, ?2, ?2)",
+            rusqlite::params![&admin_id, now],
+        )
+        .unwrap();
+        let batch1 = vec![ConnectorTransaction {
+            external_id: Some("plaid-h85-a".to_string()),
+            account_external_id: "plaid-acct-h85".to_string(),
+            posted_date: "2026-04-02".to_string(),
+            authorized_date: None,
+            amount_cents: -725,
+            currency: "USD".to_string(),
+            raw_name: "Metro Coffee".to_string(),
+            merchant_name: "Square".to_string(),
+            is_pending: false,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        }];
+        let s1 = apply_reconciliation_to_db(conn, "a-h85", &batch1, &[], &ReconcileConfig::default()).unwrap();
+        assert_eq!(s1.inserted, 1);
+
+        let batch2 = vec![ConnectorTransaction {
+            external_id: Some("plaid-h85-b".to_string()),
+            account_external_id: "plaid-acct-h85".to_string(),
+            posted_date: "2026-04-02".to_string(),
+            authorized_date: None,
+            amount_cents: -725,
+            currency: "USD".to_string(),
+            raw_name: "Card Payment".to_string(),
+            merchant_name: "Metro Coffee".to_string(),
+            is_pending: false,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        }];
+        let s2 = apply_reconciliation_to_db(conn, "a-h85", &batch2, &[], &ReconcileConfig::default()).unwrap();
+        assert_eq!(s2.inserted, 1, "H85: distinct bound provider ID B must be inserted alongside A: {s2:?}");
+        let count_h85: i64 = conn.query_row("SELECT COUNT(*) FROM transactions WHERE account_id = 'a-h85'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count_h85, 2);
+    }
+
+    // --- H86: Binding a provider external_id onto a manual tx invalidates its manual `create` Undo record ---
+    feeds.lock().unwrap().insert(
+        "h86_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h86",
+                "name": "H86 Checking 8686",
+                "currency": "USD",
+                "balance": "500.00",
+                "balance-date": 1739577600,
+                "org": { "name": "H86Bank", "domain": "h86bank.example" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (_, _, c_h86) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H86 Feed",
+            "credentials": { "access_url": format!("{base_url}/feed/h86_feed") }
+        })),
+    )
+    .await;
+    let h86_conn = c_h86["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h86_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h86_acct: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h86_conn], |r| r.get(0))
+        .unwrap();
+    let (st, _, manual_h86) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/transactions",
+        Some(&cookie_admin),
+        Some(json!({
+            "account_id": h86_acct,
+            "posted_date": "2025-02-14",
+            "amount_cents": -1999,
+            "merchant_name": "H86 HARDWARE"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let h86_manual_id = manual_h86["id"].as_str().unwrap().to_string();
+
+    // Bank sync arrives with matching purchase -> Pass 1c binds bank external_id onto h86_manual_id
+    feeds.lock().unwrap().insert(
+        "h86_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h86",
+                "name": "H86 Checking 8686",
+                "currency": "USD",
+                "balance": "480.01",
+                "balance-date": 1739577600,
+                "org": { "name": "H86Bank", "domain": "h86bank.example" },
+                "transactions": [
+                    { "id": "h86-bank-tx-1", "posted": 1739491200, "amount": "-19.99", "description": "H86 HARDWARE" }
+                ]
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h86_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let bound_h86: Option<String> = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT external_id FROM transactions WHERE id = ?1", [&h86_manual_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(bound_h86.as_deref(), Some("h86-bank-tx-1"));
+
+    // Undo MUST NOT delete the now-bank-backed transaction!
+    let (st, _, _) = send_json(&app, Method::POST, "/api/v1/undo", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let surviving_h86: i64 = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT COUNT(*) FROM transactions WHERE id = ?1", [&h86_manual_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(surviving_h86, 1, "H86: Undo of manual create must not delete a subsequently bank-bound transaction");
+
+    server_handle.abort();
+}

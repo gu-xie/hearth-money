@@ -2450,7 +2450,7 @@ export const demoApi = {
       transaction_count: state.transactions.filter((t) => t.account_id === a.id).length,
     }));
     const transaction_count = accounts.reduce((sum, a) => sum + a.transaction_count, 0);
-    const revisionParts = [...allAccts]
+    const revisionRaw = [...allAccts]
       .sort((a, b) => a.id.localeCompare(b.id))
       .map((a) => {
         const acctTxs = state.transactions
@@ -2469,10 +2469,20 @@ export const demoApi = {
         return `${a.id}:${a.name}:${a.owner_user_id}:${a.visibility}:${a.updated_at}:[${acctTxs}]:[${acctRecs}]`;
       })
       .join("|");
+    // M54: Hash into an opaque digest so private account names, merchants, amounts, and notes
+    // are never exposed in plaintext inside preview_revision.
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b1;
+    for (let i = 0; i < revisionRaw.length; i++) {
+      const ch = revisionRaw.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 0x01000193);
+      h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b);
+    }
+    const opaqueDigest = `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
     return {
       connection_id: conn.id,
       display_name: conn.display_name,
-      preview_revision: `demo-rev-${conn.id}-${revisionParts}`,
+      preview_revision: `demo-rev-${conn.id}-${opaqueDigest}`,
       account_count: accounts.length,
       transaction_count,
       balance_count: accounts.length,

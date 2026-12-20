@@ -467,10 +467,23 @@ pub fn map_simplefin_batch(payload: SimpleFinResponse) -> Result<ConnectorSyncBa
             .map(parse_amount_to_cents)
             .transpose()?;
 
+        // H82: Treat blank/whitespace `org.name` as absent so `org.domain` (or fallback) is used.
         let institution_name = acct
             .org
             .as_ref()
-            .and_then(|o| o.name.clone().or_else(|| o.domain.clone()))
+            .and_then(|o| {
+                o.name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        o.domain
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(str::to_string)
+            })
             .unwrap_or_else(|| "SimpleFIN Institution".to_string());
 
         let account_name = if acct.name.trim().is_empty() {

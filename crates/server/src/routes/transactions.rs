@@ -760,21 +760,21 @@ async fn delete_transaction(
         )
         .optional()?
         .flatten();
-    // H76: Record existing sibling transaction IDs on this (account, date, amount) at delete
-    // time so post-delete Undo fallback only reconciles onto rows genuinely inserted by a
-    // bank sync AFTER this deletion (immune to SQLite rowid reuse and clock granularity).
-    let sibling_ids_at_delete: Vec<String> = {
+    let now = Utc::now().to_rfc3339();
+    // H81: Record `deleted_at` and any transaction IDs on this account with `created_at >= deleted_at`
+    // (O(1) same-timestamp tie-break) so post-delete Undo fallback establishes true insertion
+    // provenance independent of mutable date/amount fields and immune to SQLite rowid reuse.
+    let same_ts_ids_at_delete: Vec<String> = {
         let mut stmt = db.conn().prepare(
             "SELECT id FROM transactions
              WHERE account_id = ?1
                AND parent_transaction_id IS NULL
-               AND posted_date = ?2
-               AND amount_cents = ?3
-               AND id != ?4",
+               AND created_at >= ?2
+               AND id != ?3",
         )?;
         let rows = stmt
             .query_map(
-                rusqlite::params![&before.account_id, &before.posted_date, before.amount_cents, &id],
+                rusqlite::params![&before.account_id, &now, &id],
                 |r| r.get::<_, String>(0),
             )?
             .collect::<Result<Vec<_>, _>>()?;
@@ -793,7 +793,8 @@ async fn delete_transaction(
         Some(
             serde_json::json!({
                 "connection_id": acct_conn_id,
-                "sibling_ids_at_delete": sibling_ids_at_delete
+                "deleted_at": now,
+                "same_ts_ids_at_delete": same_ts_ids_at_delete
             })
             .to_string(),
         ),
@@ -1182,9 +1183,12 @@ async fn undo_last_operation(
                     let recorded_conn_id = after_val
                         .as_ref()
                         .and_then(|v| v.get("connection_id").and_then(|c| c.as_str()).map(str::to_string));
-                    let sibling_ids_at_delete: Option<std::collections::HashSet<String>> = after_val
+                    let deleted_at = after_val
                         .as_ref()
-                        .and_then(|v| v.get("sibling_ids_at_delete").and_then(|a| a.as_array()))
+                        .and_then(|v| v.get("deleted_at").and_then(|s| s.as_str()).map(str::to_string));
+                    let same_ts_ids_at_delete: Option<std::collections::HashSet<String>> = after_val
+                        .as_ref()
+                        .and_then(|v| v.get("same_ts_ids_at_delete").and_then(|a| a.as_array()))
                         .map(|arr| {
                             arr.iter()
                                 .filter_map(|x| x.as_str().map(str::to_string))
@@ -1209,12 +1213,13 @@ async fn undo_last_operation(
                     } else {
                         None
                     };
-                    // H75/H76: Only check for cross-feed / rotated-ID reimports when the deleted
-                    // transaction itself was a synced row (`prev.external_id.is_some()` &
+                    // H75/H76/H81: Only check for cross-feed / rotated-ID reimports when the
+                    // deleted transaction itself was a synced row (`prev.external_id.is_some()` &
                     // `recorded_conn_id.is_some()`) AND the candidate is a synced row
-                    // (`external_id IS NOT NULL`) NOT present at delete time (`sibling_ids_at_delete`,
-                    // or `created_at > op_created_at` for legacy op_log entries). This prevents Undo
-                    // from ever collapsing two legitimate pre-existing manual or distinct synced purchases.
+                    // (`external_id IS NOT NULL`) provably INSERTED strictly after `delete_transaction`
+                    // (`created_at >= deleted_at && !same_ts_ids_at_delete.contains(id)`).
+                    // Because `created_at` is immutable across bank edits/modifications, a pre-existing
+                    // distinct bank purchase whose amount/date was later corrected can never be collapsed.
                     let reconcile_target_id = if let Some(id) = reconcile_target_id {
                         Some(id)
                     } else if prev.external_id.is_some() && recorded_conn_id.is_some() {
@@ -1255,9 +1260,12 @@ async fn undo_last_operation(
                         let matching: Vec<String> = cands
                             .into_iter()
                             .filter(|(id, fp, merch, raw, created_at)| {
-                                let is_post_delete = match sibling_ids_at_delete.as_ref() {
-                                    Some(pre_ids) => !pre_ids.contains(id),
-                                    None => created_at.as_str() > op_created_at.as_str(),
+                                let is_post_delete = match (deleted_at.as_deref(), same_ts_ids_at_delete.as_ref()) {
+                                    (Some(del_ts), Some(pre_ids)) => {
+                                        created_at.as_str() >= del_ts && !pre_ids.contains(id)
+                                    }
+                                    (Some(del_ts), None) => created_at.as_str() > del_ts,
+                                    (None, _) => created_at.as_str() > op_created_at.as_str(),
                                 };
                                 is_post_delete
                                     && (*fp == prev.fingerprint

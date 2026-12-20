@@ -1564,7 +1564,7 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
     expect(screen.queryByTestId("vault-load-error")).not.toBeInTheDocument();
   });
 
-  it("M52: Managed Cloud Vault admin does not show Privacy Vault provisioning wizard or run 3s unpaired polling", async () => {
+  it("M52, M55 & M56: Managed Cloud Vault admin shows Managed Cloud copy, hides wizard, and does not run 3s polling", async () => {
     setDemoAdapterMode(false);
     window.location.hash = "#/vault";
     let vaultFetches = 0;
@@ -1606,17 +1606,30 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
       }),
     );
 
-    render(
-      <AppProvider initialRoute="vault">
-        <VaultPage />
-      </AppProvider>,
-    );
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    try {
+      render(
+        <AppProvider initialRoute="vault">
+          <VaultPage />
+        </AppProvider>,
+      );
 
-    await waitFor(() => expect(screen.getByTestId("reset-vault-card")).toBeInTheDocument());
-    expect(screen.queryByText(/Link Your Computer/i)).not.toBeInTheDocument();
-    const callsAfterMount = vaultFetches;
-    // Verify no 3-second polling fires for Managed Cloud Vault
-    await new Promise((r) => setTimeout(r, 150));
-    expect(vaultFetches).toBe(callsAfterMount);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(screen.getByTestId("reset-vault-card")).toBeInTheDocument();
+      expect(screen.getByText(/Managed Cloud Vault/i)).toBeInTheDocument();
+      expect(screen.queryByText(/Download and open Hearth Vault below/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/Link Your Computer/i)).not.toBeInTheDocument();
+      const callsAfterMount = vaultFetches;
+
+      // M56: Advance fake timers well past the 3,000 ms unpaired polling interval
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(vaultFetches).toBe(callsAfterMount);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

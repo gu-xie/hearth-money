@@ -390,5 +390,10 @@ describe("Account rename, joint-account dedup links, connection purge, and Reset
         preview_revision: preview.preview_revision,
       }),
     ).rejects.toThrow(/changed since the purge preview/i);
+
+    // M54: Demo purge preview_revision is an opaque digest and never leaks private names/notes
+    const tellerPreview = await api.getConnectionPurgePreview("conn-teller");
+    expect(tellerPreview.preview_revision).toMatch(/^demo-rev-conn-teller-[0-9a-f]{16}$/);
+    expect(tellerPreview.preview_revision).not.toMatch(/Sam|Private|Secret/i);
   });
 });

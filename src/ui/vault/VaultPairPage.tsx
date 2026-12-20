@@ -681,7 +681,7 @@ export const VaultPage: React.FC = () => {
         >
           <h2 className="card-title">Primary Privacy Vault</h2>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <span className={`badge ${connected ? "badge-local" : ""}`}>
+            <span className={`badge ${connected || isManagedCloudVault ? "badge-local" : ""}`}>
               <Icon name="shield" size={11} />
               {connected
                 ? "Online"
@@ -689,11 +689,13 @@ export const VaultPage: React.FC = () => {
                   ? "Connecting…"
                   : activePrimary
                     ? "Offline"
-                    : !hasAuthoritativeLoad
-                      ? loading
-                        ? "Checking…"
-                        : "Status Unavailable"
-                      : "Not Paired"}
+                    : isManagedCloudVault
+                      ? "Managed Cloud"
+                      : !hasAuthoritativeLoad
+                        ? loading
+                          ? "Checking…"
+                          : "Status Unavailable"
+                        : "Not Paired"}
             </span>
             {activePrimary && !isConnecting && (
               <button
@@ -1050,6 +1052,11 @@ export const VaultPage: React.FC = () => {
             <p style={{ margin: "6px 0 0", fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.55 }}>
               Your vault tunnel is already connected. Refreshing device metadata automatically.
             </p>
+          </div>
+        ) : isManagedCloudVault ? (
+          <div style={{ fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+            Your household uses Managed Cloud Vault — your ledger runs directly in the cloud with no
+            local Privacy Vault device required.
           </div>
         ) : (
           <div style={{ fontSize: 13, color: "var(--text-muted)", lineHeight: 1.6 }}>
