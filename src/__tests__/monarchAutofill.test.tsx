@@ -1,8 +1,11 @@
+import { useEffect, useState } from "react";
 import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { api, ApiError, attachDecisionFailures, setDemoAdapterMode } from "../contracts/api";
 import type {
+  AutoFillAccountEntry,
+  ClearedField,
   DraftStamp,
   ImportHistoryItem,
   ImportProgress,
@@ -138,8 +141,12 @@ const makeWizard = (overrides: Partial<Wizard> = {}): Wizard => ({
     reset: vi.fn(),
   },
   draftOptOut: false,
+  autoFilled: {},
+  setAutoFilled: vi.fn(),
+  clearedFields: {},
+  setClearedFields: vi.fn(),
   continueWithoutDraft: vi.fn(),
-  getLatestState: () => ({ input: baseInput(), reviewed: new Map(), preview: null }),
+  getLatestState: () => ({ input: baseInput(), reviewed: new Map(), preview: null, autoFilled: {}, clearedFields: {} }),
   openDraft: vi.fn(),
   queue: null,
   setQueue: vi.fn(),
@@ -265,25 +272,93 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     expect(onRunComplete.mock.calls[0][0].size).toBe(2);
   });
 
-  function makeLiveEdit(initialInput: MonarchInput, plan: MonarchPreview) {
+  function makeLiveEdit(
+    initialInput: MonarchInput,
+    plan: MonarchPreview,
+    initialAutoFilled: Record<string, AutoFillAccountEntry> = {},
+    initialClearedFields: Record<string, ClearedField[]> = {},
+  ) {
     let liveInput = initialInput;
+    let liveAutoFilled = initialAutoFilled;
+    let liveClearedFields = initialClearedFields;
     const liveReviewed = new Map<string, string>();
     const appliedPatches: Array<Partial<MonarchInput>> = [];
+    const listeners = new Set<() => void>();
+    const notify = () => {
+      for (const listener of listeners) listener();
+    };
+    const setAutoFilled = vi.fn((
+      updater:
+        | Record<string, AutoFillAccountEntry>
+        | ((prev: Record<string, AutoFillAccountEntry>) => Record<string, AutoFillAccountEntry>),
+    ) => {
+      liveAutoFilled = typeof updater === "function" ? updater(liveAutoFilled) : updater;
+      notify();
+    });
+    const setClearedFields = vi.fn((
+      updater:
+        | Record<string, ClearedField[]>
+        | ((prev: Record<string, ClearedField[]>) => Record<string, ClearedField[]>),
+    ) => {
+      liveClearedFields = typeof updater === "function" ? updater(liveClearedFields) : updater;
+      notify();
+    });
+    const getLatestState = () => ({
+      input: liveInput,
+      reviewed: liveReviewed,
+      preview: plan,
+      autoFilled: liveAutoFilled,
+      clearedFields: liveClearedFields,
+    });
     const edit = vi.fn((patchOrUpdater: EditInput) => {
       const patch = typeof patchOrUpdater === "function"
-        ? patchOrUpdater(liveInput, { input: liveInput, reviewed: liveReviewed, preview: plan })
+        ? patchOrUpdater(liveInput, getLatestState())
         : patchOrUpdater;
       if (!patch) return;
       liveInput = { ...liveInput, ...patch };
       appliedPatches.push(patch);
+      notify();
     });
     return {
       edit,
+      setAutoFilled,
+      setClearedFields,
       appliedPatches,
+      subscribe: (fn: () => void) => {
+        listeners.add(fn);
+        return () => { listeners.delete(fn); };
+      },
       getInput: () => liveInput,
+      getAutoFilled: () => liveAutoFilled,
+      getClearedFields: () => liveClearedFields,
       getReviewed: () => liveReviewed,
-      getLatestState: () => ({ input: liveInput, reviewed: liveReviewed, preview: plan }),
+      getLatestState,
     };
+  }
+
+  function LiveAccountStep({
+    live,
+    plan,
+    wizardOverrides,
+  }: {
+    live: ReturnType<typeof makeLiveEdit>;
+    plan: MonarchPreview;
+    wizardOverrides: Partial<Wizard>;
+  }) {
+    const [, setTick] = useState(0);
+    useEffect(() => live.subscribe(() => setTick((t) => t + 1)), [live]);
+    const w = makeWizard({
+      ...wizardOverrides,
+      input: live.getInput(),
+      preview: plan,
+      edit: live.edit,
+      autoFilled: live.getAutoFilled(),
+      setAutoFilled: live.setAutoFilled,
+      clearedFields: live.getClearedFields(),
+      setClearedFields: live.setClearedFields,
+      getLatestState: live.getLatestState,
+    });
+    return <AppProvider><AccountStep w={w} plan={plan} connect={vi.fn()} /></AppProvider>;
   }
 
   function deferred<T>() {
@@ -416,7 +491,15 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
       });
     });
 
-    render(<AppProvider><AccountStep w={w} plan={plan} connect={vi.fn()} /></AppProvider>);
+    render(
+      <LiveAccountStep
+        live={live}
+        plan={plan}
+        wizardOverrides={{
+          options: w.options,
+        }}
+      />,
+    );
     fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
     fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
 
@@ -514,6 +597,7 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
         }],
         categories: [],
         manual_ids: [],
+        saved_imports: true,
       },
     });
 
@@ -784,7 +868,15 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     const pending = deferred<(ReviewAnswer | null)[]>();
     vi.spyOn(api, "reviewMonarch").mockReturnValueOnce(pending.promise);
 
-    render(<AppProvider><AccountStep w={w} plan={plan} connect={vi.fn()} /></AppProvider>);
+    render(
+      <LiveAccountStep
+        live={live}
+        plan={plan}
+        wizardOverrides={{
+          options: w.options,
+        }}
+      />,
+    );
     fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
     fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
 
@@ -1068,8 +1160,7 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     {
       const live = makeLiveEdit(baseInput({ mappings: {} }), plan);
       vi.spyOn(api, "reviewMonarch").mockResolvedValueOnce([{ label: "loan", confidence: 0.96 }]);
-      const w = makeWizard({ preview: plan, edit: live.edit, getLatestState: live.getLatestState, options: makeOpts() });
-      const { unmount } = render(<AppProvider><AccountStep w={w} plan={plan} connect={vi.fn()} /></AppProvider>);
+      const { unmount } = render(<LiveAccountStep live={live} plan={plan} wizardOverrides={{ options: makeOpts() }} />);
       fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
       fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
       await waitFor(() => expect(live.getInput().mappings["Auto Loan"]?.invert_balances).toBe(true));
@@ -1085,8 +1176,7 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     {
       const live = makeLiveEdit(baseInput({ mappings: {} }), plan);
       vi.spyOn(api, "reviewMonarch").mockResolvedValueOnce([{ label: "loan", confidence: 0.96 }]);
-      const w = makeWizard({ preview: plan, edit: live.edit, getLatestState: live.getLatestState, options: makeOpts() });
-      const { unmount } = render(<AppProvider><AccountStep w={w} plan={plan} connect={vi.fn()} /></AppProvider>);
+      const { unmount } = render(<LiveAccountStep live={live} plan={plan} wizardOverrides={{ options: makeOpts() }} />);
       fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
       fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
       await waitFor(() => expect(live.getInput().mappings["Auto Loan"]?.invert_balances).toBe(true));
@@ -1106,8 +1196,7 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
         { label: "loan", confidence: 0.96 },
         { label: "loan", confidence: 0.94 },
       ]);
-      const w = makeWizard({ preview: bulkPlan, edit: live.edit, getLatestState: live.getLatestState, options: makeOpts() });
-      render(<AppProvider><AccountStep w={w} plan={bulkPlan} connect={vi.fn()} /></AppProvider>);
+      render(<LiveAccountStep live={live} plan={bulkPlan} wizardOverrides={{ options: makeOpts() }} />);
       fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
       fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
       await waitFor(() => expect(live.getInput().mappings["Auto Loan"]?.invert_balances).toBe(true));
@@ -1172,7 +1261,15 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
         },
       },
     });
-    render(<AppProvider><AccountStep w={w} plan={plan} connect={vi.fn()} /></AppProvider>);
+    render(
+      <LiveAccountStep
+        live={live}
+        plan={plan}
+        wizardOverrides={{
+          options: w.options,
+        }}
+      />,
+    );
     fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
     fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
     await waitFor(() => expect(live.appliedPatches).toHaveLength(1));
@@ -1354,7 +1451,7 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     const onConfirmReady = vi.fn();
     const { container } = render(
       <BulkAccounts
-        w={makeWizard({ preview: plan })}
+        w={makeWizard({ preview: plan, options: { accounts: [], categories: [], manual_ids: [], saved_imports: true } })}
         plan={plan}
         onEditAccount={vi.fn()}
         onConfirmReady={onConfirmReady}
@@ -1371,5 +1468,565 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     fireEvent.click(screen.getByRole("button", { name: "Confirm 2 visible ready accounts" }));
     expect(onConfirmReady).toHaveBeenCalledTimes(1);
     expect(onConfirmReady.mock.calls[0][0].map((a: MonarchAccount) => a.name)).toEqual(["New Account 10", "New Account 100"]);
+  });
+
+  it("Astra H1: auto-filled loan invert_balances ownership survives Files navigation and draft restore (individual & bulk)", async () => {
+    const csv = "Date,Account,Balance\n2024-06-01,Auto Loan,500.00\n2024-06-01,Manual Neg Debt,300.00";
+    const opts = {
+      accounts: [],
+      categories: [],
+      manual_ids: [],
+      saved_imports: true,
+      decision_review: {
+        revision: "dr-h1-nav",
+        providers: ["Local"],
+        mode: "single" as const,
+        minimum: 0.7,
+        demo: false,
+        structural_clues: true,
+      },
+    };
+    const buildPlan = (input: MonarchInput): MonarchPreview => {
+      const makeRow = (name: string, baseBalance: number) => {
+        const m = input.mappings[name];
+        const inverted = m?.invert_balances ?? false;
+        return makeAccount({
+          name,
+          target: m?.target ?? "new",
+          account_type: m?.account_type ?? "other",
+          asset_kind: m?.asset_kind ?? null,
+          invert_balances: inverted,
+          latest_balance: inverted ? -baseBalance : baseBalance,
+          current_after: inverted ? -baseBalance : baseBalance,
+          balances: 1,
+          to: "2024-06-01",
+          from: "2024-06-01",
+          bulk_ready: true,
+        });
+      };
+      return {
+        revision: "rev-h1-nav",
+        created_categories: [],
+        created_tags: [],
+        files: [{ name: "balances.csv", kind: "balances", count: 2, needs_account: false }],
+        accounts: [makeRow("Auto Loan", 50000), makeRow("Manual Neg Debt", 30000)],
+        categories: {},
+        rows: [],
+        balance_conflicts: [],
+        warnings: [],
+        blockers: [],
+        summary: emptySummary,
+      };
+    };
+
+    const previewSpy = vi.spyOn(api, "previewMonarch").mockImplementation(async (inp) => buildPlan(inp));
+    vi.spyOn(api, "getMonarchOptions").mockResolvedValue(opts);
+    vi.spyOn(api, "getSyncSettings").mockRejectedValue(new Error("none"));
+    vi.spyOn(api, "getAiStatus").mockRejectedValue(new Error("none"));
+    vi.spyOn(api, "getConnections").mockResolvedValue([]);
+    let lastSavedProgress: ImportProgress | undefined;
+    let lastSavedInput: MonarchInput | undefined;
+    const saveDraftSpy = vi.spyOn(api, "saveMonarchDraft").mockImplementation(async (inp, progress) => {
+      lastSavedInput = inp;
+      lastSavedProgress = progress;
+      return { id: "draft-h1", version: 1, source_token: "tok-h1" };
+    });
+    vi.spyOn(api, "reviewMonarch").mockResolvedValueOnce([
+      { label: "loan", confidence: 0.95 },
+      { label: "loan", confidence: 0.95 },
+    ]);
+
+    function NavHarness({ initialFiles }: { initialFiles: File[] }) {
+      const w = useMonarch({ sample: false, initialFiles, onSaving: () => {}, onSelection: () => {} });
+      return (
+        <>
+          <button type="button" onClick={() => w.setStep("files")}>Go Files</button>
+          <button type="button" onClick={() => w.setStep("accounts")}>Go Accounts</button>
+          <div data-testid="step">{w.step}</div>
+          <div data-testid="loan-invert">{String(w.input.mappings["Auto Loan"]?.invert_balances)}</div>
+          <div data-testid="loan-balance">{String(w.preview?.accounts.find((a) => a.name === "Auto Loan")?.latest_balance)}</div>
+          <div data-testid="manual-invert">{String(w.input.mappings["Manual Neg Debt"]?.invert_balances)}</div>
+          {w.step === "accounts" && w.preview && <AccountStep w={w} plan={w.preview} connect={vi.fn()} />}
+        </>
+      );
+    }
+
+    // (a) Navigate Accounts -> Files -> Accounts, then change Loan -> Savings (individual & bulk)
+    const { unmount } = render(<AppProvider><NavHarness initialFiles={[file(csv)]} /></AppProvider>);
+    await waitFor(() => expect(screen.getByTestId("step")).toHaveTextContent("accounts"));
+    fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
+    await waitFor(() => expect(screen.getByTestId("loan-invert")).toHaveTextContent("true"));
+    await waitFor(() => expect(screen.getByTestId("loan-balance")).toHaveTextContent("-50000"));
+
+    // Navigate away (unmounts AccountStep) and back.
+    fireEvent.click(screen.getByRole("button", { name: "Go Files" }));
+    await waitFor(() => expect(screen.getByTestId("step")).toHaveTextContent("files"));
+    fireEvent.click(screen.getByRole("button", { name: "Go Accounts" }));
+    await waitFor(() => expect(screen.getByTestId("step")).toHaveTextContent("accounts"));
+    expect(screen.getByRole("button", { name: "Undo auto-fill" })).toBeVisible();
+
+    // Individual Loan -> Savings clears auto-owned invert_balances and keeps positive balance.
+    fireEvent.change(screen.getByLabelText("Type for Auto Loan"), { target: { value: "savings" } });
+    await waitFor(() => expect(screen.getByTestId("loan-invert")).toHaveTextContent("undefined"));
+    await waitFor(() => expect(screen.getByTestId("loan-balance")).toHaveTextContent("50000"));
+
+    // Bulk Loan -> Savings on second account also clears auto-owned invert_balances after remount.
+    await waitFor(() => expect(screen.getByRole("button", { name: /Review in bulk/i })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: /Review in bulk/i }));
+    fireEvent.change(screen.getByLabelText("Type for Manual Neg Debt (bulk)"), { target: { value: "savings" } });
+    await waitFor(() => expect(screen.getByTestId("manual-invert")).toHaveTextContent("undefined"));
+    unmount();
+
+    // (b) Save & reopen draft: auto-filled loan clears invert_balances on Loan->Savings,
+    // while explicit manual invert_balances: true is preserved.
+    saveDraftSpy.mockClear();
+    expect(lastSavedInput).toBeDefined();
+    expect(lastSavedProgress).toBeDefined();
+    const reopenedDraft = {
+      draft: { id: "draft-h1-reopen", version: 2, source_token: "tok-h1-2" },
+      completed: false,
+      input: baseInput({
+        files: [{ name: "balances.csv", content: csv }],
+        mappings: {
+          "Auto Loan": { target: "new", account_type: "loan", asset_kind: null, invert_balances: true },
+          "Manual Neg Debt": { target: "new", account_type: "loan", asset_kind: null, invert_balances: true },
+        },
+      }),
+      progress: {
+        step: "accounts" as const,
+        reviewed: {},
+        automatic: [],
+        remaining: 0,
+        revision: "rev-h1-nav",
+        account: null,
+        queue: null,
+        // Simulate Rust omitting None fields (invert_balances.before omitted)
+        auto_filled: {
+          "Auto Loan": {
+            badge: { confidence: 0.95, typeLabel: "Loan", inverted: true },
+            fields: {
+              type: {},
+              invert_balances: {},
+            },
+            created_mapping: true,
+          },
+        },
+      },
+    };
+    const { result: hookResult } = renderHook(
+      () => useMonarch({ sample: false, initialFiles: null, onSaving: () => {}, onSelection: () => {} }),
+      { wrapper: ({ children }) => <AppProvider>{children}</AppProvider> },
+    );
+    await waitFor(() => expect(hookResult.current.options.saved_imports).toBe(true));
+    act(() => {
+      hookResult.current.openDraft(reopenedDraft, opts);
+    });
+    await waitFor(() => expect(hookResult.current.step).toBe("accounts"));
+    expect(hookResult.current.autoFilled["Auto Loan"]?.fields.invert_balances).toBeDefined();
+
+    render(
+      <AppProvider>
+        <AccountStep w={hookResult.current} plan={hookResult.current.preview!} connect={vi.fn()} />
+      </AppProvider>,
+    );
+    fireEvent.change(screen.getByLabelText("Type for Auto Loan"), { target: { value: "savings" } });
+    await waitFor(() => expect(hookResult.current.input.mappings["Auto Loan"]?.invert_balances).toBeUndefined());
+    await waitFor(() => expect(hookResult.current.preview?.accounts.find((a) => a.name === "Auto Loan")?.latest_balance).toBe(50000));
+
+    // Manual invert_balances: true is NOT owned by autoFilled and MUST stay true on Loan -> Savings.
+    const bulkBtn = screen.getByRole("button", { name: /Review in bulk/i });
+    await waitFor(() => expect(bulkBtn).toBeEnabled());
+    fireEvent.click(bulkBtn);
+    fireEvent.change(screen.getByLabelText("Type for Manual Neg Debt (bulk)"), { target: { value: "savings" } });
+    await waitFor(() => expect(hookResult.current.input.mappings["Manual Neg Debt"]?.account_type).toBe("savings"));
+    expect(hookResult.current.input.mappings["Manual Neg Debt"]?.invert_balances).toBe(true);
+    expect(previewSpy).toHaveBeenCalled();
+  });
+
+  it("Astra H2: stopped and circuit-broken runs do not leak partial answers into cache on retry", async () => {
+    const accounts = Array.from({ length: 10 }, (_, i) => makeAccount({ name: `Loan ${i + 1}`, account_type: "other", latest_balance: 50000 }));
+    const plan: MonarchPreview = {
+      revision: "rev-h2-cache",
+      created_categories: [],
+      created_tags: [],
+      files: [],
+      accounts,
+      categories: {},
+      rows: [],
+      balance_conflicts: [],
+      warnings: [],
+      blockers: [],
+      summary: emptySummary,
+    };
+    const makeOpts = (rev: string) => ({
+      accounts: [],
+      categories: [],
+      manual_ids: [],
+      decision_review: {
+        revision: rev,
+        providers: ["Local"],
+        mode: "single" as const,
+        minimum: 0.7,
+        demo: false,
+        structural_clues: true,
+      },
+    });
+    const loanBatch: ReviewAnswer[] = Array.from({ length: 8 }, () => ({ label: "loan", confidence: 0.95 }));
+
+    // (1) Stop during batch 2 -> Retry returning only nulls must ask ALL 10 (8, 2) and apply 0 mappings.
+    {
+      const batch2 = deferred<(ReviewAnswer | null)[]>();
+      const callSizes: number[] = [];
+      vi.spyOn(api, "reviewMonarch").mockImplementation(async (_rev, qs) => {
+        callSizes.push(qs.length);
+        if (callSizes.length === 1) return loanBatch;
+        if (callSizes.length === 2) return batch2.promise;
+        return qs.map(() => null);
+      });
+      const live = makeLiveEdit(baseInput({ mappings: {} }), plan);
+      const { unmount } = render(<LiveAccountStep live={live} plan={plan} wizardOverrides={{ options: makeOpts("rev-stop-retry") }} />);
+
+      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill 10 questions/i }));
+      await waitFor(() => expect(callSizes).toEqual([8, 2]));
+      fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+      await act(async () => {
+        batch2.resolve(Array.from({ length: 2 }, () => ({ label: "loan", confidence: 0.95 })));
+      });
+      expect(live.getInput().mappings).toEqual({});
+
+      // Retry: server now returns only nulls -> must re-ask all 10 (8, 2) and apply 0 mappings!
+      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill 10 questions/i }));
+      await waitFor(() => expect(callSizes).toEqual([8, 2, 8, 2]));
+      await waitFor(() => expect(screen.getByText(/Suggestions were unavailable/)).toBeVisible());
+      expect(live.getInput().mappings).toEqual({});
+      unmount();
+    }
+
+    // (2) Circuit-breaker after batch 1 succeeds and batches 2 & 3 fail -> Retry returning only nulls asks ALL 20 and applies 0 mappings.
+    {
+      const twentyAccounts = Array.from({ length: 20 }, (_, i) => makeAccount({ name: `CB ${i + 1}`, account_type: "other", latest_balance: 50000 }));
+      const cbPlan: MonarchPreview = { ...plan, accounts: twentyAccounts };
+      const callSizes: number[] = [];
+      vi.spyOn(api, "reviewMonarch").mockImplementation(async (_rev, qs) => {
+        callSizes.push(qs.length);
+        if (callSizes.length === 1) return loanBatch;
+        if (callSizes.length === 2 || callSizes.length === 3) {
+          return attachDecisionFailures(qs.map(() => null), qs.length);
+        }
+        return qs.map(() => null);
+      });
+      const live = makeLiveEdit(baseInput({ mappings: {} }), cbPlan);
+      render(<LiveAccountStep live={live} plan={cbPlan} wizardOverrides={{ options: makeOpts("rev-cb-retry") }} />);
+
+      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill 20 questions/i }));
+      await waitFor(() => expect(screen.getByText(/The Decision provider isn't responding/)).toBeVisible());
+      expect(callSizes).toEqual([8, 8, 4]);
+      expect(live.getInput().mappings).toEqual({});
+
+      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill 20 questions/i }));
+      await waitFor(() => expect(callSizes).toEqual([8, 8, 4, 8, 8, 4]));
+      await waitFor(() => expect(screen.getByText(/Suggestions were unavailable/)).toBeVisible());
+      expect(live.getInput().mappings).toEqual({});
+    }
+  });
+
+  it("Astra M1: Undo auto-fill preserves explicit { target: 'new' } mappings and only deletes auto-created mappings", async () => {
+    const ambiguous = makeAccount({
+      name: "Ambiguous Loan",
+      target: "new",
+      suggested_id: "bank-1",
+      reason: "ambiguous",
+      account_type: "other",
+      latest_balance: 50000,
+      balances: 2,
+    });
+    const plan: MonarchPreview = {
+      revision: "rev-m1-undo",
+      created_categories: [],
+      created_tags: [],
+      files: [],
+      accounts: [ambiguous],
+      categories: {},
+      rows: [],
+      balance_conflicts: [],
+      warnings: [],
+      blockers: [],
+      summary: emptySummary,
+    };
+    const live = makeLiveEdit(
+      baseInput({ mappings: { "Ambiguous Loan": { target: "new" } } }),
+      plan,
+    );
+    vi.spyOn(api, "reviewMonarch").mockResolvedValueOnce([{ label: "loan", confidence: 0.96 }]);
+
+    render(
+      <LiveAccountStep
+        live={live}
+        plan={plan}
+        wizardOverrides={{
+          options: {
+            accounts: [],
+            categories: [],
+            manual_ids: [],
+            decision_review: {
+              revision: "dr-m1-undo",
+              providers: ["Local"],
+              mode: "single",
+              minimum: 0.7,
+              demo: false,
+              structural_clues: true,
+            },
+          },
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
+    await waitFor(() => expect(live.getInput().mappings["Ambiguous Loan"]?.account_type).toBe("loan"));
+    expect(live.getAutoFilled()["Ambiguous Loan"]?.created_mapping).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Undo auto-fill" }));
+    expect(live.getInput().mappings["Ambiguous Loan"]).toEqual({ target: "new" });
+    expect(Object.hasOwn(live.getInput().mappings, "Ambiguous Loan")).toBe(true);
+  });
+
+  it("Astra M2: auto-fills untouched null fields from restored drafts while preserving explicit clears", async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const closedLoan = makeAccount({
+      name: "Closed Loan",
+      account_type: "other",
+      latest_balance: 75000,
+      balances: 4,
+      to: "2024-02-01",
+      metadata: {
+        institution: "Bank",
+        kind: "loan",
+        subtype: null,
+        status: "closed",
+        closed_on: "2024-02-15",
+        suggested_closed_on: today >= "2024-02-15" ? "2024-02-15" : null,
+        closed_label: true,
+        ended_early: false,
+      },
+    });
+    const plan: MonarchPreview = {
+      revision: "rev-m2",
+      created_categories: [],
+      created_tags: [],
+      files: [],
+      accounts: [closedLoan],
+      categories: {},
+      rows: [],
+      balance_conflicts: [],
+      warnings: [],
+      blockers: [],
+      summary: emptySummary,
+    };
+    const makeOpts = () => ({
+      accounts: [],
+      categories: [],
+      manual_ids: [],
+      decision_review: {
+        revision: "dr-m2",
+        providers: ["Local"],
+        mode: "single" as const,
+        minimum: 0.7,
+        demo: false,
+        structural_clues: true,
+      },
+    });
+
+    // (1) Server-shaped draft with explicit JSON nulls still auto-fills invert_balances & closed_on, preserving visibility.
+    {
+      const live = makeLiveEdit(
+        baseInput({
+          mappings: {
+            "Closed Loan": {
+              target: "new",
+              visibility: "private",
+              invert_balances: null as unknown as boolean,
+              closed_on: null,
+            },
+          },
+        }),
+        plan,
+      );
+      vi.spyOn(api, "reviewMonarch").mockResolvedValueOnce([{ label: "loan", confidence: 0.94 }]);
+      const { unmount } = render(<LiveAccountStep live={live} plan={plan} wizardOverrides={{ options: makeOpts() }} />);
+      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
+      await waitFor(() => expect(live.getInput().mappings["Closed Loan"]).toMatchObject({
+        target: "new",
+        visibility: "private",
+        account_type: "loan",
+        invert_balances: true,
+        closed_on: "2024-02-15",
+      }));
+      unmount();
+    }
+
+    // (2) Explicitly cleared closed_on (tracked in clearedFields) and explicit invert_balances: false are preserved.
+    {
+      const live = makeLiveEdit(
+        baseInput({
+          mappings: {
+            "Closed Loan": {
+              target: "new",
+              visibility: "private",
+              invert_balances: false,
+              closed_on: null,
+            },
+          },
+        }),
+        plan,
+        {},
+        { "Closed Loan": ["closed_on"] },
+      );
+      vi.spyOn(api, "reviewMonarch").mockResolvedValueOnce([{ label: "loan", confidence: 0.94 }]);
+      render(<LiveAccountStep live={live} plan={plan} wizardOverrides={{ options: makeOpts() }} />);
+      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
+      await waitFor(() => expect(live.getInput().mappings["Closed Loan"]?.account_type).toBe("loan"));
+      expect(live.getInput().mappings["Closed Loan"]?.invert_balances).toBe(false);
+      expect(live.getInput().mappings["Closed Loan"]?.closed_on).toBeNull();
+    }
+  });
+
+  it("Astra M3: closing-date shortcut button requires server-authorized suggested_closed_on", () => {
+    const combined = makeAccount({
+      name: "Combined Closed",
+      target: "new",
+      account_type: "checking",
+      balances: 5,
+      to: "2024-06-01",
+      metadata: {
+        institution: "Bank",
+        kind: "checking",
+        subtype: null,
+        status: "closed",
+        closed_on: "2024-01-15",
+        suggested_closed_on: null,
+        closed_label: true,
+        ended_early: false,
+      },
+    });
+    const plan: MonarchPreview = {
+      revision: "rev-m3-btn",
+      created_categories: [],
+      created_tags: [],
+      files: [],
+      accounts: [combined],
+      categories: {},
+      rows: [],
+      balance_conflicts: [],
+      warnings: [],
+      blockers: [],
+      summary: emptySummary,
+    };
+    const live = makeLiveEdit(baseInput({ mappings: {} }), plan);
+    render(<LiveAccountStep live={live} plan={plan} wizardOverrides={{}} />);
+    expect(screen.getByText(/Marked closed in the export/)).toBeVisible();
+    expect(screen.getByText(/2024-01-15/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Use 2024-01-15/i })).not.toBeInTheDocument();
+    expect(live.getInput().mappings["Combined Closed"]?.closed_on).toBeUndefined();
+  });
+
+  it("Astra M5: filterQuery round-trips escaped quotes/backslashes and demoApi matches tags exactly", async () => {
+    for (const raw of [
+      'tag:"batch \\"alpha\\" 2026"',
+      'tag:"path\\\\name"',
+      '-tag:"batch \\"alpha\\" 2026"',
+    ]) {
+      const parsed = parseLedgerFilterQuery(raw);
+      const serialized = serializeLedgerFilterState(parsed);
+      expect(parseLedgerFilterQuery(serialized)).toEqual(parsed);
+      expect(serialized).toBe(raw);
+    }
+
+    const tags = await demoApi.getTags();
+    const tag1 = tags.find((t) => t.name === "batch-1") ?? await demoApi.createTag("batch-1", "#111111");
+    const tag10 = tags.find((t) => t.name === "batch-10") ?? await demoApi.createTag("batch-10", "#222222");
+    const accts = await demoApi.getAccounts();
+    const acct = accts[0];
+    const tx1 = await demoApi.createTransaction({
+      account_id: acct.id,
+      posted_date: "2026-01-05",
+      amount_cents: -1000,
+      merchant_name: "Exact Tag One",
+      raw_name: "Exact Tag One",
+      category_id: null,
+      notes: "",
+      is_reviewed: true,
+      tag_ids: [tag1.id],
+    });
+    const tx10 = await demoApi.createTransaction({
+      account_id: acct.id,
+      posted_date: "2026-01-06",
+      amount_cents: -2000,
+      merchant_name: "Exact Tag Ten",
+      raw_name: "Exact Tag Ten",
+      category_id: null,
+      notes: "",
+      is_reviewed: true,
+      tag_ids: [tag10.id],
+    });
+    const matched = await demoApi.getTransactions({ q: "tag:batch-1" });
+    expect(matched.some((t) => t.id === tx1.id)).toBe(true);
+    expect(matched.some((t) => t.id === tx10.id)).toBe(false);
+  });
+
+  it("Astra L2: BulkAccounts discloses multi-page confirm scope and conditional autosave copy", () => {
+    const accounts = Array.from({ length: 30 }, (_, i) => makeAccount({
+      name: `Ready ${i + 1}`,
+      target: "new",
+      bulk_ready: true,
+    }));
+    const plan: MonarchPreview = {
+      revision: "rev-l2-pages",
+      created_categories: [],
+      created_tags: [],
+      files: [],
+      accounts,
+      categories: {},
+      rows: [],
+      balance_conflicts: [],
+      warnings: [],
+      blockers: [],
+      summary: emptySummary,
+    };
+    const onConfirmReady = vi.fn();
+    const { container, rerender } = render(
+      <BulkAccounts
+        w={makeWizard({ preview: plan, draftOptOut: true, options: { accounts: [], categories: [], manual_ids: [], saved_imports: true } })}
+        plan={plan}
+        onEditAccount={vi.fn()}
+        onConfirmReady={onConfirmReady}
+        close={vi.fn()}
+      />,
+    );
+    expect(container.querySelectorAll(".bulk-account-row")).toHaveLength(25);
+    expect(screen.queryByText(/Edits save automatically to your draft\./)).not.toBeInTheDocument();
+    expect(screen.getByText(/Draft saving is off — edits stay in this session until you import\./)).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Confirm all 30 matching ready accounts across 2 pages" }));
+    expect(onConfirmReady).toHaveBeenCalledTimes(1);
+    expect(onConfirmReady.mock.calls[0][0].map((a: MonarchAccount) => a.name)).toEqual(accounts.map((a) => a.name));
+
+    rerender(
+      <BulkAccounts
+        w={makeWizard({ preview: plan, previewOnly: true, options: { accounts: [], categories: [], manual_ids: [], saved_imports: true } })}
+        plan={plan}
+        onEditAccount={vi.fn()}
+        onConfirmReady={onConfirmReady}
+        close={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText(/Edits save automatically to your draft\./)).not.toBeInTheDocument();
+    expect(screen.getByText(/Preview only — edits won’t be saved to a draft\./)).toBeVisible();
   });
 });

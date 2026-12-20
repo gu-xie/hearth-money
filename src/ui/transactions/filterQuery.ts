@@ -103,8 +103,13 @@ export function shiftLocalDays(days: number, now = new Date()): string {
 }
 
 function quoteFilterValue(raw: string): string {
-  const cleaned = raw.replace(/"/g, "").trim();
-  return /\s/.test(cleaned) ? `"${cleaned}"` : cleaned;
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (/[\s"\\]/.test(trimmed)) {
+    const escaped = trimmed.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    return `"${escaped}"`;
+  }
+  return trimmed;
 }
 
 function pushUniqueCI(arr: string[], value: string): void {

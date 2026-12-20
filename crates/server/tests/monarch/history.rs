@@ -2772,3 +2772,368 @@ async fn astra_m7_decision_failures_header_distinguishes_abstentions_from_errors
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn astra_h3_street_address_redaction_beats_vehicle_and_covers_all_fields() {
+    use axum::{routing::post, Json};
+    use hearth_core::config::{DecisionEndpointConfig, DecisionRouterMode};
+    use std::sync::{Arc, Mutex};
+
+    let (state, app) = fixture();
+    let wire = Arc::new(Mutex::new(Vec::new()));
+    let requests = wire.clone();
+    let service = Router::new().route(
+        "/decide",
+        post(move |Json(body): Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                let label = if body["task"] == "monarch_account_status" {
+                    "closed"
+                } else if body["context"]["product"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("lexus"))
+                {
+                    "vehicle"
+                } else {
+                    "real_estate"
+                };
+                requests.lock().unwrap().push(body);
+                Json(json!({"label": label, "confidence": 0.96}))
+            }
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/decide", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(socket, service).await.unwrap();
+    });
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.privacy.local_only_mode = true;
+        cfg.ai.decision.mode = DecisionRouterMode::JevCompatible;
+        cfg.ai.decision.primary = Some(DecisionEndpointConfig {
+            provider_id: "local".into(),
+            kind: DecisionRouterMode::JevCompatible,
+            endpoint,
+            model: "fixture".into(),
+            secret_key_name: None,
+        });
+    }
+    let disclosure =
+        call(&app, "import/monarch", None, StatusCode::OK).await["decision_review"].clone();
+
+    let address_cases = [
+        ("2024 Lincoln Avenue", "", "", true),
+        ("2020 Ford Road", "", "", true),
+        ("Home - 123 Main Street", "Main Street Trust", "Maple Street", false),
+        ("123A Maple Street", "", "", false),
+        ("Rental Unit", "2024 Lincoln Avenue", "123A Maple Street", false),
+    ];
+
+    for (name, institution, subtype, starts_with_year) in address_cases {
+        let answers = call(
+            &app,
+            "import/monarch/decisions",
+            Some(json!({
+                "consent": disclosure["revision"],
+                "questions": [
+                    {
+                        "kind": "account",
+                        "name": name,
+                        "institution": institution,
+                        "declared_type": "",
+                        "subtype": subtype,
+                        "balance": "positive",
+                        "has_transactions": false,
+                        "has_balances": true,
+                        "starts_with_year": starts_with_year,
+                        "starts_with_number": false
+                    },
+                    {
+                        "kind": "closure",
+                        "name": name,
+                        "closed_label": true,
+                        "ended_early": false,
+                        "zero": true
+                    }
+                ]
+            })),
+            StatusCode::OK,
+        )
+        .await;
+        if name != "Rental Unit" {
+            assert_eq!(answers[0]["label"], "real_estate", "{name}: {answers}");
+            assert_eq!(answers[1]["label"], "closed", "{name}: {answers}");
+        }
+    }
+
+    // Genuine vehicle without a street suffix keeps its vehicle text and classifies as vehicle.
+    let vehicle_res = call(
+        &app,
+        "import/monarch/decisions",
+        Some(json!({
+            "consent": disclosure["revision"],
+            "questions": [{
+                "kind": "account",
+                "name": "2024 Lexus GX Luxury",
+                "institution": "",
+                "declared_type": "",
+                "subtype": "",
+                "balance": "positive",
+                "has_transactions": false,
+                "has_balances": true,
+                "starts_with_year": true,
+                "starts_with_number": true
+            }]
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(vehicle_res[0]["label"], "vehicle", "{vehicle_res}");
+    server.abort();
+
+    let bodies = wire.lock().unwrap();
+    let (vehicle_reqs, address_reqs): (Vec<&Value>, Vec<&Value>) = bodies
+        .iter()
+        .partition(|b| b["context"]["product"].as_str() == Some("lexus gx luxury"));
+    assert_eq!(vehicle_reqs.len(), 1, "{bodies:?}");
+    assert_eq!(vehicle_reqs[0]["context"]["starts_with_year"], true);
+    assert_eq!(vehicle_reqs[0]["context"]["has_street_suffix"], false);
+    assert!(!address_reqs.is_empty());
+
+    let forbidden = [
+        "lincoln", "avenue", "ford", "road", "main", "maple", "123", "123a", "2024", "2020",
+    ];
+    for body in address_reqs {
+        let prompt_lc = body["prompt"].as_str().unwrap().to_lowercase();
+        let ctx_lc = body["context"].to_string().to_lowercase();
+        for word in forbidden {
+            assert!(!prompt_lc.contains(word), "leaked {word} in prompt: {prompt_lc}");
+            assert!(!ctx_lc.contains(word), "leaked {word} in ctx: {ctx_lc}");
+        }
+        // Check all dynamic string values (including for "street" without hitting schema key names).
+        for field in ["product", "institution", "type", "subtype"] {
+            if let Some(val) = body["context"][field].as_str() {
+                assert!(
+                    !val.to_lowercase().contains("street"),
+                    "leaked street in context.{field}: {val}"
+                );
+            }
+        }
+        if body["context"]["product"] != "rental unit" {
+            assert_eq!(body["context"]["product"], "", "{body}");
+            assert_eq!(body["context"]["starts_with_street_number"], true, "{body}");
+            assert_eq!(body["context"]["has_street_suffix"], true, "{body}");
+            if body["task"] == "monarch_account_type" {
+                assert_eq!(body["context"]["starts_with_year"], false, "{body}");
+            }
+        } else if body["task"] == "monarch_account_type" {
+            assert_eq!(body["context"]["institution"], "", "{body}");
+            assert_eq!(body["context"]["subtype"], "", "{body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn astra_m2_mapping_omits_nulls_and_progress_persists_auto_fill_ownership() {
+    let (_state, app) = fixture();
+    let input = json!({
+        "files": [csv("Date,Account,Balance\n2025-01-01,Private Acct,500")],
+        "mappings": {
+            "Private Acct": {"target": "new", "visibility": "private"}
+        }
+    });
+    let progress = json!({
+        "step": "accounts",
+        "reviewed": {},
+        "automatic": [],
+        "remaining": 0,
+        "accounts_reviewed": 1,
+        "accounts_total": 1,
+        "auto_filled": {
+            "Private Acct": {
+                "badge": {
+                    "confidence": 0.96,
+                    "typeLabel": "Savings",
+                    "inverted": true,
+                    "closedOn": "2024-09-01"
+                },
+                "fields": {
+                    "type": { "beforeType": "checking" },
+                    "invert_balances": { "before": false },
+                    "closed_on": {}
+                },
+                "created_mapping": true
+            }
+        },
+        "cleared_fields": {
+            "Private Acct": ["invert_balances", "closed_on"]
+        },
+        "revision": "rev-1",
+        "account": "Private Acct",
+        "queue": null
+    });
+    let saved = call(
+        &app,
+        HISTORY,
+        Some(json!({"input": input, "progress": progress})),
+        StatusCode::OK,
+    )
+    .await;
+    let opened = call(
+        &app,
+        &format!("{HISTORY}/{}", saved["id"].as_str().unwrap()),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let mapping = opened["input"]["mappings"]["Private Acct"]
+        .as_object()
+        .expect("mapping object");
+    assert_eq!(mapping["target"], "new");
+    assert_eq!(mapping["visibility"], "private");
+    for omitted in [
+        "invert_balances",
+        "closed_on",
+        "account_type",
+        "asset_kind",
+        "before",
+    ] {
+        assert!(!mapping.contains_key(omitted), "expected {omitted} omitted: {mapping:?}");
+    }
+    assert_eq!(opened["progress"]["auto_filled"], progress["auto_filled"]);
+    assert_eq!(
+        opened["progress"]["cleared_fields"],
+        progress["cleared_fields"]
+    );
+}
+
+#[tokio::test]
+async fn astra_m4_shared_source_identity_conflict_blocks_both_accounts() {
+    let (_state, app) = fixture();
+    let input = json!({
+        "files": [csv(
+            "Date,Account,Account ID,Balance\n\
+             2025-01-01,Old Name,mon-dup-1,100\n\
+             2025-02-01,New Name,mon-dup-1,200"
+        )],
+        "mappings": {
+            "Old Name": {"target": "acct-checking"},
+            "New Name": {"target": "new"}
+        }
+    });
+    let plan = preview(&app, &input).await;
+    assert!(!plan["blockers"].as_array().unwrap().is_empty(), "{plan}");
+    for name in ["Old Name", "New Name"] {
+        let acct = plan["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert_eq!(acct["bulk_ready"], false, "{acct}");
+        assert!(
+            !acct["issues"].as_array().unwrap().is_empty(),
+            "expected non-empty issues for {name}: {acct}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn astra_m6_session_tag_id_tracks_exact_assignment_without_name_fallback() {
+    // Case 1: Hidden-only matched replay + new balance date + existing same-name tag on unrelated tx.
+    {
+        let (state, app) = fixture();
+        state
+            .lock_db()
+            .unwrap()
+            .conn()
+            .execute_batch(
+                "UPDATE transactions SET is_hidden = 1 WHERE id = 'original';
+                 INSERT INTO tags (id, name) VALUES ('tag-unrelated', 'monarch-dup');
+                 INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, raw_name, merchant_name, created_at, updated_at)
+                 VALUES ('tx-unrelated', 'acct-checking', 'fp-unrel', '2025-03-05', -999, 'Other', 'Other', '2025-03-05', '2025-03-05');
+                 INSERT INTO transaction_tags (transaction_id, tag_id) VALUES ('tx-unrelated', 'tag-unrelated');",
+            )
+            .unwrap();
+        let input = json!({
+            "files": [
+                csv("Date,Account,Merchant,Amount,ID\n2025-03-01,Spending,Beans,-2.25,hid-1"),
+                csv("Date,Account,Balance\n2025-03-10,Spending,450")
+            ],
+            "mappings": {"Spending": {"target": "acct-checking"}},
+            "resolutions": {"0": {"action": "match", "match_id": "original"}},
+            "session_tag": "monarch-dup"
+        });
+        let p = preview(&app, &input).await;
+        // Force match_revision if required by planner.
+        let mut input = input;
+        if p["summary"]["needs_review"] == 1 {
+            let m = &p["rows"][0]["matched"];
+            input["resolutions"]["0"]["match_revision"] = m["revision"].clone();
+        }
+        let p = preview(&app, &input).await;
+        assert_eq!(p["summary"]["needs_review"], 0, "{p}");
+        assert_eq!(p["summary"]["matched_rows"], 1, "{p}");
+        assert_eq!(p["summary"]["balance_new"], 1, "{p}");
+        let receipt = commit(&app, &input, &p, StatusCode::OK).await;
+        assert!(receipt.get("session_tag_id").is_none(), "{receipt}");
+        assert!(receipt.get("session_tag").is_none(), "{receipt}");
+        assert_eq!(
+            count(
+                &state,
+                "SELECT count(*) FROM transaction_tags WHERE transaction_id = 'original' AND tag_id = 'tag-unrelated'"
+            ),
+            0
+        );
+    }
+
+    // Case 2: Mixed visible + hidden matched transactions.
+    {
+        let (state, app) = fixture();
+        state
+            .lock_db()
+            .unwrap()
+            .conn()
+            .execute_batch(
+                "INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, raw_name, merchant_name, is_hidden, created_at, updated_at)
+                 VALUES ('tx-hidden', 'acct-checking', 'fp-hid', '2025-03-02', -300, 'Hidden', 'Hidden', 1, '2025-03-02', '2025-03-02');",
+            )
+            .unwrap();
+        let input = json!({
+            "files": [csv(
+                "Date,Account,Merchant,Amount,ID\n\
+                 2025-03-01,Spending,Beans,-2.25,vis-1\n\
+                 2025-03-02,Spending,Hidden,-3.00,hid-2"
+            )],
+            "mappings": {"Spending": {"target": "acct-checking"}},
+            "session_tag": "monarch-mixed"
+        });
+        let p = preview(&app, &input).await;
+        assert_eq!(p["summary"]["matched_rows"], 2, "{p}");
+        let receipt = commit(&app, &input, &p, StatusCode::OK).await;
+        assert_eq!(receipt["session_tag"], "monarch-mixed", "{receipt}");
+        let tag_id = receipt["session_tag_id"]
+            .as_str()
+            .expect("exact session_tag_id")
+            .to_string();
+        assert_eq!(
+            count(
+                &state,
+                &format!(
+                    "SELECT count(*) FROM transaction_tags WHERE transaction_id = 'original' AND tag_id = '{tag_id}'"
+                )
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &state,
+                &format!(
+                    "SELECT count(*) FROM transaction_tags WHERE transaction_id = 'tx-hidden' AND tag_id = '{tag_id}'"
+                )
+            ),
+            0
+        );
+    }
+}

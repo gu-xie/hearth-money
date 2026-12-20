@@ -26,7 +26,12 @@ async function evidence(cdp, name = "monarch-import") {
   const recording = (async () => {
     while (record && !stopped) {
       const start = Date.now();
-      await capture(path.join(frames, String(count++).padStart(5, "0") + ".jpg"), true);
+      try {
+        await capture(path.join(frames, String(count).padStart(5, "0") + ".jpg"), true);
+        count++;
+      } catch {
+        // Ignore transient target detach during page reloads while recording frames.
+      }
       await delay(Math.max(0, 125 - (Date.now() - start)));
     }
   })();

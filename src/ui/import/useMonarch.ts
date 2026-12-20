@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError } from "../../contracts/api";
 import type { MonarchAccount, MonarchFile, MonarchInput, MonarchOptions, MonarchPreview, MonarchReceipt } from "../../contracts/monarch";
-import type { ImportProgress, MonarchStep, ReviewQueue, SavedImport } from "../../contracts/monarch";
+import type { AutoFillAccountEntry, ClearedField, ImportProgress, MonarchStep, ReviewQueue, SavedImport } from "../../contracts/monarch";
 import { useImportDraft } from "./useImportDraft";
 import { proposedInput, reviewKey } from "./accountReview";
 import type { Connection, SyncSettings } from "../../contracts/types";
@@ -15,6 +15,8 @@ export interface LatestWizardState {
   input: MonarchInput;
   reviewed: ReadonlyMap<string, string>;
   preview: MonarchPreview | null;
+  autoFilled: Record<string, AutoFillAccountEntry>;
+  clearedFields: Record<string, ClearedField[]>;
 }
 export type EditInput =
   | Partial<MonarchInput>
@@ -86,8 +88,12 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
   const [reopenedCopy, setReopenedCopy] = useState(false);
   const [draftOptOut, setDraftOptOut] = useState(false);
   const [reviewed, setReviewed] = useState(new Map<string, string>());
+  const [autoFilled, setAutoFilled] = useState<Record<string, AutoFillAccountEntry>>({});
+  const [clearedFields, setClearedFields] = useState<Record<string, ClearedField[]>>({});
   const inputRef = useRef<MonarchInput>(input);
   const reviewedRef = useRef<Map<string, string>>(reviewed);
+  const autoFilledRef = useRef<Record<string, AutoFillAccountEntry>>(autoFilled);
+  const clearedFieldsRef = useRef<Record<string, ClearedField[]>>(clearedFields);
   const previewRef = useRef<MonarchPreview | null>(preview);
   const exampleRef = useRef<boolean>(example);
   const setInputSync = useCallback((next: MonarchInput) => {
@@ -98,6 +104,24 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     const next = typeof updater === "function" ? updater(reviewedRef.current) : updater;
     reviewedRef.current = next;
     setReviewed(next);
+  }, []);
+  const setAutoFilledSync = useCallback((
+    updater:
+      | Record<string, AutoFillAccountEntry>
+      | ((prev: Record<string, AutoFillAccountEntry>) => Record<string, AutoFillAccountEntry>),
+  ) => {
+    const next = typeof updater === "function" ? updater(autoFilledRef.current) : updater;
+    autoFilledRef.current = next;
+    setAutoFilled(next);
+  }, []);
+  const setClearedFieldsSync = useCallback((
+    updater:
+      | Record<string, ClearedField[]>
+      | ((prev: Record<string, ClearedField[]>) => Record<string, ClearedField[]>),
+  ) => {
+    const next = typeof updater === "function" ? updater(clearedFieldsRef.current) : updater;
+    clearedFieldsRef.current = next;
+    setClearedFields(next);
   }, []);
   const setPreviewSync = useCallback((next: MonarchPreview | null) => {
     previewRef.current = next;
@@ -111,6 +135,8 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     input: inputRef.current,
     reviewed: reviewedRef.current,
     preview: previewRef.current,
+    autoFilled: autoFilledRef.current,
+    clearedFields: clearedFieldsRef.current,
   }), []);
   const isReviewed = (a: MonarchAccount) => !!a.target && !a.issues?.length && reviewed.get(a.name) === reviewKey(a);
   const accountsReviewed = example || !!input.attach || !!preview?.accounts.every(isReviewed);
@@ -146,7 +172,9 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
       accounts_reviewed: preview.accounts.filter((a) => !!a.target && !a.issues?.length && reviewed.get(a.name) === reviewKey(a)).length,
       accounts_total: preview.accounts.length,
     } : {}),
-  }), [step, reviewed, input.mappings, preview, currentAccount, queue]);
+    ...(Object.keys(autoFilled).length ? { auto_filled: autoFilled } : {}),
+    ...(Object.keys(clearedFields).length ? { cleared_fields: clearedFields } : {}),
+  }), [step, reviewed, input.mappings, preview, currentAccount, queue, autoFilled, clearedFields]);
   const draft = useImportDraft(input, progress,
     Boolean(options.saved_imports && !example && !draftOptOut && isWritable && input.files.length && !input.attach && step !== "done"),
     !checking && !stale && !saving && !!preview,
@@ -272,6 +300,10 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
       setQueue(null);
       setDraftOptOut(false);
       setReviewedSync(new Map());
+      if (!base.files.length) {
+        setAutoFilledSync({});
+        setClearedFieldsSync({});
+      }
       setExampleSync(false);
       setPreviewSync(null);
       setStep("files");
@@ -306,6 +338,8 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     setQueue(null);
     setInputSync(blank());
     setReviewedSync(new Map());
+    setAutoFilledSync({});
+    setClearedFieldsSync({});
     setResume(null);
     setError("");
     setReceipt(null);
@@ -377,6 +411,16 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
       return;
     }
     pendingOrphanAccounts.current = orphanedAccounts.size ? orphanedAccounts : null;
+    const restoredAutoFilled: Record<string, AutoFillAccountEntry> = {};
+    for (const [name, entry] of Object.entries(cursor.auto_filled ?? {})) {
+      if (orphanedAccounts.has(name) || !entry) continue;
+      restoredAutoFilled[name] = entry;
+    }
+    const restoredClearedFields: Record<string, ClearedField[]> = {};
+    for (const [name, fields] of Object.entries(cursor.cleared_fields ?? {})) {
+      if (orphanedAccounts.has(name) || !fields?.length) continue;
+      restoredClearedFields[name] = [...fields];
+    }
     const restoredProgress: ImportProgress = {
       ...cursor,
       step: orphaned ? "accounts" : cursor.step,
@@ -384,10 +428,16 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
       account: cursor.account ?? null,
       queue: cursor.queue ?? null,
     };
+    if (Object.keys(restoredAutoFilled).length) restoredProgress.auto_filled = restoredAutoFilled;
+    else delete restoredProgress.auto_filled;
+    if (Object.keys(restoredClearedFields).length) restoredProgress.cleared_fields = restoredClearedFields;
+    else delete restoredProgress.cleared_fields;
     // Establish semantic baseline on restore when nothing was orphaned so
     // reopening an unchanged draft triggers zero writes and zero 409 conflicts.
     draft.reset(saved.draft, restored.files, orphaned ? undefined : { input: restored, progress: restoredProgress });
     setReviewedSync(confirmations);
+    setAutoFilledSync(restoredAutoFilled);
+    setClearedFieldsSync(restoredClearedFields);
     if (changed) setNotice(changed);
     for (const name of cursor.automatic ?? []) {
       if (Object.hasOwn(restored.mappings, name)) automatic.current.add(restored.mappings[name]);
@@ -447,6 +497,8 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
       setReceipt(result);
       setStep("done");
       setInputSync(blank());
+      setAutoFilledSync({});
+      setClearedFieldsSync({});
       // Drop transaction details when the user has finished the review.
       setPreviewSync({ ...preview, rows: [], files: [], balance_conflicts: [], warnings: [] });
       clearDataCache();
@@ -466,6 +518,8 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
   return {
     step, setStep, input, preview, receipt, linked, checking, saving, example, previewOnly, error, optionsError,
     isReviewed, confirmAccount, confirmAccounts, accountsReviewed, draft, draftOptOut,
+    autoFilled, setAutoFilled: setAutoFilledSync,
+    clearedFields, setClearedFields: setClearedFieldsSync,
     continueWithoutDraft: () => {
       if (draft.stamp) return;
       setDraftOptOut(true);
@@ -489,6 +543,10 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     paste: (content: string) => {
       const base = exampleRef.current ? blank() : inputRef.current;
       setReviewedSync(new Map());
+      if (!base.files.length) {
+        setAutoFilledSync({});
+        setClearedFieldsSync({});
+      }
       setExampleSync(false);
       setDraftOptOut(false);
       setPreviewSync(null);
@@ -499,6 +557,8 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     attach: (manual_id: string, bank_id: string) => {
       const wasExample = exampleRef.current;
       setReviewedSync(new Map());
+      setAutoFilledSync({});
+      setClearedFieldsSync({});
       setQueue(null);
       setResume(inputRef.current.files.length ? { input: inputRef.current, example: wasExample } : null);
       setExampleSync(wasExample);

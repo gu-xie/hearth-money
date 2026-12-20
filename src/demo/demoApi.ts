@@ -1568,7 +1568,7 @@ function parseSearchQuery(txs: Transaction[], query: string): Transaction[] {
   };
 
   const matchesTag = (tx: Transaction, needle: string): boolean =>
-    tx.tag_ids.some((id) => tagById.get(id)?.name.toLowerCase().includes(needle));
+    tx.tag_ids.some((id) => tagById.get(id)?.name.toLowerCase() === needle);
 
   return txs.filter((tx) => {
     if (isHidden !== null) {
@@ -1963,7 +1963,7 @@ export const demoApi = {
   async createTag(name: string, color = "#6cc0f5"): Promise<Tag> {
     const existing = state.tags.find((t) => t.name.toLowerCase() === name.toLowerCase());
     if (existing) return existing;
-    const tag: Tag = { id: `tag-${Date.now()}`, name, color };
+    const tag: Tag = { id: `tag-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, name, color };
     state.tags.push(tag);
     return tag;
   },

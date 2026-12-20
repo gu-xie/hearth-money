@@ -1,6 +1,18 @@
 import type { Account, AccountType } from "../../contracts/types";
 import { assetLabels, isAssetKind } from "../../contracts/assets";
-import type { AccountMapping, MonarchAccount, MonarchInput, MonarchOptions, MonarchPreview } from "../../contracts/monarch";
+import type {
+  AccountMapping,
+  AutoFillAccountEntry,
+  AutoFillBadge,
+  AutoFillFieldOwnership,
+  ClearedField,
+  MonarchAccount,
+  MonarchInput,
+  MonarchOptions,
+  MonarchPreview,
+} from "../../contracts/monarch";
+
+export type { AutoFillAccountEntry, AutoFillBadge, AutoFillFieldOwnership, ClearedField };
 
 export const accountTypes: Record<AccountType, string> = {
   checking: "Checking", savings: "Savings", credit: "Credit card", cash: "Cash",
@@ -14,24 +26,6 @@ export function typeChoice(value: string): Partial<AccountMapping> {
 
 export const typeLabel = (value: string) =>
   isAssetKind(value) ? assetLabels[value] : Object.hasOwn(accountTypes, value) ? accountTypes[value as AccountType] : null;
-
-export interface AutoFillBadge {
-  confidence: number;
-  typeLabel?: string;
-  inverted?: boolean;
-  closedOn?: string;
-}
-
-export interface AutoFillFieldOwnership {
-  type?: { beforeType?: AccountType; beforeAsset?: MonarchAccount["asset_kind"] };
-  invert_balances?: { before: boolean | undefined };
-  closed_on?: { before: string | null | undefined };
-}
-
-export interface AutoFillAccountEntry {
-  badge: AutoFillBadge;
-  fields: AutoFillFieldOwnership;
-}
 
 export function autoFillBadgeText(badge: AutoFillBadge): string {
   return badge.confidence > 0

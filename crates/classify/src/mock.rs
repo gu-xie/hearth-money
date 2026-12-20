@@ -68,27 +68,71 @@ impl MockDecisionProvider {
                     "mercedes", "audi", "porsche", "rivian", "lucid", "subaru", "mazda", "nissan",
                     "jeep", "volvo", "acura", "infiniti", "cadillac", "gmc", "dodge", "ram",
                     "hyundai", "kia", "volkswagen", "vw", "rover", "genesis", "polestar", "buick",
-                    "chrysler", "lincoln",
+                    "chrysler", "lincoln", "mercury", "saturn", "mini",
+                ];
+                const AUTO_LENDER_MAKES: &[&str] = &[
+                    "tesla", "lexus", "toyota", "honda", "ford", "chevrolet", "chevy", "bmw",
+                    "mercedes", "audi", "porsche", "rivian", "lucid", "subaru", "mazda", "nissan",
+                    "jeep", "volvo", "acura", "infiniti", "cadillac", "gmc", "gm", "dodge", "ram",
+                    "hyundai", "kia", "volkswagen", "vw", "rover", "genesis", "polestar", "buick",
+                    "chrysler", "lincoln", "mercury", "saturn", "mini",
                 ];
                 const STREET_SUFFIXES: &[&str] = &[
                     "dr", "drive", "st", "street", "ave", "avenue", "rd", "road", "ln", "lane",
                     "ct", "court", "way", "blvd", "boulevard", "pl", "place", "cir", "circle",
                     "trl", "trail", "pkwy", "parkway", "ter", "terrace", "loop", "stream",
-                    "creek", "ridge", "run", "heights", "pass", "bend", "cove", "crossing", "xing",
+                    "creek", "ridge", "hollow", "run", "crossing", "xing", "bend", "cove",
+                    "point", "pt", "path", "row", "walk", "heights", "hts", "pass", "view",
+                    "plaza", "square", "sq",
+                ];
+                const CARD_SIGNALS: &[&str] = &[
+                    "card", "sapphire", "amex", "visa", "mastercard", "discover", "freedom",
+                    "venture", "platinum", "citi", "barclays",
                 ];
                 const DEBT_OR_EXPENSE: &[&str] = &[
+                    "financial", "finance", "financing", "services", "servicing", "capital",
+                    "bank", "funding", "lending", "lender", "acceptance", "motors", "credit",
                     "loan", "lease", "mortgage", "heloc", "line", "debt", "insurance", "payment",
                     "rent", "hoa", "utility", "utilities",
                 ];
                 let has_debt_or_expense = has(DEBT_OR_EXPENSE);
                 let has_vehicle_make = has(VEHICLE_MAKES);
+                let has_card_signal = has(CARD_SIGNALS)
+                    || value.contains("apple card")
+                    || value.contains("charge card")
+                    || value.contains("gold card");
+                let is_auto_lender = value.contains("auto finance")
+                    || value.contains("auto financing")
+                    || (has(&["auto"])
+                        && has(&[
+                            "finance",
+                            "financial",
+                            "financing",
+                            "lending",
+                            "credit",
+                            "acceptance",
+                        ]))
+                    || (has(AUTO_LENDER_MAKES)
+                        && has(&[
+                            "financial",
+                            "finance",
+                            "financing",
+                            "lending",
+                            "acceptance",
+                            "credit",
+                        ])
+                        && !value.contains("credit union")
+                        && !has_card_signal);
                 let has_street_suffix = req.context["has_street_suffix"]
                     .as_bool()
                     .unwrap_or_else(|| has(STREET_SUFFIXES));
 
                 Some(if has(&["mortgage"]) {
                     "mortgage"
-                } else if has(&["loan", "heloc"]) || value.contains("line of credit") {
+                } else if has(&["loan", "heloc"])
+                    || value.contains("line of credit")
+                    || is_auto_lender
+                {
                     "loan"
                 } else if has(&["checking", "debit"]) {
                     "checking"
@@ -109,21 +153,7 @@ impl MockDecisionProvider {
                     "investment"
                 } else if has(&["savings", "saving", "hysa"]) || value.contains("money market") {
                     "savings"
-                } else if has(&[
-                    "card",
-                    "sapphire",
-                    "amex",
-                    "visa",
-                    "mastercard",
-                    "discover",
-                    "freedom",
-                    "venture",
-                    "platinum",
-                    "citi",
-                    "barclays",
-                ]) || value.contains("apple card")
-                    || value.contains("charge card")
-                    || value.contains("gold card")
+                } else if has_card_signal
                     || value.contains("capital one")
                     || (has(&["credit"]) && !value.contains("credit union"))
                 {
@@ -558,6 +588,70 @@ mod tests {
                     "starts_with_year": false, "starts_with_street_number": true
                 }),
                 "unsure",
+            ),
+            (
+                serde_json::json!({
+                    "product": "toyota financial services", "institution": "", "type": "", "subtype": "",
+                    "balance_sign": "negative", "has_transactions": false, "has_balances": true,
+                    "starts_with_year": false, "starts_with_street_number": false
+                }),
+                "loan",
+            ),
+            (
+                serde_json::json!({
+                    "product": "toyota financial services", "institution": "", "type": "", "subtype": "",
+                    "balance_sign": "positive", "has_transactions": false, "has_balances": true,
+                    "starts_with_year": false, "starts_with_street_number": false
+                }),
+                "loan",
+            ),
+            (
+                serde_json::json!({
+                    "product": "honda financial", "institution": "", "type": "", "subtype": "",
+                    "balance_sign": "positive", "has_transactions": false, "has_balances": true,
+                    "starts_with_year": false, "starts_with_street_number": false
+                }),
+                "loan",
+            ),
+            (
+                serde_json::json!({
+                    "product": "ford credit", "institution": "", "type": "", "subtype": "",
+                    "balance_sign": "negative", "has_transactions": false, "has_balances": true,
+                    "starts_with_year": false, "starts_with_street_number": false
+                }),
+                "loan",
+            ),
+            (
+                serde_json::json!({
+                    "product": "capital one auto finance", "institution": "", "type": "", "subtype": "",
+                    "balance_sign": "negative", "has_transactions": false, "has_balances": true,
+                    "starts_with_year": false, "starts_with_street_number": false
+                }),
+                "loan",
+            ),
+            (
+                serde_json::json!({
+                    "product": "gm financial", "institution": "", "type": "", "subtype": "",
+                    "balance_sign": "negative", "has_transactions": false, "has_balances": true,
+                    "starts_with_year": false, "starts_with_street_number": false
+                }),
+                "loan",
+            ),
+            (
+                serde_json::json!({
+                    "product": "honda civic", "institution": "", "type": "", "subtype": "",
+                    "balance_sign": "positive", "has_transactions": false, "has_balances": true,
+                    "starts_with_year": true, "starts_with_street_number": true
+                }),
+                "vehicle",
+            ),
+            (
+                serde_json::json!({
+                    "product": "ford visa card", "institution": "", "type": "", "subtype": "",
+                    "balance_sign": "negative", "has_transactions": true, "has_balances": true,
+                    "starts_with_year": false, "starts_with_street_number": false
+                }),
+                "credit",
             ),
         ] {
             let resp = provider

@@ -59,11 +59,17 @@ pub(super) struct SourceFile {
 struct Mapping {
     // "new", "skip", "source:<another new account>", or an existing account ID.
     target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     account_type: Option<AccountType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     asset_kind: Option<AssetKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     visibility: Option<AccountVisibility>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     closed_on: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     invert_balances: Option<bool>,
     #[serde(default)]
     skip_balances: bool,
@@ -576,6 +582,7 @@ struct Plan {
     create_categories: BTreeMap<String, Category>,
     create_tags: BTreeMap<String, String>,
     session_tag: Option<String>,
+    session_tag_id: Option<String>,
 }
 
 impl MigrationInput {

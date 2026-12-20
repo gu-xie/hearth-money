@@ -542,15 +542,30 @@ impl Plan {
         }
         // Some exports contain the same Monarch account under two names.
         // Do not count it twice just because the user renamed it mid-export.
-        let mut identities = HashMap::new();
+        let mut identities: BTreeMap<&String, Vec<(usize, &String)>> = BTreeMap::new();
         for (label, identity) in &sources.account_ids {
             if let Some((index, account)) = self.destinations.get(label) {
-                if let Some((prior, id)) = identities.insert(identity, (*index, account)) {
-                    if id != account {
-                        self.preview.blockers.push(format!(
-                            "{} and {} have the same Monarch account ID. Pick the same destination or skip one.",
-                            self.preview.accounts[prior].name, self.preview.accounts[*index].name
-                        ));
+                identities
+                    .entry(identity)
+                    .or_default()
+                    .push((*index, account));
+            }
+        }
+        for members in identities.values() {
+            let (prior, first_id) = members[0];
+            for &(index, id) in &members[1..] {
+                if id != first_id {
+                    let issue = format!(
+                        "{} and {} have the same Monarch account ID. Pick the same destination or skip one.",
+                        self.preview.accounts[prior].name, self.preview.accounts[index].name
+                    );
+                    self.preview.blockers.push(issue.clone());
+                    for &(member, _) in members {
+                        let info = &mut self.preview.accounts[member];
+                        if !info.issues.contains(&issue) {
+                            info.issues.push(issue.clone());
+                        }
+                        info.bulk_blocked = true;
                     }
                 }
             }

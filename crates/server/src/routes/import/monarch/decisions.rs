@@ -147,16 +147,88 @@ const MAX_QUESTION_FIELD_BYTES: usize = 512;
 const STREET_SUFFIXES: &[&str] = &[
     "dr", "drive", "st", "street", "ave", "avenue", "rd", "road", "ln", "lane", "ct", "court",
     "way", "blvd", "boulevard", "pl", "place", "cir", "circle", "trl", "trail", "pkwy",
-    "parkway", "ter", "terrace", "loop", "stream", "creek", "ridge", "run", "heights", "pass",
-    "bend", "cove", "crossing", "xing",
+    "parkway", "ter", "terrace", "loop", "stream", "creek", "ridge", "hollow", "run", "crossing",
+    "xing", "bend", "cove", "point", "pt", "path", "row", "walk", "heights", "hts", "pass", "view",
+    "plaza", "square", "sq",
 ];
 
 const VEHICLE_MAKES: &[&str] = &[
     "tesla", "lexus", "toyota", "honda", "ford", "chevrolet", "chevy", "bmw", "mercedes", "audi",
     "porsche", "rivian", "lucid", "subaru", "mazda", "nissan", "jeep", "volvo", "acura",
     "infiniti", "cadillac", "gmc", "dodge", "ram", "hyundai", "kia", "volkswagen", "vw", "rover",
-    "genesis", "polestar", "buick", "chrysler", "lincoln",
+    "genesis", "polestar", "buick", "chrysler", "lincoln", "mercury", "saturn", "mini",
 ];
+
+fn tokenize_lower(text: &str) -> Vec<String> {
+    truncate_utf8(text, MAX_QUESTION_FIELD_BYTES)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn is_street_number_token(token: &str) -> bool {
+    if matches!(token, "401k" | "403b" | "457b") {
+        return false;
+    }
+    let digits = token.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if !(1..=6).contains(&digits) {
+        return false;
+    }
+    let tail = &token[digits..];
+    tail.is_empty() || (tail.len() <= 2 && tail.bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
+fn has_street_number_and_suffix(tokens: &[String]) -> bool {
+    const MAX_TOKENS_APART: usize = 6;
+    for (i, token) in tokens.iter().enumerate() {
+        if is_street_number_token(token) {
+            let end = (i + 1 + MAX_TOKENS_APART).min(tokens.len());
+            if tokens[i + 1..end]
+                .iter()
+                .any(|next| STREET_SUFFIXES.contains(&next.as_str()))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn address_echo_tokens(name: &str) -> Vec<String> {
+    const GENERIC: &[&str] = &[
+        "account", "asset", "other", "checking", "savings", "credit", "card", "investment",
+        "mortgage", "loan", "heloc", "my", "our", "the", "old", "new", "primary", "secondary",
+        "joint", "personal",
+    ];
+    tokenize_lower(name)
+        .into_iter()
+        .filter(|t| {
+            t.chars().all(char::is_alphabetic)
+                && t.chars().count() >= 3
+                && !GENERIC.contains(&t.as_str())
+        })
+        .collect()
+}
+
+fn sanitize_descriptive(value: &str, name_echo_tokens: &[String]) -> String {
+    let (field_is_address_like, _) = address_clues(value, false, false);
+    if field_is_address_like {
+        return String::new();
+    }
+    let cleaned = words(value);
+    if cleaned.is_empty() || name_echo_tokens.is_empty() {
+        return cleaned;
+    }
+    let field_tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    if field_tokens
+        .iter()
+        .any(|t| name_echo_tokens.iter().any(|echo| echo == t))
+    {
+        return String::new();
+    }
+    cleaned
+}
 
 fn address_clues(name: &str, starts_with_year: bool, starts_with_number: bool) -> (bool, bool) {
     let trimmed = truncate_utf8(name, MAX_QUESTION_FIELD_BYTES).trim();
@@ -167,11 +239,13 @@ fn address_clues(name: &str, starts_with_year: bool, starts_with_number: bool) -
             .get(digit_len)
             .is_some_and(|b| b.is_ascii_whitespace())
         && trimmed[digit_len..].chars().any(char::is_alphabetic);
-    let lower_tokens: Vec<String> = trimmed
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase)
-        .collect();
+    let lower_tokens = tokenize_lower(trimmed);
+    // Strong street-address evidence (street number followed closely by an
+    // approved street suffix) always takes precedence over vehicle inference
+    // and works even with prefixes like "Home -" or alphanumeric numbers like "123A".
+    if has_street_number_and_suffix(&lower_tokens) {
+        return (true, true);
+    }
     let has_vehicle_make = lower_tokens
         .iter()
         .any(|t| VEHICLE_MAKES.contains(&t.as_str()));
@@ -264,23 +338,31 @@ impl Question {
             } => {
                 let (is_address_like, has_street_suffix) =
                     address_clues(&name, starts_with_year, starts_with_number);
+                let echo_tokens = if is_address_like {
+                    address_echo_tokens(&name)
+                } else {
+                    Vec::new()
+                };
                 let product = if is_address_like {
                     String::new()
                 } else {
                     words(&name)
                 };
+                let safe_institution = sanitize_descriptive(&institution, &echo_tokens);
+                let safe_type = sanitize_descriptive(&declared_type, &echo_tokens);
+                let safe_subtype = sanitize_descriptive(&subtype, &echo_tokens);
                 (
                     "monarch_account_type",
                     "Identify the financial account type. Prefer the stated type and subtype. Use structural clues when present: balance-only with a model year and vehicle make indicates vehicle; balance-only with a leading street number and street suffix indicates real_estate; dividend, reinvestment, equity, or retirement signals indicate investment; card signals indicate credit. If evidence is weak or contradictory choose unsure.",
                     json!({
                         "product": product,
-                        "institution": words(&institution),
-                        "type": words(&declared_type),
-                        "subtype": words(&subtype),
+                        "institution": safe_institution,
+                        "type": safe_type,
+                        "subtype": safe_subtype,
                         "balance_sign": balance,
                         "has_transactions": has_transactions,
                         "has_balances": has_balances,
-                        "starts_with_year": starts_with_year,
+                        "starts_with_year": starts_with_year && !is_address_like,
                         "starts_with_street_number": starts_with_number || is_address_like,
                         "has_street_suffix": has_street_suffix,
                     }),

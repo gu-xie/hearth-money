@@ -1147,7 +1147,7 @@ impl Plan {
                     }
                 }
             }
-            if !tx.is_hidden {
+            if !tx.is_hidden && confirmed_merge != Some(HistoryMerge::Split) {
                 if let Some(batch_tag) = self.session_tag.as_deref() {
                     let batch_key = key(batch_tag);
                     let id = known_tags.entry(batch_key.clone()).or_insert_with(|| {
@@ -1155,6 +1155,7 @@ impl Plan {
                         self.create_tags.insert(id.clone(), batch_tag.to_string());
                         id
                     });
+                    self.session_tag_id = Some(id.clone());
                     if !tx.tag_ids.contains(id) {
                         new_tags.push(id.clone());
                         tx.tag_ids.push(id.clone());

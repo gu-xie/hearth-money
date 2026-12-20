@@ -178,6 +178,27 @@ export interface ReviewQueue {
   search: string;
   row: number | null;
 }
+export type ClearedField = "invert_balances" | "closed_on";
+
+export interface AutoFillBadge {
+  confidence: number;
+  typeLabel?: string;
+  inverted?: boolean;
+  closedOn?: string;
+}
+
+export interface AutoFillFieldOwnership {
+  type?: { beforeType?: AccountType; beforeAsset?: AssetKind | null };
+  invert_balances?: { before?: boolean };
+  closed_on?: { before?: string | null };
+}
+
+export interface AutoFillAccountEntry {
+  badge: AutoFillBadge;
+  fields: AutoFillFieldOwnership;
+  created_mapping?: boolean;
+}
+
 export interface ImportProgress {
   step: MonarchStep;
   reviewed: Record<string, string>;
@@ -188,6 +209,8 @@ export interface ImportProgress {
   queue: ReviewQueue | null;
   accounts_reviewed?: number;
   accounts_total?: number;
+  auto_filled?: Record<string, AutoFillAccountEntry>;
+  cleared_fields?: Record<string, ClearedField[]>;
 }
 export interface DraftStamp { id: string; version: number; source_token?: string }
 export interface ImportHistoryItem extends DraftStamp {

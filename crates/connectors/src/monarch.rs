@@ -495,16 +495,25 @@ pub fn monarch_type_hint(name: &str) -> Option<AccountType> {
         .collect();
     let has_word = |list: &[&str]| list.iter().any(|w| words.contains(w));
     let is_auto = has_word(&["auto"]);
-    Some(if lower.contains("checking") || lower.contains("debit") {
-        AccountType::Checking
-    } else if lower.contains("saving") || lower.contains("hysa") || lower.contains("money market") {
-        AccountType::Savings
-    } else if lower.contains("mortgage") {
-        AccountType::Mortgage
-    } else if lower.contains("loan")
-        || lower.contains("line of credit")
-        || lower.contains("heloc")
-        || lower.contains("auto finance")
+    const AUTO_LENDER_MAKES: &[&str] = &[
+        "tesla", "lexus", "toyota", "honda", "ford", "chevrolet", "chevy", "bmw", "mercedes",
+        "audi", "porsche", "rivian", "lucid", "subaru", "mazda", "nissan", "jeep", "volvo",
+        "acura", "infiniti", "cadillac", "gmc", "gm", "dodge", "ram", "hyundai", "kia",
+        "volkswagen", "vw", "rover", "genesis", "polestar", "buick", "chrysler", "lincoln",
+        "mercury", "saturn", "mini",
+    ];
+    let has_card_signal = lower.contains("card")
+        || lower.contains("sapphire")
+        || lower.contains("amex")
+        || lower.contains("visa")
+        || lower.contains("mastercard")
+        || lower.contains("apple card")
+        || lower.contains("charge card")
+        || lower.contains("gold card")
+        || has_word(&[
+            "discover", "freedom", "venture", "platinum", "citi", "barclays",
+        ]);
+    let is_auto_lender = lower.contains("auto finance")
         || lower.contains("auto financing")
         || (is_auto
             && has_word(&[
@@ -515,6 +524,27 @@ pub fn monarch_type_hint(name: &str) -> Option<AccountType> {
                 "credit",
                 "acceptance",
             ]))
+        || (has_word(AUTO_LENDER_MAKES)
+            && has_word(&[
+                "financial",
+                "finance",
+                "financing",
+                "lending",
+                "acceptance",
+                "credit",
+            ])
+            && !lower.contains("credit union")
+            && !has_card_signal);
+    Some(if lower.contains("checking") || lower.contains("debit") {
+        AccountType::Checking
+    } else if lower.contains("saving") || lower.contains("hysa") || lower.contains("money market") {
+        AccountType::Savings
+    } else if lower.contains("mortgage") {
+        AccountType::Mortgage
+    } else if lower.contains("loan")
+        || lower.contains("line of credit")
+        || lower.contains("heloc")
+        || is_auto_lender
     {
         AccountType::Loan
     } else if lower.contains("vanguard")
@@ -525,18 +555,8 @@ pub fn monarch_type_hint(name: &str) -> Option<AccountType> {
         || lower.contains("brokerage")
     {
         AccountType::Investment
-    } else if lower.contains("card")
-        || lower.contains("sapphire")
-        || lower.contains("amex")
-        || lower.contains("visa")
-        || lower.contains("mastercard")
-        || lower.contains("apple card")
-        || lower.contains("charge card")
-        || lower.contains("gold card")
-        || (!is_auto
-            && (has_word(&[
-                "discover", "freedom", "venture", "platinum", "citi", "barclays",
-            ]) || lower.contains("capital one")))
+    } else if has_card_signal
+        || (!is_auto && lower.contains("capital one"))
         || lower.contains("credit") && !lower.contains("credit union")
     {
         AccountType::Credit
@@ -976,7 +996,23 @@ mod tests {
 
         assert_eq!(monarch_type_hint("Capital One Auto Finance"), Some(AccountType::Loan));
         assert_ne!(monarch_type_hint("Capital One Auto Finance"), Some(AccountType::Credit));
-        assert_eq!(monarch_type_hint("Toyota Financial Services"), None);
+        for lender in [
+            "Toyota Financial Services",
+            "Honda Financial",
+            "Ford Credit",
+            "Capital One Auto Finance",
+            "GM Financial",
+        ] {
+            assert_eq!(monarch_type_hint(lender), Some(AccountType::Loan), "{lender}");
+            assert_ne!(monarch_type_hint(lender), Some(AccountType::Credit), "{lender}");
+            assert_eq!(monarch_asset_kind(lender), None, "{lender}");
+        }
+        assert_eq!(monarch_type_hint("Ford Credit Union"), None);
+        assert_eq!(monarch_type_hint("Ford Visa Card"), Some(AccountType::Credit));
+        assert_eq!(monarch_asset_kind("2024 Lexus GX Luxury"), Some(AssetKind::Vehicle));
+        assert_eq!(monarch_asset_kind("2022 Honda Civic"), Some(AssetKind::Vehicle));
+        assert_eq!(monarch_type_hint("2024 Lexus GX Luxury"), Some(AccountType::Other));
+        assert_eq!(monarch_type_hint("2022 Honda Civic"), Some(AccountType::Other));
         assert_eq!(monarch_type_hint("Mystery Account"), None);
     }
 }

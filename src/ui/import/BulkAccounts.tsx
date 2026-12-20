@@ -15,6 +15,7 @@ export function BulkAccounts({
   w,
   plan,
   badges,
+  autosaveMode,
   onEditAccount,
   onConfirmReady,
   close,
@@ -22,6 +23,7 @@ export function BulkAccounts({
   w: Wizard;
   plan: MonarchPreview;
   badges?: Map<string, AutoFillBadge>;
+  autosaveMode?: "saved" | "unsaved" | "preview";
   onEditAccount: (name: string, patch: Partial<AccountMapping>) => void;
   onConfirmReady: (accounts: MonarchAccount[]) => void;
   close: () => void;
@@ -66,10 +68,29 @@ export function BulkAccounts({
   });
   const visibleReadyUnreviewed = filtered.filter((it) => it.status.ready && !it.reviewed).map((it) => it.a);
 
-  const maxPage = Math.max(0, Math.ceil(filtered.length / PAGE_SIZE) - 1);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const maxPage = totalPages - 1;
   const currentPage = Math.min(page, maxPage);
   const start = currentPage * PAGE_SIZE;
   const pageItems = filtered.slice(start, start + PAGE_SIZE);
+  const resolvedAutosaveMode: "saved" | "unsaved" | "preview" = autosaveMode ?? (
+    w.previewOnly
+      ? "preview"
+      : (w.draftOptOut || !w.options.saved_imports)
+        ? "unsaved"
+        : "saved"
+  );
+  const autosaveCopy = resolvedAutosaveMode === "preview"
+    ? "Preview only — edits won’t be saved to a draft."
+    : resolvedAutosaveMode === "unsaved"
+      ? "Draft saving is off — edits stay in this session until you import."
+      : "Edits save automatically to your draft.";
+  const readyScopeLabel = totalPages > 1
+    ? `${visibleReadyUnreviewed.length} matching ready ${visibleReadyUnreviewed.length === 1 ? "account" : "accounts"} across ${totalPages} pages`
+    : countLabel(visibleReadyUnreviewed.length, isFiltered ? "visible ready account" : "ready account");
+  const confirmButtonLabel = totalPages > 1
+    ? `Confirm all ${visibleReadyUnreviewed.length} matching ready accounts across ${totalPages} pages`
+    : `Confirm ${countLabel(visibleReadyUnreviewed.length, isFiltered ? "visible ready account" : "ready account")}`;
   const usdOptions = useMemo(() => w.options.accounts.filter((acct) => acct.currency.toUpperCase() === "USD"), [w.options.accounts]);
   const today = new Date().toISOString().slice(0, 10);
 
@@ -85,7 +106,7 @@ export function BulkAccounts({
     >
       <header>
         <h2 id="bulk-accounts-heading" ref={heading} tabIndex={-1}>Review accounts in bulk</h2>
-        <p>Adjust destinations, types, or sharing inline. Only ready accounts can be confirmed together; ambiguous or conflicting accounts stay for individual review. Edits save automatically to your draft.</p>
+        <p>Adjust destinations, types, or sharing inline. Only ready accounts can be confirmed together; ambiguous or conflicting accounts stay for individual review. {autosaveCopy}</p>
         <div className="bulk-account-tools">
           <div className="bulk-account-filters" role="group" aria-label="Filter accounts">
             <button type="button" className="btn btn-sm" aria-pressed={filter === "all"} onClick={() => { setFilter("all"); setPage(0); }}>
@@ -273,7 +294,7 @@ export function BulkAccounts({
           {w.checking
             ? "Checking changes…"
             : [
-              countLabel(visibleReadyUnreviewed.length, isFiltered ? "visible ready account" : "ready account"),
+              readyScopeLabel,
               attentionCount > 0 && attentionCount + " need" + (attentionCount === 1 ? "s" : "") + " individual review",
             ].filter(Boolean).join(" · ")}
         </span>
@@ -283,7 +304,7 @@ export function BulkAccounts({
           disabled={!visibleReadyUnreviewed.length || w.checking || w.stale}
           onClick={() => onConfirmReady(visibleReadyUnreviewed)}
         >
-          Confirm {countLabel(visibleReadyUnreviewed.length, isFiltered ? "visible ready account" : "ready account")}
+          {confirmButtonLabel}
         </button>
       </footer>
     </dialog>

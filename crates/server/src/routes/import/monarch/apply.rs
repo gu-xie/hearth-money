@@ -192,37 +192,10 @@ impl Plan {
             }
             retire_manual(conn, attach)?;
         }
+        let receipt_session_tag_id = self.session_tag_id;
         let receipt_session_tag = self
             .session_tag
-            .filter(|_| self.preview.summary.new_rows > 0 || self.preview.summary.matched_rows > 0);
-        let receipt_session_tag_id = if let Some(ref tag_name) = receipt_session_tag {
-            let target_key = key(tag_name);
-            let used_tag_ids: HashSet<&str> = self
-                .writes
-                .iter()
-                .flat_map(|w| w.tx.tag_ids.iter().map(String::as_str))
-                .collect();
-            let mut stmt = conn.prepare("SELECT id, name FROM tags ORDER BY id")?;
-            let mut rows = stmt.query([])?;
-            let mut fallback = None;
-            let mut exact = None;
-            while let Some(row) = rows.next()? {
-                let id: String = row.get(0)?;
-                let name: String = row.get(1)?;
-                if key(&name) == target_key {
-                    if used_tag_ids.contains(id.as_str()) {
-                        exact = Some(id);
-                        break;
-                    }
-                    if fallback.is_none() {
-                        fallback = Some(id);
-                    }
-                }
-            }
-            exact.or(fallback)
-        } else {
-            None
-        };
+            .filter(|_| receipt_session_tag_id.is_some());
         Ok(Receipt {
             summary: self.preview.summary,
             created_categories: self.preview.created_categories,

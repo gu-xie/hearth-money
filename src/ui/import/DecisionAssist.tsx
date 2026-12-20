@@ -116,9 +116,9 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
   const answer = (question?: ReviewQuestion) => question ? answers.get(key(question)) : undefined;
   const run = async (questions: ReviewQuestion[]): Promise<DecisionRunResult> => {
     const startRevision = provider?.revision ?? "";
-    const collected = new Map<string, ReviewAnswer>();
+    const staged = new Map<string, ReviewAnswer>();
     if (!provider || active.current || !questions.length) {
-      return { status: "aborted", revision: startRevision, answers: collected };
+      return { status: "aborted", revision: startRevision, answers: staged };
     }
     const request = new AbortController();
     active.current = request;
@@ -141,21 +141,15 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
           status = "aborted";
           break;
         }
-        const updates = new Map<string, ReviewAnswer>();
         let batchSuccesses = 0;
         batch.forEach((q, i) => {
           const result = results[i];
           if (result) {
-            const k = key(q);
-            updates.set(k, result);
-            collected.set(k, result);
+            staged.set(key(q), result);
             successes++;
             batchSuccesses++;
           } else failures++;
         });
-        if (updates.size) {
-          setAnswers((prior) => new Map([...prior, ...updates]));
-        }
         setRunning({ total: questions.length, completed: at + batch.length });
         const batchProviderFailures = getDecisionFailures(results) ?? 0;
         if (batchProviderFailures > 0 && batchSuccesses === 0) {
@@ -169,10 +163,15 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
           break;
         }
       }
-      if (status === "completed" && failures && !request.signal.aborted && isCurrent(startRevision)) {
-        setError(successes === 0
-          ? "Suggestions were unavailable. You can retry or continue manually."
-          : "Some suggestions were unavailable. You can retry the remaining questions or continue manually.");
+      if (status === "completed" && !request.signal.aborted && isCurrent(startRevision)) {
+        if (staged.size) {
+          setAnswers((prior) => new Map([...prior, ...staged]));
+        }
+        if (failures) {
+          setError(successes === 0
+            ? "Suggestions were unavailable. You can retry or continue manually."
+            : "Some suggestions were unavailable. You can retry the remaining questions or continue manually.");
+        }
       }
     } catch (err) {
       if (request.signal.aborted || !isCurrent(startRevision)) {
@@ -192,10 +191,11 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
         if (isCurrent(startRevision)) setRunning(undefined);
       }
     }
+    const completed = status === "completed" && !request.signal.aborted && isCurrent(startRevision);
     return {
-      status,
+      status: request.signal.aborted && status === "completed" ? "aborted" : status,
       revision: startRevision,
-      answers: status === "completed" && isCurrent(startRevision) ? collected : new Map(),
+      answers: completed ? staged : new Map(),
     };
   };
   return { provider, answer, run, running, error, conflict, isCurrent, stop: () => active.current?.abort() };

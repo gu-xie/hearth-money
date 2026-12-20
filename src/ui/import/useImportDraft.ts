@@ -18,6 +18,8 @@ interface Session {
 const NAV_SAVE_DEBOUNCE_MS = 250;
 
 function substantiveKey(cp: Checkpoint): string {
+  const autoFilled = cp.progress.auto_filled;
+  const clearedFields = cp.progress.cleared_fields;
   return JSON.stringify([
     cp.input.mappings,
     cp.input.category_mode,
@@ -34,6 +36,8 @@ function substantiveKey(cp: Checkpoint): string {
     cp.progress.reviewed,
     cp.progress.queue?.filter ?? null,
     cp.progress.queue?.account ?? null,
+    ...(autoFilled && Object.keys(autoFilled).length ? [{ auto_filled: autoFilled }] : []),
+    ...(clearedFields && Object.keys(clearedFields).length ? [{ cleared_fields: clearedFields }] : []),
   ]);
 }
 

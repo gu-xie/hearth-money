@@ -5,7 +5,7 @@ import type { AccountMapping, MonarchAccount, MonarchPreview } from "../../contr
 import { Icon } from "../shared/Icon";
 import { MoneyCell } from "../shared/MoneyCell";
 import { accountLabel, countLabel, Diagnostics, evidence } from "./shared";
-import { accountTypes, autoFillBadgeText, typeChoice, typeLabel, type AutoFillAccountEntry, type AutoFillBadge, type AutoFillFieldOwnership } from "./accountReview";
+import { accountTypes, autoFillBadgeText, typeChoice, typeLabel, type AutoFillAccountEntry, type AutoFillBadge, type AutoFillFieldOwnership, type ClearedField } from "./accountReview";
 import { BulkAccounts } from "./BulkAccounts";
 import type { Wizard } from "./useMonarch";
 import { reviewKey } from "./accountReview";
@@ -95,18 +95,13 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
   const advisor = useDecisionAssist(!w.example && w.isWritable ? w.options.decision_review : undefined);
   const structuralClues = advisor.provider?.structural_clues === true;
   const questionsFor = (a: MonarchAccount) => accountQuestions(a, structuralClues);
-  const [autoFill, setAutoFill] = useState<Map<string, AutoFillAccountEntry>>(() => new Map());
-  const autoFillRef = useRef<Map<string, AutoFillAccountEntry>>(autoFill);
   const baselineRef = useRef<Map<string, AccountBaseline> | null>(null);
   const [bulkOpen, setBulkOpen] = useState(false);
-
-  const setAutoFillSync = (next: Map<string, AutoFillAccountEntry>) => {
-    autoFillRef.current = next;
-    setAutoFill(next);
-  };
+  const autoFilled = w.autoFilled;
+  const autoFillEntries = Object.entries(autoFilled);
 
   const captureClassificationBaseline = () => {
-    const latest = w.getLatestState ? w.getLatestState() : { input: w.input, reviewed: new Map<string, string>(), preview: plan };
+    const latest = w.getLatestState();
     const liveAccounts = latest.preview?.accounts ?? rows;
     const snap = new Map<string, AccountBaseline>();
     for (const a of liveAccounts) {
@@ -129,7 +124,8 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
     w.edit((liveInput, latest) => {
       const liveAccounts = latest.preview?.accounts ?? rows;
       const updatedMappings: Record<string, AccountMapping> = { ...liveInput.mappings };
-      const nextAutoFill = new Map(autoFillRef.current);
+      const nextAutoFill: Record<string, AutoFillAccountEntry> = { ...latest.autoFilled };
+      const latestCleared = latest.clearedFields;
       let anyChanged = false;
 
       for (const a of liveAccounts) {
@@ -143,18 +139,19 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           if (isAccountReviewed(a, latest.reviewed) !== base.wasReviewed) continue;
         }
         if (a.target !== "new" || isAccountReviewed(a, latest.reviewed)) continue;
-        const existing = Object.hasOwn(liveInput.mappings, a.name) ? liveInput.mappings[a.name] : undefined;
+        const hadMapping = Object.hasOwn(liveInput.mappings, a.name);
+        const existing = hadMapping ? liveInput.mappings[a.name] : undefined;
         const questions = questionsFor(a);
         const acctQ = questions.find((q) => q.kind === "account");
-        const acctAnswer = acctQ ? (collected.get(questionKey(acctQ)) ?? advisor.answer(acctQ)) : undefined;
+        const acctAnswer = acctQ ? collected.get(questionKey(acctQ)) : undefined;
         const closeQ = questions.find((q) => q.kind === "closure");
-        const closeAnswer = closeQ ? (collected.get(questionKey(closeQ)) ?? advisor.answer(closeQ)) : undefined;
+        const closeAnswer = closeQ ? collected.get(questionKey(closeQ)) : undefined;
 
         const validType = acctAnswer && acctAnswer.label !== "unsure" && typeLabel(acctAnswer.label) && acctAnswer.confidence >= min
           ? acctAnswer
           : null;
         const next: AccountMapping = { ...(existing ?? {}), target: "new" };
-        const priorEntry = nextAutoFill.get(a.name);
+        const priorEntry = Object.hasOwn(nextAutoFill, a.name) ? nextAutoFill[a.name] : undefined;
         const fields: AutoFillFieldOwnership = { ...(priorEntry?.fields ?? {}) };
         const badge: AutoFillBadge = { confidence: priorEntry?.badge.confidence ?? 0, ...(priorEntry?.badge ?? {}) };
         let changed = false;
@@ -179,11 +176,11 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           (a.latest_balance ?? 0) > 0 &&
           a.balances > 0 &&
           !a.skip_balances &&
-          existing?.invert_balances === undefined &&
+          existing?.invert_balances == null &&
           !a.invert_balances
         ) {
           if (!fields.invert_balances) {
-            fields.invert_balances = { before: existing?.invert_balances };
+            fields.invert_balances = { before: existing?.invert_balances ?? undefined };
           }
           next.invert_balances = true;
           badge.inverted = true;
@@ -202,10 +199,12 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           meta?.status === "unknown" &&
           (meta.closed_label || (meta.ended_early && a.latest_balance === 0)),
         );
+        const closedExplicitlyCleared = Boolean(latestCleared[a.name]?.includes("closed_on"));
         if (
           a.balances > 0 &&
           !a.skip_balances &&
-          existing?.closed_on === undefined &&
+          !existing?.closed_on &&
+          !closedExplicitlyCleared &&
           !a.closed_on &&
           meta?.status !== "open" &&
           meta?.status !== "conflict" &&
@@ -213,7 +212,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           (closedByMeta || closedByDecision)
         ) {
           if (!fields.closed_on) {
-            fields.closed_on = { before: existing?.closed_on };
+            fields.closed_on = { before: existing?.closed_on ?? undefined };
           }
           next.closed_on = suggestedDate;
           badge.closedOn = suggestedDate;
@@ -222,22 +221,26 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
         }
 
         if (changed) {
-          nextAutoFill.set(a.name, { badge: rebuildBadge(badge, fields), fields });
+          nextAutoFill[a.name] = {
+            badge: rebuildBadge(badge, fields),
+            fields,
+            created_mapping: priorEntry ? priorEntry.created_mapping : !hadMapping,
+          };
           updatedMappings[a.name] = next;
           anyChanged = true;
         }
       }
 
       if (!anyChanged) return null;
-      setAutoFillSync(nextAutoFill);
+      w.setAutoFilled(nextAutoFill);
       return { mappings: updatedMappings };
     });
   };
 
   const undoAutoFill = () => {
-    const snapshot = autoFillRef.current;
-    if (!snapshot.size) return;
-    setAutoFillSync(new Map());
+    const snapshot = Object.entries(w.getLatestState().autoFilled);
+    if (!snapshot.length) return;
+    w.setAutoFilled({});
     w.edit((liveInput) => {
       const restored: Record<string, AccountMapping> = { ...liveInput.mappings };
       let changed = false;
@@ -248,8 +251,9 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
         if (entry.fields.type) {
           if (entry.fields.type.beforeType === undefined) delete next.account_type;
           else next.account_type = entry.fields.type.beforeType;
-          if (entry.fields.type.beforeAsset === undefined) delete next.asset_kind;
-          else next.asset_kind = entry.fields.type.beforeAsset;
+          const beforeAsset = entry.fields.type.beforeAsset ?? null;
+          if (beforeAsset === null) delete next.asset_kind;
+          else next.asset_kind = beforeAsset;
           changed = true;
         }
         if (entry.fields.invert_balances) {
@@ -262,18 +266,21 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           else next.closed_on = entry.fields.closed_on.before;
           changed = true;
         }
-        if (Object.keys(next).length === 1 && next.target === "new") delete restored[name];
-        else restored[name] = next;
+        if (entry.created_mapping === true && Object.keys(next).length === 1 && next.target === "new") {
+          delete restored[name];
+        } else {
+          restored[name] = next;
+        }
       }
       return changed ? { mappings: restored } : null;
     });
   };
 
   const badgeMap = new Map<string, AutoFillBadge>();
-  for (const [name, entry] of autoFill) badgeMap.set(name, entry.badge);
+  for (const [name, entry] of autoFillEntries) badgeMap.set(name, entry.badge);
 
-  const autoFillCounts = autoFill.size
-    ? Array.from(autoFill.values()).reduce((acc, entry) => {
+  const autoFillCounts = autoFillEntries.length
+    ? autoFillEntries.reduce((acc, [, entry]) => {
       if (entry.fields.type) acc.types++;
       if (entry.fields.closed_on) acc.closures++;
       if (entry.fields.invert_balances) acc.signFlips++;
@@ -314,11 +321,11 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
         ? { target: changes.target }
         : { ...local, target, ...changes };
 
-      const priorEntry = autoFillRef.current.get(name);
+      const priorEntry = Object.hasOwn(latest.autoFilled, name) ? latest.autoFilled[name] : undefined;
       if (priorEntry) {
-        const nextAutoFill = new Map(autoFillRef.current);
+        const nextAutoFill: Record<string, AutoFillAccountEntry> = { ...latest.autoFilled };
         if (changes.target !== undefined) {
-          nextAutoFill.delete(name);
+          delete nextAutoFill[name];
         } else {
           const fields: AutoFillFieldOwnership = { ...priorEntry.fields };
           if (changes.account_type !== undefined || changes.asset_kind !== undefined) {
@@ -337,12 +344,35 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           if (changes.invert_balances !== undefined) delete fields.invert_balances;
           if (changes.closed_on !== undefined) delete fields.closed_on;
           if (hasOwnedFields(fields)) {
-            nextAutoFill.set(name, { badge: rebuildBadge(priorEntry.badge, fields), fields });
+            nextAutoFill[name] = {
+              badge: rebuildBadge(priorEntry.badge, fields),
+              fields,
+              created_mapping: priorEntry.created_mapping,
+            };
           } else {
-            nextAutoFill.delete(name);
+            delete nextAutoFill[name];
           }
         }
-        setAutoFillSync(nextAutoFill);
+        w.setAutoFilled(nextAutoFill);
+      }
+
+      if (changes.target !== undefined && Object.hasOwn(latest.clearedFields, name)) {
+        const nextCleared: Record<string, ClearedField[]> = { ...latest.clearedFields };
+        delete nextCleared[name];
+        w.setClearedFields(nextCleared);
+      } else if (changes.closed_on !== undefined) {
+        const existingCleared = latest.clearedFields[name] ?? [];
+        if (changes.closed_on === null) {
+          if (!existingCleared.includes("closed_on")) {
+            w.setClearedFields({ ...latest.clearedFields, [name]: [...existingCleared, "closed_on"] });
+          }
+        } else if (existingCleared.includes("closed_on")) {
+          const remaining = existingCleared.filter((f) => f !== "closed_on");
+          const nextCleared: Record<string, ClearedField[]> = { ...latest.clearedFields };
+          if (remaining.length) nextCleared[name] = remaining;
+          else delete nextCleared[name];
+          w.setClearedFields(nextCleared);
+        }
       }
 
       const resolutions = { ...liveInput.resolutions };
@@ -422,7 +452,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           <button className="btn btn-sm" disabled={w.checking || !w.isWritable} onClick={connect}><Icon name="plus" size={13} /> Connect a bank</button>
         </div>
       </header>
-      {autoFill.size > 0 && autoFillSummary && (
+      {autoFillEntries.length > 0 && autoFillSummary && (
         <div className="migration-note migration-between autofill-banner" role="status">
           <span className="migration-icon-line">
             <Icon name="sparkles" size={14} /> Auto-filled {autoFillSummary}
@@ -495,6 +525,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           w={w}
           plan={plan}
           badges={badgeMap}
+          autosaveMode={w.previewOnly ? "preview" : (w.draftOptOut || !w.options.saved_imports) ? "unsaved" : "saved"}
           onEditAccount={editAccount}
           onConfirmReady={(readyAccounts) => {
             w.confirmAccounts(readyAccounts);
@@ -670,9 +701,9 @@ function AccountRow({ w, account: a, plan, advisor, autoFillBadge, onEditAccount
                   <input type="date" aria-label={"Closing date for " + a.name} className="input" min={a.to}
                     max={new Date().toISOString().slice(0, 10)} value={local?.closed_on ?? ""}
                     onChange={(e) => patch({ closed_on: e.target.value || null })} />
-                  {(meta?.suggested_closed_on ?? meta?.closed_on) && (meta?.suggested_closed_on ?? meta?.closed_on) !== local?.closed_on && (
-                    <button className="btn btn-sm" disabled={w.checking || w.stale} onClick={() => patch({ closed_on: (meta?.suggested_closed_on ?? meta?.closed_on)! })}>
-                      Use {meta?.suggested_closed_on ?? meta?.closed_on}
+                  {meta?.suggested_closed_on && meta.suggested_closed_on !== local?.closed_on && (
+                    <button className="btn btn-sm" disabled={w.checking || w.stale} onClick={() => patch({ closed_on: meta.suggested_closed_on! })}>
+                      Use {meta.suggested_closed_on}
                     </button>
                   )}
                   {local?.closed_on && <button className="migration-link" onClick={() => patch({ closed_on: null })}>Clear</button>}

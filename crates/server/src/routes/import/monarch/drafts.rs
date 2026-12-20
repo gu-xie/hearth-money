@@ -46,6 +46,63 @@ enum Step {
     Review,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ClearedField {
+    InvertBalances,
+    ClosedOn,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AutoFillBadge {
+    confidence: f64,
+    #[serde(default, rename = "typeLabel", skip_serializing_if = "Option::is_none")]
+    type_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inverted: Option<bool>,
+    #[serde(default, rename = "closedOn", skip_serializing_if = "Option::is_none")]
+    closed_on: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AutoFillTypeOwner {
+    #[serde(default, rename = "beforeType", skip_serializing_if = "Option::is_none")]
+    before_type: Option<AccountType>,
+    #[serde(default, rename = "beforeAsset", skip_serializing_if = "Option::is_none")]
+    before_asset: Option<AssetKind>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AutoFillBoolOwner {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AutoFillDateOwner {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct AutoFillFields {
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    account_type: Option<AutoFillTypeOwner>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invert_balances: Option<AutoFillBoolOwner>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closed_on: Option<AutoFillDateOwner>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AutoFillEntry {
+    badge: AutoFillBadge,
+    #[serde(default)]
+    fields: AutoFillFields,
+    #[serde(default)]
+    created_mapping: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Progress {
     step: Step,
@@ -59,6 +116,10 @@ struct Progress {
     accounts_reviewed: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     accounts_total: Option<usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    auto_filled: BTreeMap<String, AutoFillEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    cleared_fields: BTreeMap<String, Vec<ClearedField>>,
     #[serde(default)]
     revision: String,
     account: Option<String>,
