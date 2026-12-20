@@ -3466,10 +3466,10 @@ export const demoApi = {
         "The target vault changed or was already reset since confirmation opened. Reload vault summary and confirm again.",
       );
     }
-    state.demoVaultGeneration = currentGen + 1;
     if (!payload.acknowledge_permanent || payload.confirm_phrase !== "RESET VAULT") {
       throw new Error('Explicit confirmation required: set acknowledge_permanent=true and exact confirm_phrase="RESET VAULT".');
     }
+    state.demoVaultGeneration = currentGen + 1;
     const wiped_accounts = state.accounts.length;
     const wiped_transactions = state.transactions.length;
     const wiped_connections = state.connections.length;

@@ -686,7 +686,11 @@ export const VaultPage: React.FC = () => {
                   ? "Connecting…"
                   : activePrimary
                     ? "Offline"
-                    : "Not Paired"}
+                    : !hasAuthoritativeLoad
+                      ? loading
+                        ? "Checking…"
+                        : "Status Unavailable"
+                      : "Not Paired"}
             </span>
             {activePrimary && !isConnecting && (
               <button
@@ -1054,8 +1058,8 @@ export const VaultPage: React.FC = () => {
       </div>
 
       {isAdmin &&
+        hasAuthoritativeLoad &&
         !hasIncomingCode &&
-        !(!hasAuthoritativeLoad && Boolean(loadError)) &&
         !(!activePrimary && connected) &&
         (!activePrimary ? (
           <div className="card" style={{ padding: 20 }}>

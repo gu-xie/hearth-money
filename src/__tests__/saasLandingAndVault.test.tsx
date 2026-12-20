@@ -1454,10 +1454,12 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
     expect(window.location.hash).toBe("#/vault");
   });
 
-  it("M50: shows an error state with Retry instead of unpaired wizard when initial /vaults lookup returns 503", async () => {
+  it("M50: hides provisioning wizard and Not Paired badge during initial loading, 503 errors, and delayed Retry", async () => {
     setDemoAdapterMode(false);
     window.location.hash = "#/vault";
-    let failVaultLookup = true;
+    let mode: "initial" | "fail" | "retry" = "initial";
+    const initialResolvers: Array<(r: Response) => void> = [];
+    const retryResolvers: Array<(r: Response) => void> = [];
 
     vi.stubGlobal(
       "fetch",
@@ -1484,28 +1486,19 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
           );
         }
         if (url.includes("/vaults")) {
-          if (failVaultLookup) {
-            return Promise.resolve(jsonResponse({ error: "Vault service temporarily unavailable" }, 503));
+          if (mode === "initial") {
+            return new Promise<Response>((resolve) => {
+              initialResolvers.push(resolve);
+            });
           }
-          return Promise.resolve(
-            jsonResponse({
-              connected: true,
-              vaults: [
-                {
-                  id: "v-m50",
-                  household_id: "hh-1",
-                  device_name: "Recovered Mac",
-                  os: "macos",
-                  app_version: "0.15.0",
-                  is_primary: true,
-                  last_seen_at: "2026-12-20T00:00:00Z",
-                  revoked_at: null,
-                  created_at: "2026-12-20T00:00:00Z",
-                  connected: true,
-                },
-              ],
-            }),
-          );
+          if (mode === "fail") {
+            return Promise.resolve(
+              jsonResponse({ error: "Vault service temporarily unavailable" }, 503),
+            );
+          }
+          return new Promise<Response>((resolve) => {
+            retryResolvers.push(resolve);
+          });
         }
         return Promise.resolve(jsonResponse({}));
       }),
@@ -1517,13 +1510,56 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
       </AppProvider>,
     );
 
+    // 1. Initial delayed load: must show Checking…, never Not Paired or Link Your Computer
+    await waitFor(() => expect(initialResolvers.length).toBeGreaterThanOrEqual(1));
+    expect(screen.getByText(/Checking…/)).toBeInTheDocument();
+    expect(screen.queryByText(/^Not Paired$/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Link Your Computer/i)).not.toBeInTheDocument();
+
+    // 2. Initial lookup fails with 503: must show Status Unavailable + Retry, never Not Paired or wizard
+    mode = "fail";
+    await act(async () => {
+      for (const r of initialResolvers.splice(0)) {
+        r(jsonResponse({ error: "Vault service temporarily unavailable" }, 503));
+      }
+    });
     await waitFor(() => expect(screen.getByTestId("vault-load-error")).toBeInTheDocument());
+    expect(screen.getByText(/Status Unavailable/)).toBeInTheDocument();
+    expect(screen.queryByText(/^Not Paired$/)).not.toBeInTheDocument();
     expect(screen.queryByText(/No Privacy Vault is paired yet/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/Link Your Computer/i)).not.toBeInTheDocument();
 
-    // Clicking Retry recovers cleanly once the 503 clears and displays the paired vault
-    failVaultLookup = false;
+    // 3. Delayed Retry: must stay Checking… without flashing Link Your Computer
+    mode = "retry";
     fireEvent.click(screen.getByRole("button", { name: /^Retry$/i }));
+    await waitFor(() => expect(retryResolvers.length).toBeGreaterThanOrEqual(1));
+    expect(screen.getByText(/Checking…/)).toBeInTheDocument();
+    expect(screen.queryByText(/Link Your Computer/i)).not.toBeInTheDocument();
+
+    // 4. Retry succeeds -> renders paired vault cleanly
+    await act(async () => {
+      for (const r of retryResolvers.splice(0)) {
+        r(
+          jsonResponse({
+            connected: true,
+            vaults: [
+              {
+                id: "v-m50",
+                household_id: "hh-1",
+                device_name: "Recovered Mac",
+                os: "macos",
+                app_version: "0.15.0",
+                is_primary: true,
+                last_seen_at: "2026-12-20T00:00:00Z",
+                revoked_at: null,
+                created_at: "2026-12-20T00:00:00Z",
+                connected: true,
+              },
+            ],
+          }),
+        );
+      }
+    });
     await waitFor(() => expect(screen.getByText("Recovered Mac")).toBeInTheDocument());
     expect(screen.queryByTestId("vault-load-error")).not.toBeInTheDocument();
   });

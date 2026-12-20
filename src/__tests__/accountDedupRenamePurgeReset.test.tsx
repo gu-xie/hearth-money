@@ -350,4 +350,25 @@ describe("Account rename, joint-account dedup links, connection purge, and Reset
     fireEvent.click(screen.getByRole("button", { name: /Merge & Deduplicate/i }));
     await waitFor(() => expect(mergeSpy).toHaveBeenCalledWith("acct-1", "acct-dup-2", "merge-rev-1"));
   });
+
+  it("M51: rejected demo reset with wrong confirmation phrase does not consume vault_generation", async () => {
+    const summary = await api.getVaultSummary();
+    await expect(
+      api.resetVault({
+        confirm_phrase: "WRONG PHRASE",
+        acknowledge_permanent: true,
+        expected_vault_instance_id: summary.vault_instance_id,
+        expected_vault_generation: summary.vault_generation,
+      }),
+    ).rejects.toThrow(/Explicit confirmation required/i);
+
+    // Retrying with the original summary's vault_generation must still succeed!
+    const result = await api.resetVault({
+      confirm_phrase: "RESET VAULT",
+      acknowledge_permanent: true,
+      expected_vault_instance_id: summary.vault_instance_id,
+      expected_vault_generation: summary.vault_generation,
+    });
+    expect(result.reset).toBe(true);
+  });
 });

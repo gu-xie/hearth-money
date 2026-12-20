@@ -1322,6 +1322,40 @@ fn candidate_provider_identity(cand: &DedupCandidate) -> (Option<String>, String
     (mask, label)
 }
 
+/// Order-independent maximum-cardinality bipartite matching (Kuhn's augmenting-path algorithm).
+fn max_bipartite_matching(left_n: usize, right_n: usize, adj: &[Vec<usize>]) -> usize {
+    fn dfs(
+        u: usize,
+        adj: &[Vec<usize>],
+        visited: &mut [bool],
+        match_r: &mut [Option<usize>],
+    ) -> bool {
+        for &v in &adj[u] {
+            if visited[v] {
+                continue;
+            }
+            visited[v] = true;
+            if match_r[v].is_none_or(|prev_u| dfs(prev_u, adj, visited, match_r)) {
+                match_r[v] = Some(u);
+                return true;
+            }
+        }
+        false
+    }
+    let mut match_r: Vec<Option<usize>> = vec![None; right_n];
+    let mut matched = 0usize;
+    for u in 0..left_n {
+        if adj[u].is_empty() {
+            continue;
+        }
+        let mut visited = vec![false; right_n];
+        if dfs(u, adj, &mut visited, &mut match_r) {
+            matched += 1;
+        }
+    }
+    matched
+}
+
 fn count_overlapping_transactions(
     conn: &rusqlite::Connection,
     candidate_id: &str,
@@ -1364,34 +1398,49 @@ fn count_overlapping_transactions(
             last_idx_by_ext.insert(ext, idx);
         }
     }
-    let mut used_ids: HashSet<String> = HashSet::new();
-    let mut matches = 0usize;
-    for (idx, inc) in incoming_txs.iter().enumerate() {
-        if inc
-            .external_id
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .and_then(|ext| last_idx_by_ext.get(ext))
-            .is_some_and(|&last| last != idx)
-        {
-            continue;
-        }
-        if let Some((ex_id, _, _, _, _, _)) = existing.iter().find(|(ex_id, date, amt, merch, raw, curr)| {
-            !used_ids.contains(ex_id)
-                && curr.eq_ignore_ascii_case(&inc.currency)
-                && date == &inc.posted_date
-                && *amt == inc.amount_cents
-                && merchant_similarity(merch, &inc.merchant_name)
+    let canonical_incoming: Vec<&ConnectorTransaction> = incoming_txs
+        .iter()
+        .enumerate()
+        .filter(|(idx, inc)| {
+            !inc.external_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .and_then(|ext| last_idx_by_ext.get(ext))
+                .is_some_and(|&last| last != *idx)
+        })
+        .map(|(_, inc)| *inc)
+        .collect();
+
+    // H72: Index existing transactions by (posted_date, amount_cents, currency) and use
+    // order-independent maximum-cardinality bipartite matching so greedy ordering can never
+    // undercount overlaps and drop private evidence.
+    let mut right_by_bucket: HashMap<(&str, i64, String), Vec<usize>> = HashMap::new();
+    for (r_idx, (_, date, amt, _, _, curr)) in existing.iter().enumerate() {
+        right_by_bucket
+            .entry((date.as_str(), *amt, curr.to_ascii_uppercase()))
+            .or_default()
+            .push(r_idx);
+    }
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); canonical_incoming.len()];
+    for (l_idx, inc) in canonical_incoming.iter().enumerate() {
+        if let Some(bucket) = right_by_bucket.get(&(
+            inc.posted_date.as_str(),
+            inc.amount_cents,
+            inc.currency.to_ascii_uppercase(),
+        )) {
+            for &r_idx in bucket {
+                let (_, _, _, merch, raw, _) = &existing[r_idx];
+                let sim = merchant_similarity(merch, &inc.merchant_name)
                     .max(merchant_similarity(raw, &inc.raw_name))
                     .max(merchant_similarity(merch, &inc.raw_name))
-                    .max(merchant_similarity(raw, &inc.merchant_name))
-                    >= 0.70
-        }) {
-            used_ids.insert(ex_id.clone());
-            matches += 1;
+                    .max(merchant_similarity(raw, &inc.merchant_name));
+                if sim >= 0.70 {
+                    adj[l_idx].push(r_idx);
+                }
+            }
         }
     }
-    matches
+    max_bipartite_matching(canonical_incoming.len(), existing.len(), &adj)
 }
 
 enum DedupLookupResult {
@@ -2406,25 +2455,34 @@ fn count_account_tx_overlap(
     };
     let a_txs = load(acct_a);
     let b_txs = load(acct_b);
-    let mut used: HashSet<String> = HashSet::new();
-    let mut count = 0usize;
-    for (_, date_a, amt_a, merch_a, raw_a, curr_a) in &a_txs {
-        if let Some((id_b, _, _, _, _, _)) = b_txs.iter().find(|(id_b, date_b, amt_b, merch_b, raw_b, curr_b)| {
-            !used.contains(id_b)
-                && curr_a.eq_ignore_ascii_case(curr_b)
-                && date_a == date_b
-                && amt_a == amt_b
-                && merchant_similarity(merch_a, merch_b)
+    // H72: Use order-independent maximum-cardinality bipartite matching for manual duplicate suggestions too.
+    let mut b_by_bucket: HashMap<(&str, i64, String), Vec<usize>> = HashMap::new();
+    for (r_idx, (_, date_b, amt_b, _, _, curr_b)) in b_txs.iter().enumerate() {
+        b_by_bucket
+            .entry((date_b.as_str(), *amt_b, curr_b.to_ascii_uppercase()))
+            .or_default()
+            .push(r_idx);
+    }
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); a_txs.len()];
+    for (l_idx, (_, date_a, amt_a, merch_a, raw_a, curr_a)) in a_txs.iter().enumerate() {
+        if let Some(bucket) = b_by_bucket.get(&(
+            date_a.as_str(),
+            *amt_a,
+            curr_a.to_ascii_uppercase(),
+        )) {
+            for &r_idx in bucket {
+                let (_, _, _, merch_b, raw_b, _) = &b_txs[r_idx];
+                let sim = merchant_similarity(merch_a, merch_b)
                     .max(merchant_similarity(raw_a, raw_b))
                     .max(merchant_similarity(merch_a, raw_b))
-                    .max(merchant_similarity(raw_a, merch_b))
-                    >= 0.70
-        }) {
-            used.insert(id_b.clone());
-            count += 1;
+                    .max(merchant_similarity(raw_a, merch_b));
+                if sim >= 0.70 {
+                    adj[l_idx].push(r_idx);
+                }
+            }
         }
     }
-    count
+    max_bipartite_matching(a_txs.len(), b_txs.len(), &adj)
 }
 
 #[derive(Debug)]

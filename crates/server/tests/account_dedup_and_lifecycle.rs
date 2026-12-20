@@ -7903,3 +7903,371 @@ async fn test_astra_round14_h69_to_h71() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn test_astra_round15_h72_to_h75() {
+    use hearth_connectors::reconcile::{apply_reconciliation_to_db, ReconcileConfig};
+    use hearth_connectors::ConnectorTransaction;
+
+    let (state, app, cookie_admin, cookie_member) = setup_household_with_two_users().await;
+    let feeds: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_fake_simplefin(Arc::clone(&feeds)).await;
+
+    // --- H72: Maximum-cardinality overlap counting protects private accounts from greedy undercount ---
+    feeds.lock().unwrap().insert(
+        "h72_primary".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h72-p1",
+                "name": "Primary Ledger",
+                "currency": "USD",
+                "balance": "1200.00",
+                "balance-date": 1739577600,
+                "org": { "name": "TransitBank", "domain": "transitbank.example" },
+                "transactions": [
+                    { "id": "h72-p-1", "posted": 1739491200, "amount": "-8.50", "description": "Metro Coffee" },
+                    { "id": "h72-p-2", "posted": 1739491200, "amount": "-8.50", "description": "Metro Transit" }
+                ]
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "h72_secondary".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h72-s1",
+                "name": "Secondary Alias",
+                "currency": "USD",
+                "balance": "1200.00",
+                "balance-date": 1739577600,
+                "org": { "name": "TransitBank", "domain": "transitbank.example" },
+                "transactions": [
+                    { "id": "h72-s-1", "posted": 1739491200, "amount": "-8.50", "description": "Metro" },
+                    { "id": "h72-s-2", "posted": 1739491200, "amount": "-8.50", "description": "Metro Coffee" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h72_p) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H72 Primary",
+            "credentials": { "access_url": format!("{base_url}/feed/h72_primary") }
+        })),
+    )
+    .await;
+    let h72_p_conn = c_h72_p["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h72_p_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h72_p_acct: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h72_p_conn], |r| r.get(0))
+        .unwrap();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h72_p_acct}"),
+        Some(&cookie_admin),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (_, _, c_h72_s) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H72 Secondary",
+            "credentials": { "access_url": format!("{base_url}/feed/h72_secondary") }
+        })),
+    )
+    .await;
+    let h72_s_conn = c_h72_s["id"].as_str().unwrap().to_string();
+    let (st, _, sync_h72) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h72_s_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        sync_h72["deduplicated_accounts"].as_u64(),
+        Some(1),
+        "H72: max-card overlap counting must find 2 overlaps and deduplicate private account: {sync_h72}"
+    );
+    let (_, _, member_accts_h72) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_member), None).await;
+    assert!(
+        !member_accts_h72.to_string().contains("Secondary Alias"),
+        "H72: secondary feed must not leak private account as Shared: {member_accts_h72}"
+    );
+
+    // --- H73: Unbound pending rows (after feed promotion, empty removed list) still get optimal settlement ---
+    for (suffix, b_first) in [("bc", true), ("cb", false)] {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let admin_id: String = conn
+            .query_row("SELECT id FROM users WHERE role = 'admin' LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let acct_id = format!("a-h73-{suffix}");
+        let now = "2026-04-03T12:00:00Z";
+        conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, account_type, institution_name, currency, current_balance_cents, is_hidden, created_at, updated_at)
+             VALUES (?1, ?2, 'shared', 'H73 Card', 'credit', 'Chase', 'USD', -2250, 0, ?3, ?3)",
+            rusqlite::params![&acct_id, &admin_id, now],
+        )
+        .unwrap();
+        // Both pending rows have external_id = NULL (as occurs after feed promotion)
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, is_pending, is_reviewed, is_hidden, is_transfer, user_locked_category, created_at, updated_at)
+             VALUES (?1, ?2, NULL, 'fp-h73-p1', '2026-04-01', -1250, 'USD', 'CORNER CAFE', 'Corner Cafe', 'H73 P1 12.50', 1, 1, 0, 0, 0, ?3, ?3),
+                    (?4, ?2, NULL, 'fp-h73-p2', '2026-04-02', -1000, 'USD', 'CORNER CAFE', 'Corner Cafe', 'H73 P2 10.00', 1, 1, 0, 0, 0, ?3, ?3)",
+            rusqlite::params![
+                format!("t-h73-p1-{suffix}"),
+                &acct_id,
+                now,
+                format!("t-h73-p2-{suffix}"),
+            ],
+        )
+        .unwrap();
+
+        let tx_b = ConnectorTransaction {
+            external_id: Some("sfin-h73-b".to_string()),
+            account_external_id: "sfin-acct-h73".to_string(),
+            posted_date: "2026-04-02".to_string(),
+            authorized_date: None,
+            amount_cents: -1250,
+            currency: "USD".to_string(),
+            raw_name: "CORNER CAFE".to_string(),
+            merchant_name: "Corner Cafe".to_string(),
+            is_pending: false,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        };
+        let tx_c = ConnectorTransaction {
+            external_id: Some("sfin-h73-c".to_string()),
+            account_external_id: "sfin-acct-h73".to_string(),
+            posted_date: "2026-04-03".to_string(),
+            authorized_date: None,
+            amount_cents: -1000,
+            currency: "USD".to_string(),
+            raw_name: "CORNER CAFE".to_string(),
+            merchant_name: "Corner Cafe".to_string(),
+            is_pending: false,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        };
+        let incoming = if b_first { vec![tx_b, tx_c] } else { vec![tx_c, tx_b] };
+        let summary = apply_reconciliation_to_db(conn, &acct_id, &incoming, &[], &ReconcileConfig::default()).unwrap();
+        assert_eq!(summary.promoted_pending, 2, "H73 ({suffix}): BOTH unbound pending rows must promote: {summary:?}");
+        assert_eq!(summary.inserted, 0, "H73 ({suffix}): zero duplicate inserts expected");
+        let rows: Vec<(Option<String>, i64, String)> = conn
+            .prepare("SELECT external_id, amount_cents, notes FROM transactions WHERE account_id = ?1 ORDER BY external_id ASC")
+            .unwrap()
+            .query_map([&acct_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (Some("sfin-h73-b".to_string()), -1250, "H73 P1 12.50".to_string()),
+                (Some("sfin-h73-c".to_string()), -1000, "H73 P2 10.00".to_string()),
+            ],
+            "H73 ({suffix}): P1->B and P2->C must both preserve annotations with empty removed list: {rows:?}"
+        );
+    }
+
+    // --- H74: Historical backfill [Metro, Metro Coffee] vs [Metro Coffee, Metro] inserts ZERO duplicates ---
+    for (suffix, fuzzy_first) in [("fm", true), ("mf", false)] {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let admin_id: String = conn
+            .query_row("SELECT id FROM users WHERE role = 'admin' LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let acct_id = format!("a-h74-{suffix}");
+        let now = "2026-04-02T12:00:00Z";
+        conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, account_type, institution_name, currency, current_balance_cents, is_hidden, created_at, updated_at)
+             VALUES (?1, ?2, 'shared', 'H74 Checking', 'checking', 'Chase', 'USD', 50000, 0, ?3, ?3)",
+            rusqlite::params![&acct_id, &admin_id, now],
+        )
+        .unwrap();
+        // Metro Coffee is newer than Metro Transit so greedy query order visits Metro Coffee first
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, is_pending, is_reviewed, is_hidden, is_transfer, user_locked_category, created_at, updated_at)
+             VALUES (?1, ?2, NULL, 'fp-h74-coffee', '2026-04-02', -850, 'USD', 'Metro Coffee', 'Metro Coffee', 'coffee note', 0, 1, 0, 0, 0, '2026-04-02T12:05:00Z', '2026-04-02T12:05:00Z'),
+                    (?3, ?2, NULL, 'fp-h74-transit', '2026-04-02', -850, 'USD', 'Metro Transit', 'Metro Transit', 'transit note', 0, 1, 0, 0, 0, '2026-04-02T12:00:00Z', '2026-04-02T12:00:00Z')",
+            rusqlite::params![
+                format!("t-h74-coffee-{suffix}"),
+                &acct_id,
+                format!("t-h74-transit-{suffix}"),
+            ],
+        )
+        .unwrap();
+
+        let tx_metro = ConnectorTransaction {
+            external_id: Some("h74-ext-metro".to_string()),
+            account_external_id: "h74-acct".to_string(),
+            posted_date: "2026-04-02".to_string(),
+            authorized_date: None,
+            amount_cents: -850,
+            currency: "USD".to_string(),
+            raw_name: "Metro".to_string(),
+            merchant_name: "Metro".to_string(),
+            is_pending: false,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        };
+        let tx_coffee = ConnectorTransaction {
+            external_id: Some("h74-ext-coffee".to_string()),
+            account_external_id: "h74-acct".to_string(),
+            posted_date: "2026-04-02".to_string(),
+            authorized_date: None,
+            amount_cents: -850,
+            currency: "USD".to_string(),
+            raw_name: "Metro Coffee".to_string(),
+            merchant_name: "Metro Coffee".to_string(),
+            is_pending: false,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        };
+        let incoming = if fuzzy_first {
+            vec![tx_metro, tx_coffee]
+        } else {
+            vec![tx_coffee, tx_metro]
+        };
+        let summary = apply_reconciliation_to_db(conn, &acct_id, &incoming, &[], &ReconcileConfig::default()).unwrap();
+        assert_eq!(summary.inserted, 0, "H74 ({suffix}): backfill must insert zero duplicates: {summary:?}");
+        assert_eq!(summary.skipped_duplicates, 2, "H74 ({suffix}): both historical rows must match");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM transactions WHERE account_id = ?1", [&acct_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2, "H74 ({suffix}): exactly 2 rows must remain in ledger");
+    }
+
+    // --- H75: Undo after promoted-feed backfill reconciles edits without duplicating deleted purchase ---
+    feeds.lock().unwrap().insert(
+        "h75_feed_a".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h75-a",
+                "name": "H75 Joint Checking 7575",
+                "currency": "USD",
+                "balance": "1000.00",
+                "balance-date": 1739577600,
+                "org": { "name": "CedarBank", "domain": "cedarbank.example" },
+                "transactions": [
+                    { "id": "h75-a-t1", "posted": 1739491200, "amount": "-27.50", "description": "CEDAR ROASTERS" }
+                ]
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "h75_feed_b".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h75-b",
+                "name": "H75 Joint Checking 7575",
+                "currency": "USD",
+                "balance": "1000.00",
+                "balance-date": 1739577600,
+                "org": { "name": "CedarBank", "domain": "cedarbank.example" },
+                "transactions": [
+                    { "id": "h75-b-t1", "posted": 1739491200, "amount": "-27.50", "description": "CEDAR ROASTERS" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h75_a) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H75 Feed A",
+            "credentials": { "access_url": format!("{base_url}/feed/h75_feed_a") }
+        })),
+    )
+    .await;
+    let h75_ca = c_h75_a["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h75_ca}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, c_h75_b) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_member),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H75 Feed B",
+            "credentials": { "access_url": format!("{base_url}/feed/h75_feed_b") }
+        })),
+    )
+    .await;
+    let h75_cb = c_h75_b["id"].as_str().unwrap().to_string();
+    let (st, _, sync_b1) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h75_cb}/sync"), Some(&cookie_member), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sync_b1["deduplicated_accounts"].as_u64(), Some(1));
+
+    let (h75_acct, h75_tx_a): (String, String) = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT t.account_id, t.id FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE a.connection_id = ?1",
+            [&h75_ca],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    // Annotate and delete on primary feed A
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/transactions/{h75_tx_a}"),
+        Some(&cookie_admin),
+        Some(json!({ "notes": "beans for espresso" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/transactions/{h75_tx_a}"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    // Disconnect A -> promotes B, then sync B (reimports purchase under B's provider ID `h75-b-t1`)
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/connections/{h75_ca}"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h75_cb}/sync"), Some(&cookie_member), None).await;
+    assert_eq!(st, StatusCode::OK);
+    // Now Alex invokes Undo -> MUST reconcile edits onto B's single row without duplicating!
+    let (st, _, _) = send_json(&app, Method::POST, "/api/v1/undo", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h75_rows: Vec<(Option<String>, String)> = {
+        let db = state.lock_db().unwrap();
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT external_id, notes FROM transactions WHERE account_id = ?1")
+            .unwrap();
+        stmt.query_map([&h75_acct], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        h75_rows,
+        vec![(Some("h75-b-t1".to_string()), "beans for espresso".to_string())],
+        "H75: Undo after promoted-feed reimport must reconcile onto single row without duplicating: {h75_rows:?}"
+    );
+
+    server_handle.abort();
+}

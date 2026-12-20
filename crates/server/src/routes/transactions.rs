@@ -1165,11 +1165,77 @@ async fn undo_last_operation(
                             .ok()
                             .flatten()
                         });
-                    match (same_feed, existing_same_ext_id) {
-                        (true, Some(existing_id)) => {
-                            // H53/H58: The same provider already reimported this purchase before Undo.
-                            // Refuse to overwrite newer user edits (including edits made by another
-                            // household member on a shared account) and leave the Undo record unconsumed.
+                    let reconcile_target_id: Option<String> = if same_feed {
+                        existing_same_ext_id.clone()
+                    } else {
+                        None
+                    };
+                    // H75: Even when the account switched feeds (e.g. primary A disconnected and
+                    // secondary B promoted) or external_id rotated before Undo, check whether a
+                    // matching reimported transaction already exists on the account so Undo
+                    // reconciles onto it (with full H58/H64/M48 conflict checks) instead of
+                    // inserting a duplicate purchase.
+                    let reconcile_target_id = if let Some(id) = reconcile_target_id {
+                        Some(id)
+                    } else {
+                        let mut cand_stmt = conn.prepare(
+                            "SELECT id, fingerprint, merchant_name, raw_name
+                             FROM transactions
+                             WHERE account_id = ?1
+                               AND parent_transaction_id IS NULL
+                               AND posted_date = ?2
+                               AND amount_cents = ?3
+                               AND UPPER(currency) = UPPER(?4)
+                               AND is_pending = ?5",
+                        )?;
+                        let cands: Vec<(String, String, String, String)> = cand_stmt
+                            .query_map(
+                                rusqlite::params![
+                                    &prev.account_id,
+                                    &prev.posted_date,
+                                    prev.amount_cents,
+                                    &prev.currency,
+                                    i32::from(prev.is_pending),
+                                ],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                            )?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let matching: Vec<String> = cands
+                            .into_iter()
+                            .filter(|(_, fp, merch, raw)| {
+                                *fp == prev.fingerprint
+                                    || hearth_connectors::reconcile::merchant_similarity(
+                                        merch,
+                                        &prev.merchant_name,
+                                    )
+                                    .max(hearth_connectors::reconcile::merchant_similarity(
+                                        raw,
+                                        &prev.raw_name,
+                                    ))
+                                    .max(hearth_connectors::reconcile::merchant_similarity(
+                                        merch,
+                                        &prev.raw_name,
+                                    ))
+                                    .max(hearth_connectors::reconcile::merchant_similarity(
+                                        raw,
+                                        &prev.merchant_name,
+                                    ))
+                                        >= 0.80
+                            })
+                            .map(|(id, _, _, _)| id)
+                            .collect();
+                        if matching.len() > 1 {
+                            return Err(ApiError::conflict(
+                                "Cannot undo deletion because multiple matching reimported transactions already exist on this account.",
+                            ));
+                        }
+                        matching.into_iter().next()
+                    };
+
+                    if let Some(existing_id) = reconcile_target_id {
+                            // H53/H58/H64/H75: The provider (same or promoted feed) already
+                            // reimported this purchase before Undo. Refuse to overwrite newer
+                            // user edits and leave the Undo record unconsumed.
                             let existing_tx =
                                 load_visible_transaction_by_id(conn, &existing_id, &user.id)?
                                     .ok_or_else(|| {
@@ -1224,14 +1290,12 @@ async fn undo_last_operation(
                             target.id = existing_id;
                             restore_transaction_fields(conn, &target)?;
                             format!("Reconciled restored edits onto {}", prev.merchant_name)
+                    } else {
+                        if !same_feed || existing_same_ext_id.is_some() {
+                            prev.external_id = None;
                         }
-                        (same_feed, existing) => {
-                            if !same_feed || existing.is_some() {
-                                prev.external_id = None;
-                            }
-                            insert_transaction_row(conn, &prev)?;
-                            format!("Restored deleted transaction {}", prev.merchant_name)
-                        }
+                        insert_transaction_row(conn, &prev)?;
+                        format!("Restored deleted transaction {}", prev.merchant_name)
                     }
                 } else {
                     "Skipped restore because the account was removed".to_string()
