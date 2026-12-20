@@ -555,4 +555,112 @@ describe("Vault Pairing, Relay Proxy & Managed AI Proxy", () => {
     expect(offlineRes.status).toBe(503);
     expect(await offlineRes.json()).toMatchObject({ code: "vault_offline" });
   });
+
+  it("H93: requires explicit replace_primary to replace an existing primary vault and blocks pairing in Managed Cloud mode", async () => {
+    const store = new InMemoryControlPlaneStore();
+    const { user, household } = await store.createUserWithNewHousehold({
+      googleSub: "sub-h93-admin",
+      email: "h93-admin@example.com",
+      displayName: "H93 Admin",
+      avatarUrl: null,
+      platformRole: "user",
+      householdName: "H93 Home",
+      maxMembers: 5,
+      trialDays: 30,
+      comped: false,
+    });
+    const sessionToken = "sess-h93-admin";
+    await store.createSession({
+      tokenHash: await sha256Hex(sessionToken),
+      userId: user.id,
+      activeHouseholdId: household.id,
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    });
+
+    const app = createApp({ store });
+    const env = makeEnv();
+    const adminHeaders = {
+      host: "hearthmoney.app",
+      origin: "https://hearthmoney.app",
+      "content-type": "application/json",
+      cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+    };
+
+    // 1. Pair first primary vault
+    const init1 = await app.request(
+      "https://hearthmoney.app/api/v1/vaults/pair/init",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ device_name: "Original Mac", os: "macos", app_version: "0.15.0" }),
+      },
+      env,
+    );
+    const { code: code1 } = (await init1.json()) as { code: string };
+    const confirm1 = await app.request(
+      "https://hearthmoney.app/api/v1/vaults/pair/confirm",
+      { method: "POST", headers: adminHeaders, body: JSON.stringify({ code: code1 }) },
+      env,
+    );
+    expect(confirm1.status).toBe(200);
+    const { vault: vault1 } = (await confirm1.json()) as { vault: { id: string } };
+
+    // 2. Second device initiates pairing; confirming WITHOUT replace_primary: true MUST fail 409
+    //    without revoking Original Mac and without consuming code2.
+    const init2 = await app.request(
+      "https://hearthmoney.app/api/v1/vaults/pair/init",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ device_name: "Replacement Mac", os: "macos", app_version: "0.15.0" }),
+      },
+      env,
+    );
+    const { code: code2 } = (await init2.json()) as { code: string };
+    const unapproved = await app.request(
+      "https://hearthmoney.app/api/v1/vaults/pair/confirm",
+      { method: "POST", headers: adminHeaders, body: JSON.stringify({ code: code2 }) },
+      env,
+    );
+    expect(unapproved.status).toBe(409);
+    const primaryAfterBlocked = await store.findPrimaryVault(household.id);
+    expect(primaryAfterBlocked?.id).toBe(vault1.id);
+
+    // 3. Explicit replace_primary: true succeeds using the still-valid code2
+    const approved = await app.request(
+      "https://hearthmoney.app/api/v1/vaults/pair/confirm",
+      {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ code: code2, replace_primary: true }),
+      },
+      env,
+    );
+    expect(approved.status).toBe(200);
+    const primaryAfterApproved = await store.findPrimaryVault(household.id);
+    expect(primaryAfterApproved?.device_name).toBe("Replacement Mac");
+
+    // 4. Managed Cloud Vault households reject local vault pairing with 409
+    await store.setHouseholdStorageMode(household.id, "cloud_vault");
+    const init3 = await app.request(
+      "https://hearthmoney.app/api/v1/vaults/pair/init",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ device_name: "Cloud Blocked Mac", os: "macos", app_version: "0.15.0" }),
+      },
+      env,
+    );
+    const { code: code3 } = (await init3.json()) as { code: string };
+    const cloudBlocked = await app.request(
+      "https://hearthmoney.app/api/v1/vaults/pair/confirm",
+      {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ code: code3, replace_primary: true }),
+      },
+      env,
+    );
+    expect(cloudBlocked.status).toBe(409);
+  });
 });

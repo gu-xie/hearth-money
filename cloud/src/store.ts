@@ -22,6 +22,17 @@ import type {
   WaitlistStatus,
 } from "./types";
 
+export class ExistingPrimaryVaultError extends Error {
+  readonly existingDeviceName: string;
+  constructor(existingDeviceName: string) {
+    super(
+      `A primary Privacy Vault (${existingDeviceName}) is already paired. Explicitly confirm replacement to revoke it.`,
+    );
+    this.name = "ExistingPrimaryVaultError";
+    this.existingDeviceName = existingDeviceName;
+  }
+}
+
 export interface ControlPlaneStore {
   // Users & Sessions
   findUserByGoogleSub(sub: string): Promise<CloudUser | null>;
@@ -130,6 +141,7 @@ export interface ControlPlaneStore {
     householdId: string;
     userId: string;
     deviceNameOverride?: string;
+    replacePrimary?: boolean;
     nowIso: string;
   }): Promise<VaultRecord | null>;
   pollAndConsumePairingCode(params: {
@@ -865,6 +877,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     householdId: string;
     userId: string;
     deviceNameOverride?: string;
+    replacePrimary?: boolean;
     nowIso: string;
   }): Promise<VaultRecord | null> {
     await this.db.query("BEGIN");
@@ -879,6 +892,18 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       if (!codeRow) {
         await this.db.query("ROLLBACK");
         return null;
+      }
+
+      const existingPrimaryRes = await this.db.query(
+        `SELECT id, device_name FROM vaults
+         WHERE household_id = $1 AND is_primary = TRUE AND revoked_at IS NULL
+         FOR UPDATE`,
+        [params.householdId],
+      );
+      if (existingPrimaryRes.rows.length > 0 && !params.replacePrimary) {
+        const existingName = String(existingPrimaryRes.rows[0].device_name ?? "Primary Vault");
+        await this.db.query("ROLLBACK");
+        throw new ExistingPrimaryVaultError(existingName);
       }
 
       // Revoke any previous active primary vault for this household.
@@ -1644,6 +1669,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
     householdId: string;
     userId: string;
     deviceNameOverride?: string;
+    replacePrimary?: boolean;
     nowIso: string;
   }): Promise<VaultRecord | null> {
     let target = null;
@@ -1654,6 +1680,13 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
       }
     }
     if (!target) return null;
+    for (const v of this.vaults.values()) {
+      if (v.household_id === params.householdId && v.is_primary && !v.revoked_at) {
+        if (!params.replacePrimary) {
+          throw new ExistingPrimaryVaultError(v.device_name);
+        }
+      }
+    }
     const now = new Date().toISOString();
     for (const v of this.vaults.values()) {
       if (v.household_id === params.householdId && v.is_primary && !v.revoked_at) {

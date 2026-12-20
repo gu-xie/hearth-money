@@ -298,7 +298,12 @@ export const VaultPage: React.FC = () => {
   };
 
   const confirmPairCode = useCallback(
-    async (rawCode: string, optionalDeviceName?: string, isAuto = false) => {
+    async (
+      rawCode: string,
+      optionalDeviceName?: string,
+      isAuto = false,
+      replacePrimary = false,
+    ) => {
       const trimmedCode = rawCode.trim();
       setPairError(null);
       if (!trimmedCode) {
@@ -311,6 +316,7 @@ export const VaultPage: React.FC = () => {
         const res = await api.confirmVaultPair({
           code: trimmedCode,
           device_name: optionalDeviceName?.trim() || undefined,
+          replace_primary: isAuto ? false : replacePrimary,
         });
         clearPendingPairCode();
         setIncomingCode("");
@@ -362,11 +368,16 @@ export const VaultPage: React.FC = () => {
     [beginVaultConnectionWatch, clearOptimisticPrimary, refreshVaultOverview],
   );
 
-  // H59: Pick up pairing codes delivered via same-tab navigation (e.g. `#/vault` ->
-  // `#/vault/pair?code=XXXX-YYYY`) without requiring a page reload, while retaining the
-  // `autoPairedCodeRef` duplicate-confirmation guard.
+  // H59/H93: Pick up pairing codes delivered via same-tab navigation (e.g. `#/vault` ->
+  // `#/vault/pair?code=XXXX-YYYY`) in Privacy Vault mode without requiring a page reload,
+  // while ignoring pairing URLs in Managed Cloud Vault mode.
   useEffect(() => {
     if (typeof window === "undefined") return;
+    if (isManagedCloudVault) {
+      clearPendingPairCode();
+      setIncomingCode("");
+      return;
+    }
     const syncUrlPairCode = () => {
       const nextCode = readUrlPairCode();
       if (!nextCode) return;
@@ -380,15 +391,34 @@ export const VaultPage: React.FC = () => {
       window.removeEventListener("hashchange", syncUrlPairCode);
       window.removeEventListener("popstate", syncUrlPairCode);
     };
-  }, []);
+  }, [isManagedCloudVault]);
 
-  // Streamlined one-click pairing: when launched from Hearth Vault with a code in the URL,
-  // automatically confirm and establish the connection without requiring an extra click.
+  // H93: Streamlined one-click automatic pairing ONLY for unpaired Privacy Vault households
+  // after authoritative vault status has loaded. Replacing an existing primary vault (or any
+  // Managed Cloud Vault household) must never auto-confirm without explicit administrator approval.
   useEffect(() => {
-    if (!isAdmin || !incomingCode || autoPairedCodeRef.current === incomingCode) return;
+    if (
+      !isAdmin ||
+      !incomingCode ||
+      isManagedCloudVault ||
+      !hasAuthoritativeLoad ||
+      loading ||
+      Boolean(activePrimary) ||
+      autoPairedCodeRef.current === incomingCode
+    ) {
+      return;
+    }
     autoPairedCodeRef.current = incomingCode;
-    void confirmPairCode(incomingCode, undefined, true);
-  }, [isAdmin, incomingCode, confirmPairCode]);
+    void confirmPairCode(incomingCode, undefined, true, false);
+  }, [
+    isAdmin,
+    incomingCode,
+    isManagedCloudVault,
+    hasAuthoritativeLoad,
+    loading,
+    activePrimary,
+    confirmPairCode,
+  ]);
 
   const handleDismissIncomingCode = () => {
     clearPendingPairCode();
@@ -401,7 +431,7 @@ export const VaultPage: React.FC = () => {
 
   const handleConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
-    await confirmPairCode(code, deviceName, false);
+    await confirmPairCode(code, deviceName, false, Boolean(activePrimary));
   };
 
   const handleRevoke = async (vaultId: string) => {
@@ -477,7 +507,11 @@ export const VaultPage: React.FC = () => {
           />
         </label>
         <button type="submit" className="btn btn-primary" disabled={pairing}>
-          {pairing ? "Confirming..." : "Confirm & Pair Vault"}
+          {pairing
+            ? "Confirming..."
+            : activePrimary
+              ? "Confirm & Replace Vault"
+              : "Confirm & Pair Vault"}
         </button>
       </form>
     </>
@@ -600,8 +634,8 @@ export const VaultPage: React.FC = () => {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Instant Pairing Card when launched directly from Hearth Vault */}
-      {isAdmin && hasIncomingCode && (
+      {/* Instant Pairing Card when launched directly from Hearth Vault (Privacy Vault mode only) */}
+      {isAdmin && hasIncomingCode && !isManagedCloudVault && (
         <div className="card onboarding-hero" data-testid="instant-pair-card">
           {autoPairing ? (
             <>
@@ -633,6 +667,37 @@ export const VaultPage: React.FC = () => {
                 Confirming pairing code <span className="mono">{code}</span> and establishing your
                 encrypted tunnel automatically.
               </p>
+            </>
+          ) : activePrimary ? (
+            <>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                <span className="badge" style={{ borderColor: "var(--amber)", color: "var(--amber)" }}>
+                  <Icon name="alert" size={11} /> Replace primary vault?
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={handleDismissIncomingCode}
+                >
+                  Cancel
+                </button>
+              </div>
+              <h2 className="card-title" style={{ fontSize: 18, marginTop: 4, marginBottom: 6 }}>
+                Replace {activePrimary.device_name} with a new Privacy Vault?
+              </h2>
+              <p
+                style={{
+                  margin: "0 0 14px",
+                  fontSize: 13,
+                  color: "var(--text-secondary)",
+                  lineHeight: 1.55,
+                }}
+              >
+                A primary Privacy Vault (<strong>{activePrimary.device_name}</strong>) is already
+                paired. Confirming code <span className="mono">{code}</span> will revoke and
+                disconnect the existing vault. Review the code and confirm explicitly below.
+              </p>
+              {pairForm}
             </>
           ) : (
             <>
@@ -679,7 +744,9 @@ export const VaultPage: React.FC = () => {
             marginBottom: 10,
           }}
         >
-          <h2 className="card-title">Primary Privacy Vault</h2>
+          <h2 className="card-title">
+            {isManagedCloudVault ? "Managed Cloud Vault" : "Primary Privacy Vault"}
+          </h2>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <span className={`badge ${connected || isManagedCloudVault ? "badge-local" : ""}`}>
               <Icon name="shield" size={11} />

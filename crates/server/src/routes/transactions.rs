@@ -1152,6 +1152,24 @@ async fn undo_last_operation(
             }
         }
         ("transaction", "create") => {
+            // H87: Never delete a transaction via manual-create Undo once a bank feed has
+            // bound a provider external_id onto that row (e.g. via pending promotion or rebind).
+            let bound_ext_id: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT external_id FROM transactions WHERE id = ?1",
+                    [&entity_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if bound_ext_id
+                .flatten()
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+            {
+                return Err(ApiError::conflict(
+                    "Cannot undo manual creation because this transaction is now linked to a bank feed.",
+                ));
+            }
             conn.execute("DELETE FROM transactions WHERE id = ?1", [&entity_id])?;
             "Deleted newly created transaction".to_string()
         }
@@ -1213,16 +1231,19 @@ async fn undo_last_operation(
                     } else {
                         None
                     };
-                    // H75/H76/H81: Only check for cross-feed / rotated-ID reimports when the
-                    // deleted transaction itself was a synced row (`prev.external_id.is_some()` &
-                    // `recorded_conn_id.is_some()`) AND the candidate is a synced row
-                    // (`external_id IS NOT NULL`) provably INSERTED strictly after `delete_transaction`
-                    // (`created_at >= deleted_at && !same_ts_ids_at_delete.contains(id)`).
-                    // Because `created_at` is immutable across bank edits/modifications, a pre-existing
-                    // distinct bank purchase whose amount/date was later corrected can never be collapsed.
+                    // H75/H76/H81/H89: Only reconcile against a DIFFERENT provider external_id when
+                    // the account has switched to a different active connection (`!same_feed &&
+                    // current_conn_id.is_some()`), proving a cross-feed provider-ID handoff, AND
+                    // the candidate is a synced row provably inserted strictly after deletion.
+                    // On the SAME connection (`same_feed == true`), a different provider ID is a
+                    // distinct purchase B and must NEVER be collapsed by undoing A (H89).
                     let reconcile_target_id = if let Some(id) = reconcile_target_id {
                         Some(id)
-                    } else if prev.external_id.is_some() && recorded_conn_id.is_some() {
+                    } else if !same_feed
+                        && current_conn_id.is_some()
+                        && prev.external_id.is_some()
+                        && recorded_conn_id.is_some()
+                    {
                         let cands: Vec<(String, String, String, String, String)> = {
                             let mut cand_stmt = conn.prepare(
                                 "SELECT id, fingerprint, merchant_name, raw_name, created_at

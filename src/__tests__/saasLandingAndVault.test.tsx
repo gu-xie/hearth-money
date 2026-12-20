@@ -955,6 +955,7 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
     setDemoAdapterMode(false);
     window.location.hash = "#/vault/pair?code=PREM-5555";
     let vaultFetches = 0;
+    let paired = false;
     let resolveWatcherFetch: ((res: Response) => void) | null = null;
     let vaultOnlineNow = false;
 
@@ -983,6 +984,7 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
           );
         }
         if (url.endsWith("/vaults/pair/confirm") && init?.method === "POST") {
+          paired = true;
           return Promise.resolve(
             jsonResponse({
               ok: true,
@@ -1010,21 +1012,23 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
           }
           return Promise.resolve(
             jsonResponse({
-              connected: vaultOnlineNow,
-              vaults: [
-                {
-                  id: "v-prem",
-                  household_id: "hh-1",
-                  device_name: "Preempt Mac",
-                  os: "macos",
-                  app_version: "0.14.3",
-                  is_primary: true,
-                  last_seen_at: vaultOnlineNow ? "2026-12-20T00:00:00Z" : null,
-                  revoked_at: null,
-                  created_at: "2026-12-20T00:00:00Z",
-                  connected: vaultOnlineNow,
-                },
-              ],
+              connected: paired ? vaultOnlineNow : false,
+              vaults: paired
+                ? [
+                    {
+                      id: "v-prem",
+                      household_id: "hh-1",
+                      device_name: "Preempt Mac",
+                      os: "macos",
+                      app_version: "0.14.3",
+                      is_primary: true,
+                      last_seen_at: vaultOnlineNow ? "2026-12-20T00:00:00Z" : null,
+                      revoked_at: null,
+                      created_at: "2026-12-20T00:00:00Z",
+                      connected: vaultOnlineNow,
+                    },
+                  ]
+                : [],
             }),
           );
         }
@@ -1618,10 +1622,19 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
         await vi.advanceTimersByTimeAsync(50);
       });
       expect(screen.getByTestId("reset-vault-card")).toBeInTheDocument();
-      expect(screen.getByText(/Managed Cloud Vault/i)).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Managed Cloud Vault" })).toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "Primary Privacy Vault" })).not.toBeInTheDocument();
       expect(screen.queryByText(/Download and open Hearth Vault below/i)).not.toBeInTheDocument();
       expect(screen.queryByText(/Link Your Computer/i)).not.toBeInTheDocument();
       const callsAfterMount = vaultFetches;
+
+      // H93: Navigating to a pairing URL in Managed Cloud mode must NOT auto-pair or show pair card
+      await act(async () => {
+        window.location.hash = "#/vault/pair?code=MGD1-2345";
+        window.dispatchEvent(new HashChangeEvent("hashchange"));
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(screen.queryByTestId("instant-pair-card")).not.toBeInTheDocument();
 
       // M56: Advance fake timers well past the 3,000 ms unpaired polling interval
       await act(async () => {
@@ -1631,5 +1644,100 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("H93: same-tab pairing URL does NOT auto-replace an existing primary vault until admin explicitly confirms", async () => {
+    setDemoAdapterMode(false);
+    window.location.hash = "#/vault";
+    const confirmPayloads: Array<{ code?: string; replace_primary?: boolean }> = [];
+    let currentPrimary = {
+      id: "v-orig",
+      household_id: "hh-1",
+      device_name: "Original Mac",
+      os: "macos",
+      app_version: "0.15.0",
+      is_primary: true,
+      last_seen_at: "2026-12-20T00:00:00Z",
+      revoked_at: null,
+      created_at: "2026-12-20T00:00:00Z",
+      connected: true,
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/auth/status")) {
+          return Promise.resolve(
+            jsonResponse({
+              edition: "saas",
+              auth_mode: "google_oauth",
+              setup_required: false,
+              vault_locked: false,
+              demo_mode: false,
+              household: {
+                id: "hh-1",
+                name: "Privacy Household",
+                storage_mode: "local_vault",
+              },
+              current_user: {
+                id: "u1",
+                email: "alex@example.com",
+                display_name: "Alex",
+                role: "admin",
+                platform_role: "user",
+                created_at: "2026-12-01T00:00:00Z",
+                updated_at: "2026-12-01T00:00:00Z",
+              },
+            }),
+          );
+        }
+        if (url.includes("/vaults/pair/confirm") && init?.method === "POST") {
+          const body = JSON.parse(String(init.body ?? "{}")) as {
+            code?: string;
+            replace_primary?: boolean;
+          };
+          confirmPayloads.push(body);
+          currentPrimary = {
+            ...currentPrimary,
+            id: "v-replaced",
+            device_name: "Replacement Mac",
+          };
+          return Promise.resolve(jsonResponse({ ok: true, vault: currentPrimary }));
+        }
+        if (url.includes("/vaults")) {
+          return Promise.resolve(jsonResponse({ connected: true, vaults: [currentPrimary] }));
+        }
+        return Promise.resolve(jsonResponse({}));
+      }),
+    );
+
+    render(
+      <AppProvider initialRoute="vault">
+        <VaultPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText("Original Mac")).toBeInTheDocument());
+
+    // Navigate same-tab to a pairing URL for a second device
+    await act(async () => {
+      window.location.hash = "#/vault/pair?code=REPL-ACE2";
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+
+    // Must show explicit replacement prompt and MUST NOT have auto-submitted
+    await waitFor(() =>
+      expect(screen.getByText(/Replace Original Mac with a new Privacy Vault/i)).toBeInTheDocument(),
+    );
+    expect(confirmPayloads).toEqual([]);
+    expect(screen.getAllByText("Original Mac").length).toBeGreaterThanOrEqual(1);
+
+    // Clicking "Confirm & Replace Vault" explicitly approves replacement
+    fireEvent.click(screen.getByRole("button", { name: "Confirm & Replace Vault" }));
+    await waitFor(() =>
+      expect(confirmPayloads).toEqual([{ code: "REPL-ACE2", replace_primary: true }]),
+    );
+    await waitFor(() => expect(screen.getByText("Replacement Mac")).toBeInTheDocument());
   });
 });

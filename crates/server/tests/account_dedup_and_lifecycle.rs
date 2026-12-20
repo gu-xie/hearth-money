@@ -9215,3 +9215,508 @@ async fn test_astra_round17_h81_to_h86() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn test_astra_round18_h87_to_h92() {
+    use hearth_connectors::reconcile::{apply_reconciliation_to_db, ReconcileConfig};
+    use hearth_connectors::ConnectorTransaction;
+
+    let (state, app, cookie_admin, cookie_member) = setup_household_with_two_users().await;
+    let feeds: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_fake_simplefin(Arc::clone(&feeds)).await;
+
+    // --- H87: Manual pending tx promoted by bank sync cannot be deleted by Undo (both invalidation & guard) ---
+    feeds.lock().unwrap().insert(
+        "h87_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h87",
+                "name": "H87 Checking 8787",
+                "currency": "USD",
+                "balance": "500.00",
+                "balance-date": 1739577600,
+                "org": { "name": "H87Bank", "domain": "h87bank.example" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (_, _, c_h87) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H87 Feed",
+            "credentials": { "access_url": format!("{base_url}/feed/h87_feed") }
+        })),
+    )
+    .await;
+    let h87_conn = c_h87["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h87_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h87_acct: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h87_conn], |r| r.get(0))
+        .unwrap();
+
+    let (st, _, manual_pend) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/transactions",
+        Some(&cookie_admin),
+        Some(json!({
+            "account_id": h87_acct,
+            "posted_date": "2025-02-14",
+            "amount_cents": -1500,
+            "merchant_name": "H87 COFFEE",
+            "is_pending": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let h87_tx_id = manual_pend["id"].as_str().unwrap().to_string();
+
+    // Posted bank transaction promotes manual pending row -> binds provider external_id
+    feeds.lock().unwrap().insert(
+        "h87_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h87",
+                "name": "H87 Checking 8787",
+                "currency": "USD",
+                "balance": "485.00",
+                "balance-date": 1739577600,
+                "org": { "name": "H87Bank", "domain": "h87bank.example" },
+                "transactions": [
+                    { "id": "h87-posted-1", "posted": 1739491200, "amount": "-15.00", "description": "H87 COFFEE" }
+                ]
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h87_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (h87_ext, h87_is_pend): (Option<String>, i32) = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT external_id, is_pending FROM transactions WHERE id = ?1", [&h87_tx_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!(h87_ext.as_deref(), Some("h87-posted-1"));
+    assert_eq!(h87_is_pend, 0);
+
+    // Undo must NOT delete the promoted bank-backed transaction
+    let (st, _, _) = send_json(&app, Method::POST, "/api/v1/undo", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let count_h87: i64 = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT COUNT(*) FROM transactions WHERE id = ?1", [&h87_tx_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count_h87, 1, "H87: Undo must not delete a promoted bank-backed transaction");
+
+    // Defense-in-depth guard: even if an active legacy `create` op points to a bank-backed row, Undo rejects with 409
+    {
+        let db = state.lock_db().unwrap();
+        let admin_id: String = db.conn().query_row("SELECT id FROM users WHERE role = 'admin' LIMIT 1", [], |r| r.get(0)).unwrap();
+        db.conn().execute(
+            "INSERT INTO op_log (id, user_id, entity_type, entity_id, op_kind, before_json, after_json, created_at)
+             VALUES ('op-h87-legacy-create', ?1, 'transaction', ?2, 'create', NULL, NULL, '2099-01-01T00:00:00Z')",
+            rusqlite::params![&admin_id, &h87_tx_id],
+        ).unwrap();
+    }
+    let (st, _, _) = send_json(&app, Method::POST, "/api/v1/undo", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::CONFLICT, "H87: Undo guard must reject deleting a bank-backed transaction");
+    state.lock_db().unwrap().conn().execute("DELETE FROM op_log WHERE id = 'op-h87-legacy-create'", []).unwrap();
+
+    // --- H88: Exact fingerprint Stage 3a must NOT suppress a distinct active provider ID ---
+    {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let admin_id: String = conn.query_row("SELECT id FROM users WHERE role = 'admin' LIMIT 1", [], |r| r.get(0)).unwrap();
+        let now = "2026-04-01T00:00:00Z";
+        conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, created_at, updated_at)
+             VALUES ('a-h88', ?1, 'shared', 'H88 Card', 'Chase', 'credit', 'USD', -1450, 0, 0, 0, ?2, ?2)",
+            rusqlite::params![&admin_id, now],
+        )
+        .unwrap();
+        let batch_a = vec![ConnectorTransaction {
+            external_id: Some("plaid-h88-a".to_string()),
+            account_external_id: "plaid-acct-h88".to_string(),
+            posted_date: "2026-04-01".to_string(),
+            authorized_date: None,
+            amount_cents: -725,
+            currency: "USD".to_string(),
+            raw_name: "METRO COFFEE".to_string(),
+            merchant_name: "Metro Coffee".to_string(),
+            is_pending: false,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        }];
+        let s1 = apply_reconciliation_to_db(conn, "a-h88", &batch_a, &[], &ReconcileConfig::default()).unwrap();
+        assert_eq!(s1.inserted, 1);
+
+        let batch_b = vec![ConnectorTransaction {
+            external_id: Some("plaid-h88-b".to_string()),
+            account_external_id: "plaid-acct-h88".to_string(),
+            posted_date: "2026-04-01".to_string(),
+            authorized_date: None,
+            amount_cents: -725,
+            currency: "USD".to_string(),
+            raw_name: "METRO COFFEE".to_string(),
+            merchant_name: "Metro Coffee".to_string(),
+            is_pending: false,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        }];
+        let s2 = apply_reconciliation_to_db(conn, "a-h88", &batch_b, &[], &ReconcileConfig::default()).unwrap();
+        assert_eq!(s2.inserted, 1, "H88: distinct active provider ID with identical merchant/date/amount must insert: {s2:?}");
+        assert_eq!(s2.skipped_duplicates, 0);
+        let count_h88: i64 = conn.query_row("SELECT COUNT(*) FROM transactions WHERE account_id = 'a-h88'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count_h88, 2);
+    }
+
+    // --- H89: Undo of deleted purchase A must NOT collapse genuinely new purchase B from same feed ---
+    feeds.lock().unwrap().insert(
+        "h89_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h89",
+                "name": "H89 Card 8989",
+                "currency": "USD",
+                "balance": "-100.00",
+                "balance-date": 1739577600,
+                "org": { "name": "H89Bank", "domain": "h89bank.example" },
+                "transactions": [
+                    { "id": "h89-tx-a", "posted": 1739491200, "amount": "-7.25", "description": "METRO COFFEE" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h89) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H89 Feed",
+            "credentials": { "access_url": format!("{base_url}/feed/h89_feed") }
+        })),
+    )
+    .await;
+    let h89_conn = c_h89["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h89_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (h89_acct, h89_tx_a_id): (String, String) = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT account_id, id FROM transactions WHERE external_id = 'h89-tx-a'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    // Annotate A and delete A
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/transactions/{h89_tx_a_id}"),
+        Some(&cookie_admin),
+        Some(json!({ "notes": "Morning latte A" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/transactions/{h89_tx_a_id}"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Same feed delivers genuinely new purchase B (different external_id, identical date/amount/merchant)
+    feeds.lock().unwrap().insert(
+        "h89_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h89",
+                "name": "H89 Card 8989",
+                "currency": "USD",
+                "balance": "-107.25",
+                "balance-date": 1739577600,
+                "org": { "name": "H89Bank", "domain": "h89bank.example" },
+                "transactions": [
+                    { "id": "h89-tx-b", "posted": 1739491200, "amount": "-7.25", "description": "METRO COFFEE" }
+                ]
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h89_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Undo deletion of A -> MUST restore A alongside B, never copying A's note onto B!
+    let (st, _, _) = send_json(&app, Method::POST, "/api/v1/undo", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h89_rows: Vec<(Option<String>, String)> = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .prepare("SELECT external_id, notes FROM transactions WHERE account_id = ?1 ORDER BY external_id ASC")
+        .unwrap()
+        .query_map([&h89_acct], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        h89_rows,
+        vec![
+            (Some("h89-tx-a".to_string()), "Morning latte A".to_string()),
+            (Some("h89-tx-b".to_string()), "".to_string()),
+        ],
+        "H89: Undo must restore A independently without collapsing distinct purchase B: {h89_rows:?}"
+    );
+
+    // --- H90: Legacy blank-institution private account preserves privacy when upgraded feed reports domain ---
+    feeds.lock().unwrap().insert(
+        "h90_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h90-old",
+                "name": "Private Legacy 9090",
+                "currency": "USD",
+                "balance": "1500.00",
+                "balance-date": 1739577600,
+                "org": { "name": "", "domain": "legacybank.example" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (_, _, c_h90) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H90 Feed",
+            "credentials": { "access_url": format!("{base_url}/feed/h90_feed") }
+        })),
+    )
+    .await;
+    let h90_conn = c_h90["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h90_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    // Simulate pre-upgrade persisted state: institution_name = "" and visibility = 'private'
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute(
+            "UPDATE accounts SET institution_name = '', visibility = 'private' WHERE connection_id = ?1",
+            [&h90_conn],
+        )
+        .unwrap();
+    // Upgraded feed delivers replacement external ID with org.name = "" and org.domain = "legacybank.example"
+    feeds.lock().unwrap().insert(
+        "h90_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h90-new",
+                "name": "Private Legacy 9090",
+                "currency": "USD",
+                "balance": "1500.00",
+                "balance-date": 1739577600,
+                "org": { "name": "", "domain": "legacybank.example" },
+                "transactions": [
+                    { "id": "h90-secret-tx", "posted": 1739491200, "amount": "-42.00", "description": "H90 PRIVATE CLINIC" }
+                ]
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h90_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h90_new_vis: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT visibility FROM accounts WHERE connection_id = ?1 AND external_id = 'sf-h90-new'", [&h90_conn], |r| r.get(0))
+        .unwrap();
+    assert_eq!(h90_new_vis, "private", "H90: replacement external ID must stay Private across legacy blank->domain institution upgrade");
+    let (_, _, member_txs_h90) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_member), None).await;
+    assert!(!member_txs_h90.to_string().contains("H90 PRIVATE CLINIC"));
+
+    // --- H91: Two unrelated SimpleFIN feeds with missing org metadata MUST NOT auto-deduplicate ---
+    feeds.lock().unwrap().insert(
+        "h91_feed_a".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h91-a",
+                "name": "Checking 1234",
+                "currency": "USD",
+                "balance": "1200.00",
+                "balance-date": 1739577600,
+                "org": { "name": "   ", "domain": "" },
+                "transactions": [
+                    { "id": "h91-tx-a", "posted": 1739491200, "amount": "-21.00", "description": "H91 ALPHA SHOP" }
+                ]
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "h91_feed_b".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h91-b",
+                "name": "Checking 1234",
+                "currency": "USD",
+                "balance": "9800.00",
+                "balance-date": 1739577600,
+                "org": { "name": "", "domain": "   " },
+                "transactions": [
+                    { "id": "h91-tx-b", "posted": 1739491200, "amount": "-55.00", "description": "H91 BETA SHOP" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h91a) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H91 Feed A",
+            "credentials": { "access_url": format!("{base_url}/feed/h91_feed_a") }
+        })),
+    )
+    .await;
+    let (_, _, c_h91b) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H91 Feed B",
+            "credentials": { "access_url": format!("{base_url}/feed/h91_feed_b") }
+        })),
+    )
+    .await;
+    let h91a_conn = c_h91a["id"].as_str().unwrap().to_string();
+    let h91b_conn = c_h91b["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h91a_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, sync_h91b) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h91b_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        sync_h91b["deduplicated_accounts"].as_u64(),
+        Some(0),
+        "H91: synthetic SimpleFIN Institution placeholder must never auto-deduplicate unrelated feeds: {sync_h91b}"
+    );
+    let (_, _, admin_txs_h91) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_admin), None).await;
+    let txs_h91_str = admin_txs_h91.to_string();
+    assert!(txs_h91_str.contains("H91 ALPHA SHOP"));
+    assert!(txs_h91_str.contains("H91 BETA SHOP"));
+
+    // --- H92: Unified global matching resolves pending + historical posted competition optimally in BOTH orders ---
+    for (suffix, coffee_first) in [("coffee_first", true), ("transit_first", false)] {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let admin_id: String = conn.query_row("SELECT id FROM users WHERE role = 'admin' LIMIT 1", [], |r| r.get(0)).unwrap();
+        let acct_id = format!("a-h92-{suffix}");
+        let now = "2026-04-01T00:00:00Z";
+        conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, created_at, updated_at)
+             VALUES (?1, ?2, 'shared', 'H92 Card', 'Chase', 'credit', 'USD', -2000, 0, 0, 0, ?3, ?3)",
+            rusqlite::params![&acct_id, &admin_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, is_pending, is_reviewed, is_hidden, is_transfer, user_locked_category, created_at, updated_at)
+             VALUES (?1, ?2, NULL, ?3, '2026-04-01', -1000, 'USD', 'METRO', 'Metro', 'historical metro', 0, 1, 0, 0, 0, ?4, ?4),
+                    (?5, ?2, NULL, ?6, '2026-04-01', -800,  'USD', 'METRO COFFEE', 'Metro Coffee', 'pending coffee', 1, 1, 0, 0, 0, ?4, ?4)",
+            rusqlite::params![
+                format!("t-h92-hist-{suffix}"),
+                &acct_id,
+                format!("fp-h92-hist-{suffix}"),
+                now,
+                format!("t-h92-pend-{suffix}"),
+                format!("fp-h92-pend-{suffix}"),
+            ],
+        )
+        .unwrap();
+        let tx_coffee = ConnectorTransaction {
+            external_id: Some(format!("plaid-h92-coffee-{suffix}")),
+            account_external_id: "plaid-acct-h92".to_string(),
+            posted_date: "2026-04-01".to_string(),
+            authorized_date: None,
+            amount_cents: -1000,
+            currency: "USD".to_string(),
+            raw_name: "METRO COFFEE".to_string(),
+            merchant_name: "Metro Coffee".to_string(),
+            is_pending: false,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        };
+        let tx_transit = ConnectorTransaction {
+            external_id: Some(format!("plaid-h92-transit-{suffix}")),
+            account_external_id: "plaid-acct-h92".to_string(),
+            posted_date: "2026-04-01".to_string(),
+            authorized_date: None,
+            amount_cents: -1000,
+            currency: "USD".to_string(),
+            raw_name: "METRO TRANSPORTATION".to_string(),
+            merchant_name: "Metro Transportation".to_string(),
+            is_pending: false,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        };
+        let incoming = if coffee_first {
+            vec![tx_coffee, tx_transit]
+        } else {
+            vec![tx_transit, tx_coffee]
+        };
+        let sum = apply_reconciliation_to_db(conn, &acct_id, &incoming, &[], &ReconcileConfig::default()).unwrap();
+        assert_eq!(sum.promoted_pending, 1, "H92 ({suffix}): Coffee must promote pending Metro Coffee: {sum:?}");
+        assert_eq!(sum.skipped_duplicates, 1, "H92 ({suffix}): Transportation must match historical Metro: {sum:?}");
+        assert_eq!(sum.inserted, 0, "H92 ({suffix}): zero inserts expected: {sum:?}");
+
+        let rows: Vec<(Option<String>, i32, String)> = conn
+            .prepare("SELECT external_id, is_pending, notes FROM transactions WHERE account_id = ?1 ORDER BY external_id ASC")
+            .unwrap()
+            .query_map([&acct_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (Some(format!("plaid-h92-coffee-{suffix}")), 0, "pending coffee".to_string()),
+                (Some(format!("plaid-h92-transit-{suffix}")), 0, "historical metro".to_string()),
+            ],
+            "H92 ({suffix}): complete 2-to-2 assignment must leave zero stale pending rows: {rows:?}"
+        );
+    }
+
+    server_handle.abort();
+}

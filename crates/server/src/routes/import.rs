@@ -212,7 +212,14 @@ async fn preview_import(
             let existing = existing_by_acct
                 .entry(acct_id.clone())
                 .or_insert_with(|| load_account_transactions(conn, acct_id).unwrap_or_default());
-            let plan = plan_reconciliation(acct_id, existing, std::slice::from_ref(tx), &rec_cfg);
+            let mut preview_tx = tx.clone();
+            preview_tx.external_id = None;
+            let plan = plan_reconciliation(
+                acct_id,
+                existing,
+                std::slice::from_ref(&preview_tx),
+                &rec_cfg,
+            );
             match plan.decisions.first().map(|d| &d.action) {
                 Some(ReconcileAction::SkipDuplicate { stage, .. }) => {
                     duplicate_rows += 1;

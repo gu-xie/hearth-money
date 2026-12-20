@@ -1181,6 +1181,21 @@ fn normalize_institution_key(raw: &str) -> String {
     let all_tokens: Vec<&str> = cleaned.split_whitespace().collect();
     let all_joined = all_tokens.join(" ");
     match all_joined.as_str() {
+        // H91: Exclude synthetic display fallback placeholders from institution identity so
+        // unrelated feeds with missing org metadata never falsely auto-deduplicate.
+        ""
+        | "simplefin"
+        | "simplefin institution"
+        | "plaid"
+        | "plaid institution"
+        | "teller"
+        | "teller institution"
+        | "unknown"
+        | "unknown institution"
+        | "institution"
+        | "imported"
+        | "qif import"
+        | "manual" => return String::new(),
         "us bank" | "u s bank" | "usbank" | "us bank na" | "u s bank na" => {
             return "usbank".to_string();
         }
@@ -1255,6 +1270,16 @@ fn institutions_match(a: &str, b: &str) -> bool {
     let inter = set_a.intersection(&set_b).count();
     let union = set_a.union(&set_b).count();
     union > 0 && (inter as f64 / union as f64) >= 0.5
+}
+
+/// Conservative institution compatibility strictly for same-connection privacy evidence
+/// (H82/H90): matches when institutions match normally OR when either side lacks a
+/// non-placeholder institution key (e.g. legacy blank institution upgraded to domain
+/// fallback or synthetic placeholder). Never used for cross-connection automatic linking.
+fn same_connection_privacy_inst_matches(existing_inst: &str, incoming_inst: &str) -> bool {
+    institutions_match(existing_inst, incoming_inst)
+        || normalize_institution_key(existing_inst).is_empty()
+        || normalize_institution_key(incoming_inst).is_empty()
 }
 
 fn extract_last4_mask(mask: Option<&str>, name: &str) -> Option<String> {
@@ -1518,14 +1543,12 @@ fn find_cross_connection_duplicate(
         if !type_matches && !is_own_private {
             continue;
         }
-        let inst_matches = institutions_match(&cand.institution_name, &acct.institution_name);
-        // H82: For conservative same-connection private evidence only, allow matching when
-        // both institution identities are unavailable/blank (never for cross-connection auto-linking).
-        let same_feed_blank_inst = same_conn
-            && is_own_private
-            && normalize_institution_key(&cand.institution_name).is_empty()
-            && normalize_institution_key(&acct.institution_name).is_empty();
-        if !inst_matches && !same_feed_blank_inst {
+        let inst_ok = if same_conn && is_own_private {
+            same_connection_privacy_inst_matches(&cand.institution_name, &acct.institution_name)
+        } else {
+            institutions_match(&cand.institution_name, &acct.institution_name)
+        };
+        if !inst_ok {
             continue;
         }
 
@@ -1607,12 +1630,16 @@ fn find_cross_connection_duplicate(
             })?
             .collect::<Result<Vec<_>, _>>()?;
         for (marker_conn_id, src_name, src_inst, src_mask) in markers {
-            let inst_ok = src_inst
-                .as_deref()
-                .is_some_and(|si| institutions_match(si, &acct.institution_name))
-                || (marker_conn_id == record.id
-                    && normalize_institution_key(src_inst.as_deref().unwrap_or("")).is_empty()
-                    && normalize_institution_key(&acct.institution_name).is_empty());
+            let inst_ok = if marker_conn_id == record.id {
+                same_connection_privacy_inst_matches(
+                    src_inst.as_deref().unwrap_or(""),
+                    &acct.institution_name,
+                )
+            } else {
+                src_inst
+                    .as_deref()
+                    .is_some_and(|si| institutions_match(si, &acct.institution_name))
+            };
             if !inst_ok {
                 continue;
             }
@@ -1640,9 +1667,7 @@ fn find_cross_connection_duplicate(
     // simultaneous provider rename + new external ID (even with blank institution) stays Private.
     if !any_matched_private {
         for (src_name, src_inst, src_mask) in incoming_private_identities {
-            let inst_ok = institutions_match(src_inst, &acct.institution_name)
-                || (normalize_institution_key(src_inst).is_empty()
-                    && normalize_institution_key(&acct.institution_name).is_empty());
+            let inst_ok = same_connection_privacy_inst_matches(src_inst, &acct.institution_name);
             if !inst_ok {
                 continue;
             }
