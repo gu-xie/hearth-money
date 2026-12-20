@@ -258,7 +258,9 @@ function Comparison({ row, advisor, linking, busy, apply }: {
       </button>
     </div>}
     {(why === "new" || why === "ambiguous") && !!row.nearby?.length && <>
-      <p>These have the same amount and different names. Link only an entry you recognize.</p>
+      <p>{row.nearby.some((option) => option.amount_cents !== row.amount_cents)
+        ? "Compare these nearby entries, including pending authorizations with tipped amounts. Link only an entry you recognize."
+        : "These have the same amount and different names. Link only an entry you recognize."}</p>
       {row.nearby.map((option) => <div className="migration-decision" key={option.id}>
         <div><strong>In Hearth · {option.merchant}</strong><p>{option.date} · <MoneyCell cents={option.amount_cents} /> · {option.category || "Uncategorized"}</p></div>
         <button className="btn btn-sm" disabled={busy} onClick={() => apply({ row, action: "pick", id: option.id })}>Link this entry</button>

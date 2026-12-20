@@ -15,12 +15,19 @@ const MAX_NEARBY_SCAN: usize = 64;
 
 fn pending_amount_bounds(posted_cents: i64, cfg: &ReconcileConfig) -> (i64, i64) {
     if posted_cents < 0 {
-        (
-            posted_cents,
-            posted_cents
-                .saturating_add(cfg.tip_tolerance_max_cents)
-                .min(-1),
-        )
+        let posted_abs = posted_cents.saturating_abs();
+        let pct_floor = if cfg.tip_tolerance_pct > 0.0 {
+            ((posted_abs as f64) / (1.0 + cfg.tip_tolerance_pct))
+                .floor()
+                .max(1.0) as i64
+        } else {
+            posted_abs
+        };
+        let min_abs = posted_abs
+            .saturating_sub(cfg.tip_tolerance_max_cents)
+            .max(pct_floor.saturating_sub(1))
+            .max(1);
+        (posted_cents, -min_abs)
     } else {
         (posted_cents, posted_cents)
     }

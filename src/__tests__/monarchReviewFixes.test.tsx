@@ -625,6 +625,7 @@ describe("Monarch audit fixes — Drafts, conflict recovery & UX", () => {
     const ambiguousRow = makeRow({
       row_index: 1,
       merchant_name: "Busy Terminal",
+      amount_cents: -1200,
       status: "review",
       reason: "ambiguous",
       matched: undefined,
@@ -672,6 +673,7 @@ describe("Monarch audit fixes — Drafts, conflict recovery & UX", () => {
 
     rerender(<AppProvider><TransactionStep w={makeWizard(1)} plan={plan} /></AppProvider>);
     expect(screen.getByText(/Many similar entries exist on this date/i)).toBeVisible();
+    expect(screen.getByText(/These have the same amount and different names/i)).toBeVisible();
     expect(screen.getByRole("button", { name: "Link this entry" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: /Keep as new transaction/i }));
     expect(editRows).toHaveBeenLastCalledWith({
@@ -681,6 +683,19 @@ describe("Monarch audit fixes — Drafts, conflict recovery & UX", () => {
       },
       omitted_rows: [],
     });
+
+    const tippedRow = makeRow({
+      row_index: 2,
+      merchant_name: "Bistro Cafe",
+      amount_cents: -1200,
+      status: "review",
+      reason: "ambiguous",
+      matched: undefined,
+      nearby: [{ id: "tx-tip-1", revision: "rev-tip", date: "2024-03-01", merchant: "Bistro Cafe", amount_cents: -1000, category: "Dining" }],
+    });
+    const tippedPlan: MonarchPreview = { ...plan, rows: [savedConflict, ambiguousRow, tippedRow] };
+    rerender(<AppProvider><TransactionStep w={makeWizard(2)} plan={tippedPlan} /></AppProvider>);
+    expect(screen.getByText(/pending authorizations with tipped amounts/i)).toBeVisible();
   });
 
   it("M3: excludes pairs when Hearth-side matched.merchant_from_statement is true and sends zero requests with statement text", async () => {

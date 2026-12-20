@@ -309,6 +309,12 @@ fn dependent_blocker(
         if !effects.get(&parent).is_some_and(|e| e[0] > 0) {
             continue;
         }
+        if child == "monarch_statement_merchants" && parent == "transactions" {
+            // Derived provenance metadata for transactions inserted by this batch
+            // (including rows backfilled by migration 0007 on upgraded v6 vaults)
+            // cascades automatically when the transaction is deleted.
+            continue;
+        }
         let own = TABLES.iter().find(|t|t.name == child).map_or_else(String::new,|t|{
             let join = t.join("x");
             format!("AND NOT EXISTS (SELECT 1 FROM monarch_import_changes c WHERE c.import_id=?1 AND c.entity=?3 AND {join})")

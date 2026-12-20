@@ -1768,6 +1768,132 @@ async fn v6_upgrade_creates_provenance_and_backfills_statement_merchants() {
 }
 
 #[tokio::test]
+async fn v6_upgraded_unchanged_import_reverses_cleanly_after_migration_0007() {
+    use hearth_core::config::HearthConfig;
+    use hearth_core::db::{Database, MasterKey};
+    use rusqlite::Connection;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("vault_v6_purge.db");
+    let key = MasterKey::from_bytes([0x44; 32]);
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let key_pragma = format!("PRAGMA key = \"x'{}'\";", hex::encode(key.as_bytes()));
+        conn.execute_batch(&key_pragma).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        let migrations: &[(i64, &str)] = &[
+            (1, include_str!("../../../core/migrations/0001_initial.sql")),
+            (2, include_str!("../../../core/migrations/0002_ai_scores.sql")),
+            (3, include_str!("../../../core/migrations/0003_tx_enrichment.sql")),
+            (4, include_str!("../../../core/migrations/0004_monarch.sql")),
+            (5, include_str!("../../../core/migrations/0005_asset_links.sql")),
+            (6, include_str!("../../../core/migrations/0006_monarch_imports.sql")),
+        ];
+        for &(ver, sql) in migrations {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, '2025-02-01T00:00:00Z')",
+                [ver],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO users (id, email, display_name, role, password_hash, created_at, updated_at)
+             VALUES ('user-alex', 'alex@hearth.local', 'Alex', 'admin', 'hash', '2025-02-01T00:00:00Z', '2025-02-01T00:00:00Z');
+             INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, external_id, created_at, updated_at)
+             VALUES ('acct-checking', 'user-alex', 'shared', 'Checking', 'Chase', 'checking', 'USD', 100000, 'sfin-acct-checking', '2025-02-01T00:00:00Z', '2025-02-01T00:00:00Z');",
+        )
+        .unwrap();
+    }
+
+    let db = Database::open_file(&db_path, &key).unwrap();
+    let mut cfg = HearthConfig::default();
+    cfg.server.demo_mode = true;
+    let state = AppState::new(db, &key, cfg, std::path::PathBuf::from("./dist")).unwrap();
+    let app = build_router(state.clone());
+
+    let input = json!({
+        "files":[csv("Date,Account,Original Statement,Amount,ID\n2025-02-10,Spending,RAW POS COFFEE #12,-4.50,v6-stmt-1")],
+        "mappings":{"Spending":{"target":"acct-checking"}}
+    });
+    let plan = preview(&app, &input).await;
+    commit(&app, &input, &plan, StatusCode::OK).await;
+    let items = list(&app).await;
+    let batch = &items[0];
+    let id = batch["id"].as_str().unwrap().to_string();
+
+    // Simulate a v6 journal upgraded by migration 0007: remove the
+    // monarch_statement_merchants entry from monarch_import_changes and the
+    // stored digest while leaving the backfilled row in monarch_statement_merchants.
+    {
+        let db = state.lock_db().unwrap();
+        db.conn()
+            .execute(
+                "DELETE FROM monarch_import_changes WHERE import_id = ?1 AND entity = 'monarch_statement_merchants'",
+                [&id],
+            )
+            .unwrap();
+        let digest_raw: String = db
+            .conn()
+            .query_row(
+                "SELECT digest FROM monarch_imports WHERE id = ?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut digest: Value = serde_json::from_str(&digest_raw).unwrap();
+        digest
+            .as_object_mut()
+            .unwrap()
+            .remove("monarch_statement_merchants");
+        db.conn()
+            .execute(
+                "UPDATE monarch_imports SET digest = ?1 WHERE id = ?2",
+                rusqlite::params![serde_json::to_string(&digest).unwrap(), &id],
+            )
+            .unwrap();
+        let prov_count: i64 = db
+            .conn()
+            .query_row("SELECT count(*) FROM monarch_statement_merchants", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(prov_count, 1, "backfilled provenance row must exist");
+    }
+
+    // Preview and execute purge: must NOT be blocked by the backfilled provenance row!
+    let preview_purge = purge(&app, batch, None, StatusCode::OK).await;
+    assert_eq!(
+        preview_purge["blockers"].as_array().unwrap().len(),
+        0,
+        "v6 upgraded batch must have zero blockers: {preview_purge}"
+    );
+    let _purged = purge(&app, batch, Some(&preview_purge["revision"]), StatusCode::OK).await;
+
+    let db = state.lock_db().unwrap();
+    let tx_left: i64 = db
+        .conn()
+        .query_row("SELECT count(*) FROM transactions", [], |r| r.get(0))
+        .unwrap();
+    let prov_left: i64 = db
+        .conn()
+        .query_row("SELECT count(*) FROM monarch_statement_merchants", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(tx_left, 0);
+    assert_eq!(prov_left, 0);
+}
+
+#[tokio::test]
 async fn pending_density_does_not_hide_valid_tipped_match() {
     let (state, app) = fixture();
     {
@@ -1776,19 +1902,37 @@ async fn pending_density_does_not_hide_valid_tipped_match() {
         let mut stmt = tx
             .prepare(
                 "INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, raw_name, merchant_name, is_pending, created_at, updated_at)
-                 VALUES (?1, 'acct-checking', ?1, '2025-04-01', ?2, ?3, ?3, 1, '2025-04-01', '2025-04-01')",
+                 VALUES (?1, 'acct-checking', ?1, ?2, ?3, ?4, ?4, 1, ?2, ?2)",
             )
             .unwrap();
+        // 64 unrelated -$1.00 authorizations on the posting date (within the $50
+        // absolute tip cap, but outside the 25% tip tolerance for -$12.00!).
+        for i in 0..64usize {
+            stmt.execute(rusqlite::params![
+                format!("unrelated-dollar-{i}"),
+                "2025-04-02",
+                -100_i64,
+                format!("Dollar Store {i}"),
+            ])
+            .unwrap();
+        }
+        // Plus 64 larger unrelated authorizations.
         for i in 0..64usize {
             stmt.execute(rusqlite::params![
                 format!("unrelated-pend-{i}"),
+                "2025-04-01",
                 -(5000 + i as i64 * 100),
                 format!("Unrelated Merchant {i}"),
             ])
             .unwrap();
         }
-        stmt.execute(rusqlite::params!["auth-tip", -1000_i64, "Bistro Cafe"])
-            .unwrap();
+        stmt.execute(rusqlite::params![
+            "auth-tip",
+            "2025-04-01",
+            -1000_i64,
+            "Bistro Cafe",
+        ])
+        .unwrap();
         drop(stmt);
         tx.commit().unwrap();
     }
