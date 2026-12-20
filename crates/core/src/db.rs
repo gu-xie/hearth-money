@@ -241,11 +241,40 @@ impl Database {
             )?;
         }
 
-        // Ensure `vault_state` exists unconditionally (including on pre-existing v8 dev DBs).
+        // Ensure `vault_state` and `account_provider_aliases` + triggers exist unconditionally
+        // (including on pre-existing v8 dev DBs).
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS vault_state (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS account_provider_aliases (
+                 account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                 alias_name TEXT NOT NULL,
+                 PRIMARY KEY (account_id, alias_name)
+             );
+             CREATE INDEX IF NOT EXISTS idx_acct_provider_aliases_name
+                 ON account_provider_aliases(alias_name);
+             CREATE TRIGGER IF NOT EXISTS trg_accounts_record_provider_alias_ins
+             AFTER INSERT ON accounts
+             WHEN NEW.provider_name IS NOT NULL AND TRIM(NEW.provider_name) != ''
+             BEGIN
+                 INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name)
+                 VALUES (NEW.id, LOWER(TRIM(NEW.provider_name)));
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_accounts_record_provider_alias_upd
+             AFTER UPDATE OF provider_name ON accounts
+             WHEN NEW.provider_name IS NOT NULL AND TRIM(NEW.provider_name) != ''
+             BEGIN
+                 INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name)
+                 VALUES (NEW.id, LOWER(TRIM(NEW.provider_name)));
+             END;
+             INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name)
+             SELECT id, LOWER(TRIM(provider_name))
+             FROM accounts
+             WHERE provider_name IS NOT NULL AND TRIM(provider_name) != '';
+             CREATE TABLE IF NOT EXISTS retired_pending_promotions (
+                 transaction_id TEXT PRIMARY KEY REFERENCES transactions(id) ON DELETE CASCADE
              );",
         )?;
 

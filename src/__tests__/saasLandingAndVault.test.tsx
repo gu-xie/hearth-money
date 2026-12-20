@@ -17,6 +17,8 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
   afterEach(() => {
     setDemoAdapterMode(true);
     vi.restoreAllMocks();
+    window.sessionStorage.clear();
+    window.localStorage.clear();
     window.history.replaceState({}, "", "/");
     window.location.hash = "";
   });
@@ -1963,5 +1965,21 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
     await waitFor(() => expect(screen.getByTestId("instant-pair-card")).toBeInTheDocument());
     expect(confirmPayloads).toEqual([]);
     reloaded.unmount();
+
+    // H127: Opening the same replacement URL in a BRAND-NEW tab (no inherited sessionStorage,
+    // only same-origin localStorage) MUST STILL require manual administrator approval!
+    window.sessionStorage.clear();
+    window.location.hash = "#/vault/pair?code=RLD1-2345";
+    const freshTab = render(
+      <AppProvider initialRoute="vault">
+        <VaultPage />
+      </AppProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByText(/No Privacy Vault is paired yet/i)).toBeInTheDocument(),
+    );
+    expect(screen.getByTestId("instant-pair-card")).toBeInTheDocument();
+    expect(confirmPayloads).toEqual([]);
+    freshTab.unmount();
   });
 });

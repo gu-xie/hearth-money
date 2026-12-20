@@ -65,6 +65,9 @@ fn default_usd() -> String {
 pub struct ImportPreviewRow {
     pub row_index: usize,
     pub posted_date: String,
+    /// Optional bank authorization date (e.g. OFX `DTUSER`) preserved from preview to commit (H124).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorized_date: Option<String>,
     pub merchant_name: String,
     pub category_name: String,
     pub account_name: String,
@@ -141,6 +144,7 @@ async fn preview_import(
                 .map(|row| ImportPreviewRow {
                     row_index: row.row_index,
                     posted_date: row.posted_date,
+                    authorized_date: None,
                     merchant_name: row.merchant_name,
                     category_name: row.category_name,
                     account_name: row.account_name,
@@ -192,18 +196,16 @@ async fn preview_import(
         .map(|c| c.name.to_ascii_lowercase())
         .collect();
 
-    // Map visible account display names AND preserved `provider_name` aliases (H102/H109/H116),
-    // detecting ambiguity so renamed Private accounts are never silently redirected into new
-    // Shared accounts.
+    // Map ALL visible account names, current `provider_name`, and historical
+    // `account_provider_aliases` into ONE unified lookup (H102/H109/H116/H123) so preview
+    // and commit enforce identical ambiguity and renamed-Private resolution semantics.
     let mut acct_stmt = conn.prepare(
-        "SELECT id, lower(name), lower(COALESCE(provider_name, '')), visibility FROM accounts
+        "SELECT id, lower(trim(name)), lower(trim(COALESCE(provider_name, ''))), visibility
+         FROM accounts
          WHERE visibility = 'shared' OR owner_user_id = ?1",
     )?;
-    let mut acct_map: HashMap<String, (String, String)> = HashMap::new();
-    let mut ambiguous_names: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut provider_alias_map: HashMap<String, (String, String)> = HashMap::new();
-    let mut ambiguous_provider_names: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    let mut acct_vis_by_id: HashMap<String, String> = HashMap::new();
+    let mut name_to_ids: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     for pair in acct_stmt.query_map([&user.id], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -213,31 +215,32 @@ async fn preview_import(
         ))
     })? {
         let (id, lname, prov_lname, vis) = pair?;
-        match acct_map.entry(lname) {
-            std::collections::hash_map::Entry::Occupied(e) => {
-                ambiguous_names.insert(e.key().clone());
-            }
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert((id.clone(), vis.clone()));
-            }
+        acct_vis_by_id.insert(id.clone(), vis);
+        if !lname.is_empty() {
+            name_to_ids.entry(lname).or_default().insert(id.clone());
         }
         if !prov_lname.is_empty() {
-            match provider_alias_map.entry(prov_lname) {
-                std::collections::hash_map::Entry::Occupied(e) => {
-                    if e.get().0 != id {
-                        ambiguous_provider_names.insert(e.key().clone());
-                    }
-                }
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert((id, vis));
-                }
-            }
+            name_to_ids.entry(prov_lname).or_default().insert(id);
+        }
+    }
+    let mut alias_stmt = conn.prepare(
+        "SELECT apa.account_id, lower(trim(apa.alias_name))
+         FROM account_provider_aliases apa
+         JOIN accounts a ON a.id = apa.account_id
+         WHERE a.visibility = 'shared' OR a.owner_user_id = ?1",
+    )?;
+    for pair in alias_stmt.query_map([&user.id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (id, alias_lower) = pair?;
+        if !alias_lower.is_empty() {
+            name_to_ids.entry(alias_lower).or_default().insert(id);
         }
     }
 
-    // H100/H102/H103/H109/H116/H117: Group incoming transactions by resolved account_id and
-    // plan reconciliation ONCE per account with 1-to-1 assignments, binding `account_id`,
-    // `account_visibility`, `matched_transaction_id`, and `currency`.
+    // H100/H102/H103/H109/H116/H117/H123/H124: Group incoming transactions by resolved account_id
+    // and plan reconciliation ONCE per account with 1-to-1 assignments, binding `account_id`,
+    // `account_visibility`, `matched_transaction_id`, `authorized_date`, and `currency`.
     let rec_cfg = ReconcileConfig::default();
 
     let mut missing_cats_set: BTreeSet<String> = BTreeSet::new();
@@ -252,11 +255,6 @@ async fn preview_import(
             tx.account_external_id.clone()
         };
         let acct_lower = acct_name.trim().to_ascii_lowercase();
-        if ambiguous_names.contains(&acct_lower) {
-            return Err(ApiError::conflict(format!(
-                "Multiple visible accounts are named '{acct_name}'. Rename one before importing."
-            )));
-        }
         let cat_name = tx
             .category_hint
             .clone()
@@ -267,19 +265,18 @@ async fn preview_import(
         {
             missing_cats_set.insert(cat_name.clone());
         }
-        let (resolved_acct_id, resolved_acct_vis) = match acct_map.get(&acct_lower) {
-            Some((id, vis)) => (Some(id.clone()), Some(vis.clone())),
-            None => {
-                if ambiguous_provider_names.contains(&acct_lower) {
-                    return Err(ApiError::conflict(format!(
-                        "Multiple visible accounts share the bank name '{acct_name}'. Rename or import via the guided importer."
-                    )));
-                }
-                match provider_alias_map.get(&acct_lower) {
-                    Some((id, vis)) => (Some(id.clone()), Some(vis.clone())),
-                    None => (None, None),
-                }
+        let (resolved_acct_id, resolved_acct_vis) = match name_to_ids.get(&acct_lower) {
+            Some(ids) if ids.len() > 1 => {
+                return Err(ApiError::conflict(format!(
+                    "Multiple visible accounts match '{acct_name}'. Rename one before importing."
+                )));
             }
+            Some(ids) => {
+                let id = ids.iter().next().cloned();
+                let vis = id.as_ref().and_then(|i| acct_vis_by_id.get(i).cloned());
+                (id, vis)
+            }
+            None => (None, None),
         };
         if let Some(ref acct_id) = resolved_acct_id {
             let mut preview_tx = tx.clone();
@@ -353,6 +350,7 @@ async fn preview_import(
         rows.push(ImportPreviewRow {
             row_index: idx,
             posted_date: tx.posted_date.clone(),
+            authorized_date: tx.authorized_date.clone(),
             merchant_name: tx.merchant_name.clone(),
             category_name: cat_name,
             account_name: acct_name,
@@ -407,9 +405,14 @@ async fn commit_import(
         let acct_lower = acct_name.to_ascii_lowercase();
         let matching_ids: Vec<String> = {
             let mut stmt = conn.prepare_cached(
-                "SELECT id FROM accounts
-                 WHERE (lower(name) = ?1 OR lower(COALESCE(provider_name, '')) = ?1)
-                   AND (visibility = 'shared' OR owner_user_id = ?2)",
+                "SELECT DISTINCT a.id FROM accounts a
+                 LEFT JOIN account_provider_aliases apa ON apa.account_id = a.id
+                 WHERE (
+                     lower(trim(a.name)) = ?1
+                     OR lower(trim(COALESCE(a.provider_name, ''))) = ?1
+                     OR lower(trim(COALESCE(apa.alias_name, ''))) = ?1
+                 )
+                   AND (a.visibility = 'shared' OR a.owner_user_id = ?2)",
             )?;
             let ids = stmt
                 .query_map(rusqlite::params![&acct_lower, &user.id], |r| r.get(0))?
@@ -424,7 +427,7 @@ async fn commit_import(
         if let Some(ref expected_id) = row.account_id {
             let live_acct: Option<(String, String, String, String)> = conn
                 .query_row(
-                    "SELECT lower(name), lower(COALESCE(provider_name, '')), visibility, owner_user_id
+                    "SELECT lower(trim(name)), lower(trim(COALESCE(provider_name, ''))), visibility, owner_user_id
                      FROM accounts WHERE id = ?1",
                     [expected_id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -448,7 +451,16 @@ async fn commit_import(
                     ));
                 }
             }
-            let name_still_matches = live_lower == acct_lower || live_prov_lower == acct_lower;
+            let has_historical_alias: bool = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM account_provider_aliases
+                    WHERE account_id = ?1 AND lower(trim(alias_name)) = ?2
+                 )",
+                rusqlite::params![expected_id, &acct_lower],
+                |r| r.get(0),
+            )?;
+            let name_still_matches =
+                live_lower == acct_lower || live_prov_lower == acct_lower || has_historical_alias;
             if !name_still_matches || matching_ids.first() != Some(expected_id) {
                 return Err(ApiError::conflict(
                     "Import preview is stale because a target account was renamed or reassigned. Preview again before committing.",
@@ -497,7 +509,7 @@ async fn commit_import(
                         external_id: None,
                         account_external_id: acct_name,
                         posted_date: row.posted_date.clone(),
-                        authorized_date: None,
+                        authorized_date: row.authorized_date.clone(),
                         amount_cents: row.amount_cents,
                         currency,
                         raw_name: row.merchant_name.clone(),
@@ -539,7 +551,12 @@ async fn commit_import(
                         "Import preview is stale because existing transactions changed since preview. Preview again before committing.",
                     ));
                 }
-                if let Some(ref exp_id) = exp.expected_matched_id {
+                if exp.expected_status == "duplicate" || exp.expected_status == "pending_match" {
+                    let Some(ref exp_id) = exp.expected_matched_id else {
+                        return Err(ApiError::conflict(
+                            "Import preview is missing matched transaction bindings. Preview again before committing.",
+                        ));
+                    };
                     if !existing_ids.contains(exp_id.as_str())
                         || live_matched_id != Some(exp_id.as_str())
                     {
@@ -639,7 +656,7 @@ async fn commit_import(
             external_id: None,
             account_external_id: acct_name,
             posted_date: row.posted_date.clone(),
-            authorized_date: None,
+            authorized_date: row.authorized_date.clone(),
             amount_cents: row.amount_cents,
             currency,
             raw_name: row.merchant_name.clone(),

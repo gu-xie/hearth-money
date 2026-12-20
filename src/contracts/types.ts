@@ -574,6 +574,7 @@ export interface AdminHouseholdOverview {
 export interface ImportPreviewRow {
   row_index: number;
   posted_date: string;
+  authorized_date?: string;
   merchant_name: string;
   category_name: string;
   account_name: string;

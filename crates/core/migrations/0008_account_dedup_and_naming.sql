@@ -24,3 +24,39 @@ CREATE TABLE IF NOT EXISTS vault_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- Historical bank-reported provider names per account so older statements continue
+-- resolving renamed Private accounts even after the bank also changes the product label (H123).
+CREATE TABLE IF NOT EXISTS account_provider_aliases (
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    alias_name TEXT NOT NULL,
+    PRIMARY KEY (account_id, alias_name)
+);
+CREATE INDEX IF NOT EXISTS idx_acct_provider_aliases_name ON account_provider_aliases(alias_name);
+
+CREATE TRIGGER IF NOT EXISTS trg_accounts_record_provider_alias_ins
+AFTER INSERT ON accounts
+WHEN NEW.provider_name IS NOT NULL AND TRIM(NEW.provider_name) != ''
+BEGIN
+    INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name)
+    VALUES (NEW.id, LOWER(TRIM(NEW.provider_name)));
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_accounts_record_provider_alias_upd
+AFTER UPDATE OF provider_name ON accounts
+WHEN NEW.provider_name IS NOT NULL AND TRIM(NEW.provider_name) != ''
+BEGIN
+    INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name)
+    VALUES (NEW.id, LOWER(TRIM(NEW.provider_name)));
+END;
+
+INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name)
+SELECT id, LOWER(TRIM(provider_name))
+FROM accounts
+WHERE provider_name IS NOT NULL AND TRIM(provider_name) != '';
+
+-- Tracks statement-promoted posted rows whose pending external_id was explicitly
+-- removed by a prior bank sync so a subsequent settlement batch rebinds cleanly (H125).
+CREATE TABLE IF NOT EXISTS retired_pending_promotions (
+    transaction_id TEXT PRIMARY KEY REFERENCES transactions(id) ON DELETE CASCADE
+);

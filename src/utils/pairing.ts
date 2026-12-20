@@ -43,27 +43,52 @@ export function clearUrlPairCode(): void {
   }
 }
 
+/**
+ * H127: Persist manual-confirm-only pairing codes in `localStorage` (shared across all tabs
+ * of the same origin, with `sessionStorage` fallback) so opening the same replacement URL in
+ * a brand-new tab after revoking the primary still requires explicit administrator approval.
+ */
+function readManualOnlyStorage(): string[] {
+  if (typeof window === "undefined") return [];
+  const collect = (store: Storage | undefined): string[] => {
+    if (!store) return [];
+    try {
+      const raw = store.getItem(MANUAL_CONFIRM_PAIR_CODES_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as unknown;
+      return Array.isArray(parsed)
+        ? parsed
+            .filter((v): v is string => typeof v === "string")
+            .map(canonicalizePairCode)
+            .filter(Boolean)
+        : [];
+    } catch {
+      return [];
+    }
+  };
+  const merged = new Set<string>([
+    ...collect(window.localStorage),
+    ...collect(window.sessionStorage),
+  ]);
+  return Array.from(merged);
+}
+
 export function markPairCodeManualOnly(code: string): void {
   if (typeof window === "undefined") return;
   const normalized = canonicalizePairCode(code);
   if (!normalized) return;
+  const list = readManualOnlyStorage();
+  if (!list.includes(normalized)) {
+    list.push(normalized);
+  }
+  const serialized = JSON.stringify(list.slice(-20));
   try {
-    const raw = window.sessionStorage.getItem(MANUAL_CONFIRM_PAIR_CODES_KEY);
-    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
-    const list = Array.isArray(parsed)
-      ? parsed
-          .filter((v): v is string => typeof v === "string")
-          .map(canonicalizePairCode)
-          .filter(Boolean)
-      : [];
-    if (!list.includes(normalized)) {
-      list.push(normalized);
-      // Keep bounded to the most recent 20 codes.
-      window.sessionStorage.setItem(
-        MANUAL_CONFIRM_PAIR_CODES_KEY,
-        JSON.stringify(list.slice(-20)),
-      );
-    }
+    window.localStorage.setItem(MANUAL_CONFIRM_PAIR_CODES_KEY, serialized);
+  } catch {
+    // Ignore storage access errors in restricted environments
+  }
+  try {
+    window.sessionStorage.setItem(MANUAL_CONFIRM_PAIR_CODES_KEY, serialized);
   } catch {
     // Ignore storage access errors in restricted environments
   }
@@ -73,17 +98,7 @@ export function isPairCodeManualOnly(code: string): boolean {
   if (typeof window === "undefined") return false;
   const normalized = canonicalizePairCode(code);
   if (!normalized) return false;
-  try {
-    const raw = window.sessionStorage.getItem(MANUAL_CONFIRM_PAIR_CODES_KEY);
-    if (!raw) return false;
-    const parsed = JSON.parse(raw) as unknown;
-    return (
-      Array.isArray(parsed) &&
-      parsed.some((v) => typeof v === "string" && canonicalizePairCode(v) === normalized)
-    );
-  } catch {
-    return false;
-  }
+  return readManualOnlyStorage().includes(normalized);
 }
 
 export function savePendingPairCode(code: string): void {

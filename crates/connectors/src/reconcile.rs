@@ -316,6 +316,7 @@ pub fn plan_reconciliation(
         config,
         &HashSet::new(),
         &HashSet::new(),
+        &HashSet::new(),
     )
 }
 
@@ -326,6 +327,7 @@ fn plan_with_imports(
     config: &ReconcileConfig,
     imported: &HashSet<String>,
     removed_external_ids: &HashSet<&str>,
+    retired_promotions: &HashSet<String>,
 ) -> ReconcilePlan {
     // Index once. A bank refresh after importing years of history must not
     // fingerprint the whole ledger again for every new charge.
@@ -575,17 +577,22 @@ fn plan_with_imports(
             let mut right_pending_by_curr_date: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
             let mut right_pending_by_curr: HashMap<&str, Vec<usize>> = HashMap::new();
             let mut right_is_removed: Vec<bool> = Vec::with_capacity(right_rows.len());
+            let mut right_ext_in_removed: Vec<bool> = Vec::with_capacity(right_rows.len());
 
             for (j, &ex) in right_rows.iter().enumerate() {
                 let ext_in_removed = ex
                     .external_id
                     .as_deref()
                     .is_some_and(|id| removed_external_ids.contains(id));
-                // H118: Also treat a statement-promoted posted row whose retained pending
-                // `external_id` is now reported in `removed_external_ids` as eligible for
-                // provider-settlement handoff (`PromotePending` -> updates `external_id` to S).
-                let is_rem = ext_in_removed;
+                let is_retired_promo = !ex.is_pending
+                    && ex.external_id.is_none()
+                    && retired_promotions.contains(&ex.id);
+                // H118/H125: Also treat a statement-promoted posted row whose retained pending
+                // `external_id` was removed (either in this batch or a prior sync batch) as
+                // eligible for provider-settlement handoff (`PromotePending` -> binds `S`).
+                let is_rem = ext_in_removed || is_retired_promo;
                 right_is_removed.push(is_rem);
+                right_ext_in_removed.push(ext_in_removed);
                 right_same_state_idx
                     .entry((
                         ex.is_pending,
@@ -595,7 +602,7 @@ fn plan_with_imports(
                     ))
                     .or_default()
                     .push(j);
-                if ex.is_pending || ext_in_removed {
+                if ex.is_pending || is_rem {
                     right_pending_by_curr_date
                         .entry((ex.currency.as_str(), ex.posted_date.as_str()))
                         .or_default()
@@ -640,7 +647,7 @@ fn plan_with_imports(
                 )) {
                     for &j in cands {
                         let ex = right_rows[j];
-                        if right_is_removed[j] {
+                        if right_ext_in_removed[j] {
                             continue;
                         }
                         // Never collapse two distinct active provider IDs (H85/H88).
@@ -720,8 +727,15 @@ fn plan_with_imports(
                         cand_indices.extend_from_slice(js);
                     }
 
+                    let inc_has_ext = inc.external_id.as_deref().is_some_and(|s| !s.is_empty());
                     for j in cand_indices {
                         let ex = right_rows[j];
+                        // H125: Only a provider-identified bank settlement may claim an already-posted
+                        // retired pending promotion via cross-day promotion; an ID-less statement import
+                        // should match same-day via SameStateSkip instead.
+                        if !ex.is_pending && !inc_has_ext {
+                            continue;
+                        }
                         let Some(day_diff) = days_between(&ex.posted_date, &inc.posted_date) else {
                             continue;
                         };
@@ -1086,6 +1100,15 @@ pub fn apply_reconciliation_to_db(
         )?
         .query_map([account_id], |r| r.get(0))?
         .collect::<Result<HashSet<String>, _>>()?;
+    let retired_promotions: HashSet<String> = conn
+        .prepare_cached(
+            "SELECT r.transaction_id
+             FROM retired_pending_promotions r
+             JOIN transactions t ON t.id = r.transaction_id
+             WHERE t.account_id = ?1 AND t.external_id IS NULL",
+        )?
+        .query_map([account_id], |r| r.get(0))?
+        .collect::<Result<HashSet<String>, _>>()?;
     let removed_set: HashSet<&str> = removed_external_ids
         .iter()
         .map(String::as_str)
@@ -1098,6 +1121,7 @@ pub fn apply_reconciliation_to_db(
         config,
         &imported,
         &removed_set,
+        &retired_promotions,
     );
     let mut summary = plan.summary;
     let now = Utc::now().to_rfc3339();
@@ -1154,18 +1178,47 @@ pub fn apply_reconciliation_to_db(
             }
             return Ok(());
         }
+        // H126: When children were previously scaled to $0 (e.g. a $0 pending authorization
+        // modification), recover their original allocation ratios from `monarch_pending_history`
+        // so settling back to posted preserves the exact split breakdown (e.g. $30/$20).
+        let (basis_weights, basis_sum): (Vec<i64>, i128) = if old_sum == 0 {
+            let mut snaps: Vec<i64> = Vec::with_capacity(children.len());
+            let mut all_snapped = true;
+            for (cid, _) in &children {
+                let snap: Option<i64> = conn
+                    .prepare_cached(
+                        "SELECT amount_cents FROM monarch_pending_history WHERE transaction_id = ?1",
+                    )?
+                    .query_row([cid], |r| r.get(0))
+                    .optional()?;
+                if let Some(a) = snap {
+                    snaps.push(a);
+                } else {
+                    all_snapped = false;
+                    break;
+                }
+            }
+            let s_sum: i128 = snaps.iter().map(|&a| a as i128).sum();
+            if all_snapped && s_sum != 0 {
+                (snaps, s_sum)
+            } else {
+                (children.iter().map(|(_, a)| *a).collect(), old_sum)
+            }
+        } else {
+            (children.iter().map(|(_, a)| *a).collect(), old_sum)
+        };
         let n = children.len();
         let mut allocated: i128 = 0;
-        for (idx, (cid, old_amt)) in children.iter().enumerate() {
+        for (idx, ((cid, _), basis_amt)) in children.iter().zip(basis_weights.iter()).enumerate() {
             let new_amt = if idx + 1 == n {
                 (target - allocated) as i64
-            } else if old_sum != 0 {
-                let scaled = ((*old_amt as i128) * target) / old_sum;
+            } else if basis_sum != 0 {
+                let scaled = ((*basis_amt as i128) * target) / basis_sum;
                 allocated += scaled;
                 scaled as i64
             } else {
-                allocated += *old_amt as i128;
-                *old_amt
+                allocated += *basis_amt as i128;
+                *basis_amt
             };
             conn.prepare_cached(
                 "UPDATE transactions
@@ -1404,6 +1457,10 @@ pub fn apply_reconciliation_to_db(
                     .is_some_and(|s| !s.is_empty())
                 {
                     conn.prepare_cached(
+                        "DELETE FROM retired_pending_promotions WHERE transaction_id = ?1",
+                    )?
+                    .execute([existing_id])?;
+                    conn.prepare_cached(
                         "UPDATE op_log SET undone_at = ?1
                          WHERE undone_at IS NULL AND entity_type = 'transaction'
                            AND entity_id = ?2 AND op_kind = 'create'",
@@ -1452,14 +1509,18 @@ pub fn apply_reconciliation_to_db(
                     &now,
                     &mut visited,
                 )?;
-                // H87: Invalidate any manual `create` op on this row once a provider ID is bound
-                // via pending promotion so Undo can never delete a now-bank-backed transaction.
+                // H87/H125: Invalidate any manual `create` op and clear any retired pending
+                // handoff marker once a provider ID is bound via pending promotion.
                 if decision
                     .incoming
                     .external_id
                     .as_deref()
                     .is_some_and(|s| !s.is_empty())
                 {
+                    conn.prepare_cached(
+                        "DELETE FROM retired_pending_promotions WHERE transaction_id = ?1",
+                    )?
+                    .execute([existing_id])?;
                     conn.prepare_cached(
                         "UPDATE op_log SET undone_at = ?1
                          WHERE undone_at IS NULL AND entity_type = 'transaction'
@@ -1505,6 +1566,10 @@ pub fn apply_reconciliation_to_db(
                              WHERE id = ?3 AND account_id = ?4 AND external_id IS NULL",
                         )?.execute(rusqlite::params![bank_id, now, existing_id, account_id, decision.incoming.is_pending, decision.incoming.authorized_date])?;
                         if bound_rows > 0 {
+                            conn.prepare_cached(
+                                "DELETE FROM retired_pending_promotions WHERE transaction_id = ?1",
+                            )?
+                            .execute([existing_id])?;
                             // H119: Propagate `is_pending` immediately to split descendants too.
                             if decision.incoming.is_pending {
                                 let parent_meta: Option<(i64, String)> = conn
@@ -1561,6 +1626,10 @@ pub fn apply_reconciliation_to_db(
                         ])?;
                         if bound_rows > 0 {
                             conn.prepare_cached(
+                                "DELETE FROM retired_pending_promotions WHERE transaction_id = ?1",
+                            )?
+                            .execute([existing_id])?;
+                            conn.prepare_cached(
                                 "UPDATE op_log SET undone_at = ?1
                                  WHERE undone_at IS NULL AND entity_type = 'transaction'
                                    AND entity_id = ?2 AND op_kind = 'create'",
@@ -1572,6 +1641,12 @@ pub fn apply_reconciliation_to_db(
             }
         }
     }
+
+    let incoming_ext_ids: HashSet<&str> = incoming
+        .iter()
+        .filter_map(|t| t.external_id.as_deref())
+        .filter(|s| !s.is_empty())
+        .collect();
 
     for rem_ext_id in removed_external_ids {
         let historical = conn
@@ -1613,6 +1688,35 @@ pub fn apply_reconciliation_to_db(
             rusqlite::params![account_id, rem_ext_id],
         )?;
         summary.removed += deleted;
+        // H125: If `rem_ext_id` belonged to a pending authorization that a statement import
+        // already promoted to posted (`is_pending = 0`), detach the retired pending ID and
+        // mark the row in `retired_pending_promotions` so a subsequent sync batch carrying
+        // the posted settlement `S` (even on a shifted settlement date without `authorized_date`)
+        // matches and rebinds cleanly.
+        if deleted == 0 && !incoming_ext_ids.contains(rem_ext_id.as_str()) {
+            let detached_ids: Vec<String> = {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id FROM transactions
+                     WHERE account_id = ?1 AND external_id = ?2 AND is_pending = 0",
+                )?;
+                let rows = stmt
+                    .query_map(rusqlite::params![account_id, rem_ext_id], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            for tx_id in detached_ids {
+                conn.prepare_cached(
+                    "UPDATE transactions
+                     SET external_id = NULL, updated_at = ?2
+                     WHERE id = ?1",
+                )?
+                .execute(rusqlite::params![&tx_id, now])?;
+                conn.prepare_cached(
+                    "INSERT OR IGNORE INTO retired_pending_promotions (transaction_id) VALUES (?1)",
+                )?
+                .execute([&tx_id])?;
+            }
+        }
     }
 
     Ok(summary)

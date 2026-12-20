@@ -1239,6 +1239,9 @@ fn normalize_institution_key(raw: &str) -> String {
         .iter()
         .copied()
         .filter(|t| {
+            // H128: Keep charter-class tokens (`fcu`, `fsb`, `cu`, `credit`, `union`) intact so
+            // unrelated banks and credit unions (`Springfield Bank` vs `Springfield FCU`) never
+            // normalize to the same key.
             !matches!(
                 *t,
                 "bank"
@@ -1250,8 +1253,6 @@ fn normalize_institution_key(raw: &str) -> String {
                     | "corp"
                     | "co"
                     | "ltd"
-                    | "fcu"
-                    | "fsb"
                     | "association"
                     | "usa"
                     | "us"
@@ -1759,7 +1760,12 @@ fn find_cross_connection_duplicate(
             let marker_label = normalize_account_label(src_name.as_deref().unwrap_or(""));
             let mask_ok = matches!((&inc_mask, &marker_mask), (Some(a), Some(b)) if a == b);
             let name_ok = !inc_label.is_empty() && inc_label == marker_label;
-            let evidence = if marker_conn_id == record.id || inst_matches {
+            // H122: Match compact institution keys (e.g. generic `First Bank` or domain fallback)
+            // for detached privacy link markers identically to materialized private accounts.
+            let compact_src = compact_institution_key(inst_str);
+            let compact_inc = compact_institution_key(&acct.institution_name);
+            let compact_eq = !compact_src.is_empty() && compact_src == compact_inc;
+            let evidence = if marker_conn_id == record.id || inst_matches || compact_eq {
                 mask_ok || name_ok
             } else {
                 mask_ok && name_ok
@@ -3859,6 +3865,13 @@ async fn merge_duplicate_account(
                 "Unplanned transactions remained on the duplicate account; aborting merge safely.",
             ));
         }
+
+        // Preserve historical provider aliases from the merged duplicate on the surviving primary (H123).
+        tx.execute(
+            "INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name)
+             SELECT ?1, alias_name FROM account_provider_aliases WHERE account_id = ?2",
+            rusqlite::params![&primary_id, &dup_id],
+        )?;
 
         tx.execute("DELETE FROM accounts WHERE id = ?1", [&dup_id])?;
         tx.commit()?;
