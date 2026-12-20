@@ -3334,6 +3334,7 @@ async fn astra_r4_combined_debt_alias_inherits_inversion_and_blocks_explicit_mix
         .find(|a| a["name"] == "New Auto Loan")
         .unwrap();
     assert_eq!(alias_ok["invert_balances"], true, "{alias_ok}");
+    assert_eq!(alias_ok["latest_balance"], -1_800_000, "{alias_ok}");
     assert_eq!(alias_ok["current_after"], -1_800_000, "{alias_ok}");
     assert_eq!(alias_ok["bulk_ready"], true, "{alias_ok}");
 
@@ -3359,4 +3360,33 @@ async fn astra_r4_combined_debt_alias_inherits_inversion_and_blocks_explicit_mix
             .unwrap();
         assert_eq!(acct["bulk_ready"], false, "mixed sign must block bulk for {name}: {acct}");
     }
+}
+
+#[tokio::test]
+async fn astra_r5_combined_alias_explicit_closed_date_wins_over_inferred_date() {
+    let (_state, app) = fixture();
+    // Primary is labeled closed without an explicit date; alias carries latest nonzero
+    // balance on 2024-02-01 and an explicit closing date on 2024-03-01.
+    let input = json!({
+        "files": [csv(
+            "Date,Account,Account ID,Account Status,Closed Date,Balance\n\
+             2024-01-15,Closed Checking,mon-comb-close,closed,,500\n\
+             2024-02-01,Checking Alias,mon-comb-close,closed,2024-03-01,250"
+        )],
+        "mappings": {
+            "Closed Checking": {"target": "new"},
+            "Checking Alias": {"target": "source:Closed Checking"}
+        }
+    });
+    let plan = preview(&app, &input).await;
+    let primary = plan["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "Closed Checking")
+        .unwrap();
+    assert_eq!(
+        primary["metadata"]["suggested_closed_on"], "2024-03-01",
+        "must use alias explicit closing date rather than inferring 2024-02-02: {primary}"
+    );
 }

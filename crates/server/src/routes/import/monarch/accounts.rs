@@ -547,6 +547,9 @@ impl Plan {
                     && info.latest_balance.is_none_or(|b| b >= 0)
                 {
                     info.invert_balances = true;
+                    if let Some(bal) = info.latest_balance.as_mut() {
+                        *bal = -*bal;
+                    }
                 }
                 info.current_after = Some(current_after);
                 self.destinations.insert(label, (i, target_id));
@@ -755,7 +758,17 @@ impl Plan {
         let mut dest_has_open: HashSet<String> = HashSet::new();
         let mut dest_status_conflict: HashSet<String> = HashSet::new();
         let mut dest_sign_conflict: HashSet<String> = HashSet::new();
+        let mut dest_explicit_closed_on: HashMap<String, String> = HashMap::new();
         for (id, members) in &dest_members {
+            let distinct_closed_dates: HashSet<&str> = members
+                .iter()
+                .filter_map(|&i| self.preview.accounts[i].metadata.closed_on.as_deref())
+                .collect();
+            if distinct_closed_dates.len() == 1 {
+                if let Some(&date) = distinct_closed_dates.iter().next() {
+                    dest_explicit_closed_on.insert(id.clone(), date.to_string());
+                }
+            }
             if members.len() < 2 {
                 continue;
             }
@@ -769,10 +782,6 @@ impl Plan {
                 let m = &self.preview.accounts[i].metadata;
                 m.status == "closed" || m.closed_on.is_some() || m.closed_label
             });
-            let distinct_closed_dates: HashSet<&str> = members
-                .iter()
-                .filter_map(|&i| self.preview.accounts[i].metadata.closed_on.as_deref())
-                .collect();
             if any_open {
                 dest_has_open.insert(id.clone());
             }
@@ -831,7 +840,11 @@ impl Plan {
                 .map(String::as_str)
                 .unwrap_or(info.to.as_str());
             let latest_balance = combined_latest.get(id).map(|(_, v)| *v);
-            let explicit_valid = info.metadata.closed_on.as_deref().filter(|d| {
+            let explicit_closed_on = dest_explicit_closed_on
+                .get(id)
+                .map(String::as_str)
+                .or(info.metadata.closed_on.as_deref());
+            let explicit_valid = explicit_closed_on.filter(|d| {
                 d.len() == 10
                     && NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok_and(|day| day <= today)
                     && *d >= combined_last
@@ -841,8 +854,9 @@ impl Plan {
             });
             info.metadata.suggested_closed_on = if let Some(d) = explicit_valid {
                 Some(d.to_string())
-            } else if info.metadata.closed_label
-                || (info.metadata.ended_early && latest_balance == Some(0))
+            } else if explicit_closed_on.is_none()
+                && (info.metadata.closed_label
+                    || (info.metadata.ended_early && latest_balance == Some(0)))
             {
                 NaiveDate::parse_from_str(combined_last, "%Y-%m-%d")
                     .ok()
