@@ -1152,19 +1152,37 @@ async fn undo_last_operation(
                         .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
                         .and_then(|v| v.get("connection_id").and_then(|c| c.as_str()).map(str::to_string));
                     let same_feed = recorded_conn_id.is_some() && recorded_conn_id == current_conn_id;
-                    let id_in_use = prev.external_id.as_deref().is_some_and(|ext| {
-                        conn.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM transactions WHERE account_id = ?1 AND external_id = ?2)",
-                            rusqlite::params![&prev.account_id, ext],
-                            |r| r.get::<_, bool>(0),
-                        )
-                        .unwrap_or(true)
-                    });
-                    if !same_feed || id_in_use {
-                        prev.external_id = None;
+                    let existing_same_ext_id: Option<String> = prev
+                        .external_id
+                        .as_deref()
+                        .and_then(|ext| {
+                            conn.query_row(
+                                "SELECT id FROM transactions WHERE account_id = ?1 AND external_id = ?2",
+                                rusqlite::params![&prev.account_id, ext],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()
+                            .ok()
+                            .flatten()
+                        });
+                    match (same_feed, existing_same_ext_id) {
+                        (true, Some(existing_id)) => {
+                            // H53: The same provider already reimported this purchase before Undo.
+                            // Reconcile the deleted snapshot's user edits onto the existing synced row
+                            // instead of inserting a duplicate ID-less copy!
+                            let mut target = prev.clone();
+                            target.id = existing_id;
+                            restore_transaction_fields(conn, &target)?;
+                            format!("Reconciled restored edits onto {}", prev.merchant_name)
+                        }
+                        (same_feed, existing) => {
+                            if !same_feed || existing.is_some() {
+                                prev.external_id = None;
+                            }
+                            insert_transaction_row(conn, &prev)?;
+                            format!("Restored deleted transaction {}", prev.merchant_name)
+                        }
                     }
-                    insert_transaction_row(conn, &prev)?;
-                    format!("Restored deleted transaction {}", prev.merchant_name)
                 } else {
                     "Skipped restore because the account was removed".to_string()
                 }

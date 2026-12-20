@@ -258,10 +258,11 @@ export function createPlaidRouter(plaidFetch: PlaidFetch = fetch) {
       );
     };
 
-    // Fail closed: require a live vault generation precondition BEFORE exchanging the
-    // single-use Plaid public_token so a transient outage or concurrent Reset Vault
-    // can never allow unguarded credentials to be saved after a reset.
+    // Fail closed: require both a live vault_generation AND vault_instance_id precondition
+    // BEFORE exchanging the single-use Plaid public_token so a transient outage, concurrent
+    // Reset Vault, or replacement vault at the same generation can never receive stale credentials (H27/H54).
     let expectedVaultGeneration: number;
+    let expectedVaultInstanceId: string;
     try {
       const genRes = await callVault("/api/v1/connections/plaid/config", "GET");
       if (!genRes || !genRes.ok) {
@@ -278,21 +279,27 @@ export function createPlaidRouter(plaidFetch: PlaidFetch = fetch) {
       }
       const meta = (await genRes.json().catch(() => null)) as {
         vault_generation?: unknown;
+        vault_instance_id?: unknown;
       } | null;
+      const instanceId =
+        typeof meta?.vault_instance_id === "string" ? meta.vault_instance_id.trim() : "";
       if (
         typeof meta?.vault_generation !== "number" ||
         !Number.isInteger(meta.vault_generation) ||
-        meta.vault_generation < 0
+        meta.vault_generation < 0 ||
+        !instanceId
       ) {
         return c.json(
           {
-            error: "Vault did not report a valid vault_generation; update your vault before linking Plaid.",
+            error:
+              "Vault did not report a valid vault_generation and vault_instance_id; update your vault before linking Plaid.",
             code: "vault_generation_unavailable",
           },
           503,
         );
       }
       expectedVaultGeneration = meta.vault_generation;
+      expectedVaultInstanceId = instanceId;
     } catch {
       return c.json(
         {
@@ -339,6 +346,7 @@ export function createPlaidRouter(plaidFetch: PlaidFetch = fetch) {
       },
       config,
       expected_vault_generation: expectedVaultGeneration,
+      expected_vault_instance_id: expectedVaultInstanceId,
     };
     const connectionPayload = JSON.stringify(payloadObj);
 

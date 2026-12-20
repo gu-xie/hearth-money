@@ -270,7 +270,7 @@ describe("Phase 2: Managed Plaid Link, Tier Gating & Secret Scrubbing (gate enab
     let forwardedBody = "";
     const { namespace: fakeRelay } = makeFakeRelay(async (req) => {
       if (req.headers.get("x-hearth-target-path") === "/api/v1/connections/plaid/config") {
-        return Response.json({ vault_generation: 3 });
+        return Response.json({ vault_generation: 3, vault_instance_id: "vault-inst-pro" });
       }
       forwardedBody = await req.text();
       return Response.json({ id: "conn-1" });
@@ -321,9 +321,11 @@ describe("Phase 2: Managed Plaid Link, Tier Gating & Secret Scrubbing (gate enab
     const parsed = JSON.parse(forwardedBody) as {
       credentials: Record<string, unknown>;
       expected_vault_generation?: number;
+      expected_vault_instance_id?: string;
     };
     expect(parsed.credentials).toEqual({ access_token: "access-sandbox-TOPSECRET" });
     expect(parsed.expected_vault_generation).toBe(3);
+    expect(parsed.expected_vault_instance_id).toBe("vault-inst-pro");
   });
 
   it("forwards access_token to CLOUD_VAULT_ORIGIN without platform PLAID_CLIENT_ID or PLAID_SECRET", async () => {
@@ -335,7 +337,7 @@ describe("Phase 2: Managed Plaid Link, Tier Gating & Secret Scrubbing (gate enab
       store,
       plaidFetch: async (url, init) => {
         if (url === "https://cloud-vault.internal/api/v1/connections/plaid/config") {
-          return Response.json({ vault_generation: 7 });
+          return Response.json({ vault_generation: 7, vault_instance_id: "vault-inst-cloud" });
         }
         if (url === "https://sandbox.plaid.com/item/public_token/exchange") {
           return Response.json({ access_token: "access-sandbox-CLOUDSECRET", item_id: "item-456" });
@@ -374,9 +376,11 @@ describe("Phase 2: Managed Plaid Link, Tier Gating & Secret Scrubbing (gate enab
     const parsed = JSON.parse(forwardedBody) as {
       credentials: Record<string, unknown>;
       expected_vault_generation?: number;
+      expected_vault_instance_id?: string;
     };
     expect(parsed.credentials).toEqual({ access_token: "access-sandbox-CLOUDSECRET" });
     expect(parsed.expected_vault_generation).toBe(7);
+    expect(parsed.expected_vault_instance_id).toBe("vault-inst-cloud");
   });
 
   it("fails closed before calling Plaid exchange if vault generation preflight fails or is malformed", async () => {
@@ -416,7 +420,7 @@ describe("Phase 2: Managed Plaid Link, Tier Gating & Secret Scrubbing (gate enab
     expect(plaidExchangeCalled).toBe(false);
 
     const { namespace: malformedRelay } = makeFakeRelay(async () =>
-      Response.json({ configured: true }),
+      Response.json({ configured: true, vault_generation: 0 }),
     );
     const malformedRes = await app.request(
       "https://hearthmoney.app/api/v1/plaid/exchange",
@@ -431,10 +435,10 @@ describe("Phase 2: Managed Plaid Link, Tier Gating & Secret Scrubbing (gate enab
     expect(await malformedRes.json()).toMatchObject({ code: "vault_generation_unavailable" });
     expect(plaidExchangeCalled).toBe(false);
 
-    // If vault was reset between preflight and save, propagate 409 conflict cleanly.
+    // If vault was reset or replaced between preflight and save, propagate 409 conflict cleanly.
     const { namespace: conflictRelay } = makeFakeRelay(async (req) => {
       if (req.headers.get("x-hearth-target-path") === "/api/v1/connections/plaid/config") {
-        return Response.json({ vault_generation: 2 });
+        return Response.json({ vault_generation: 2, vault_instance_id: "vault-inst-conflict" });
       }
       return Response.json({ error: "Vault was reset while linking." }, { status: 409 });
     });
@@ -918,7 +922,7 @@ describe("Managed Plaid Vault Proxy (/api/v1/plaid-vault) & CSP", () => {
     await createSessionForPlan(store, "pro_managed_sync", "sess-ex-id");
     const { namespace: fakeRelay } = makeFakeRelay(async (req) => {
       if (req.headers.get("x-hearth-target-path") === "/api/v1/connections/plaid/config") {
-        return Response.json({ vault_generation: 0 });
+        return Response.json({ vault_generation: 0, vault_instance_id: "vault-inst-ex-id" });
       }
       return Response.json({ id: "conn-new-42" });
     });

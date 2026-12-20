@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
 import { setDemoAdapterMode } from "../contracts/api";
+import { AppProvider, useApp } from "../state/AppContext";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -1201,5 +1202,121 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
     expect(screen.getByText(/No Privacy Vault is paired yet/)).toBeInTheDocument();
     expect(screen.queryByText("Live Mac")).not.toBeInTheDocument();
     expect(vaultFetches).toBeGreaterThanOrEqual(3);
+  });
+
+  it("M41 & M43: ordinary non-forced refresh recovers after watcher preemption and revocation clears update progress", async () => {
+    setDemoAdapterMode(false);
+    let vaultCalls = 0;
+    let resolveOrdinary1: ((res: Response) => void) | null = null;
+    let resolveForcedWatch: ((res: Response) => void) | null = null;
+    let onlineNow = false;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/auth/status")) {
+          return Promise.resolve(
+            jsonResponse({
+              edition: "saas",
+              auth_mode: "google_oauth",
+              setup_required: false,
+              vault_locked: false,
+              demo_mode: false,
+              current_user: {
+                id: "u1",
+                email: "alex@example.com",
+                display_name: "Alex",
+                role: "admin",
+                platform_role: "user",
+                created_at: "2026-12-01T00:00:00Z",
+                updated_at: "2026-12-01T00:00:00Z",
+              },
+            }),
+          );
+        }
+        if (url.includes("/vaults")) {
+          vaultCalls += 1;
+          if (vaultCalls === 2) {
+            return new Promise<Response>((resolve) => {
+              resolveOrdinary1 = resolve;
+            });
+          }
+          if (vaultCalls === 3) {
+            return new Promise<Response>((resolve) => {
+              resolveForcedWatch = resolve;
+            });
+          }
+          return Promise.resolve(
+            jsonResponse({
+              connected: onlineNow,
+              vaults: [
+                {
+                  id: "v-m43",
+                  household_id: "hh-1",
+                  device_name: "M43 Mac",
+                  os: "macos",
+                  app_version: "0.14.3",
+                  is_primary: true,
+                  last_seen_at: onlineNow ? "2026-12-20T00:00:00Z" : null,
+                  revoked_at: null,
+                  created_at: "2026-12-20T00:00:00Z",
+                  connected: onlineNow,
+                },
+              ],
+            }),
+          );
+        }
+        return Promise.resolve(jsonResponse({}));
+      }),
+    );
+
+    let ctxRef: ReturnType<typeof useApp> | null = null;
+    const Harness = () => {
+      const ctx = useApp();
+      ctxRef = ctx;
+      return (
+        <div>
+          <span data-testid="m43-connected">{String(ctx.vaultOverview?.connected ?? false)}</span>
+          <span data-testid="m43-update-phase">{ctx.vaultUpdateProgress.phase}</span>
+        </div>
+      );
+    };
+
+    render(
+      <AppProvider>
+        <Harness />
+      </AppProvider>,
+    );
+
+    await waitFor(() => expect(vaultCalls).toBe(1));
+
+    // 1. Start an ordinary non-forced refreshVaultOverview() (fetch #2)
+    const ordinaryPromise1 = ctxRef!.refreshVaultOverview();
+    await waitFor(() => expect(resolveOrdinary1).not.toBeNull());
+
+    // 2. Preempt it with a forced refresh (fetch #3, as the watcher does)
+    const forcedPromise = ctxRef!.refreshVaultOverview({ force: true });
+    await waitFor(() => expect(resolveForcedWatch).not.toBeNull());
+
+    // 3. Resolve superseded ordinary #1 first (must return null and NOT leave a dead promise stuck!)
+    resolveOrdinary1!(jsonResponse({ connected: false, vaults: [] }));
+    expect(await ordinaryPromise1).toBeNull();
+
+    // 4. Resolve forced #3 as offline
+    resolveForcedWatch!(jsonResponse({ connected: false, vaults: [] }));
+    await forcedPromise;
+
+    // 5. Now invoke a REAL non-forced ordinary refreshVaultOverview() -> MUST issue fetch #4!
+    onlineNow = true;
+    const ordinaryRes2 = await ctxRef!.refreshVaultOverview();
+    expect(vaultCalls).toBe(4);
+    expect(ordinaryRes2?.connected).toBe(true);
+    await waitFor(() => expect(screen.getByTestId("m43-connected")).toHaveTextContent("true"));
+
+    // 6. M41: Stopping watcher during active update resets vaultUpdateProgress to idle
+    void ctxRef!.triggerVaultUpdate("v-m43");
+    ctxRef!.stopVaultConnectionWatch();
+    await waitFor(() => expect(screen.getByTestId("m43-update-phase")).toHaveTextContent("idle"));
   });
 });

@@ -352,29 +352,73 @@ fn plan_with_imports(
     let mut summary = ReconcileSummary::default();
     let mut matched_existing_ids: HashSet<String> = HashSet::new();
     let mut rebound_external_ids: HashSet<String> = HashSet::new();
-    let mut incoming_bucket_counts: HashMap<(&str, i64, &str), usize> = HashMap::new();
-    for (row, inc) in incoming.iter().enumerate() {
-        if inc
-            .external_id
-            .as_deref()
-            .and_then(|id| reserved.get(id))
-            .is_some_and(|last| *last != row)
-        {
-            continue;
-        }
-        *incoming_bucket_counts
-            .entry((
-                inc.posted_date.as_str(),
-                inc.amount_cents,
-                inc.currency.as_str(),
-            ))
-            .or_insert(0) += 1;
-    }
+    let canonical_rows: Vec<(usize, &ConnectorTransaction)> = incoming
+        .iter()
+        .enumerate()
+        .filter(|(row, inc)| {
+            !inc.external_id
+                .as_deref()
+                .and_then(|id| reserved.get(id))
+                .is_some_and(|last| *last != *row)
+        })
+        .collect();
 
-    // Pass 1 (H48): Resolve Stage 1 exact (account_id, external_id) matches AND reserve
-    // same-state (ex.is_pending == inc.is_pending) Stage 3a/3b historical matches across the
-    // canonical batch BEFORE Stage 2 fuzzy pending promotion runs, so an incoming posted row
-    // that already exists as posted can never hijack an unrelated pending row in either order.
+    // Helper for M40: count how many canonical incoming rows in this batch actually compete
+    // for a specific unbound historical row `ex` (same settlement state, date, amount, currency,
+    // and matching merchant/fingerprint), so distinct merchants on the same day & amount can
+    // each cleanly rebind their provider IDs while identical repeated purchases stay safely unbound.
+    let count_competing_incoming = |ex: &Transaction| -> usize {
+        canonical_rows
+            .iter()
+            .filter(|(_, other)| {
+                other.is_pending == ex.is_pending
+                    && other.posted_date == ex.posted_date
+                    && other.amount_cents == ex.amount_cents
+                    && other.currency == ex.currency
+                    && {
+                        let o_fp = compute_fingerprint(
+                            account_id,
+                            &other.posted_date,
+                            other.amount_cents,
+                            if other.merchant_name.is_empty() {
+                                &other.raw_name
+                            } else {
+                                &other.merchant_name
+                            },
+                        );
+                        let o_raw_fp = compute_fingerprint(
+                            account_id,
+                            &other.posted_date,
+                            other.amount_cents,
+                            &other.raw_name,
+                        );
+                        let fp_hit = ex.fingerprint == o_fp
+                            || ex.fingerprint == o_raw_fp
+                            || compute_fingerprint(
+                                account_id,
+                                &ex.posted_date,
+                                ex.amount_cents,
+                                &ex.merchant_name,
+                            ) == o_fp
+                            || compute_fingerprint(
+                                account_id,
+                                &ex.posted_date,
+                                ex.amount_cents,
+                                &ex.raw_name,
+                            ) == o_raw_fp;
+                        let sim = merchant_similarity(&ex.merchant_name, &other.merchant_name)
+                            .max(merchant_similarity(&ex.raw_name, &other.raw_name))
+                            .max(merchant_similarity(&ex.merchant_name, &other.raw_name));
+                        fp_hit || sim >= config.min_cross_connector_similarity
+                    }
+            })
+            .count()
+    };
+
+    // Pass 1 (H48 + H52): Resolve Stage 1 exact (account_id, external_id) matches AND reserve
+    // same-state (ex.is_pending == inc.is_pending) Stage 3a/3b matches ONLY for unbound
+    // historical handoff/import rows (`t.external_id.is_none()`). Never suppress pending
+    // settlement by claiming an already-bound distinct active provider row (H52).
     let mut pass1_resolved: Vec<bool> = vec![false; incoming.len()];
     for (row, inc) in incoming.iter().enumerate() {
         if inc
@@ -431,7 +475,9 @@ fn plan_with_imports(
             }
         }
 
-        // Same-state Stage 3a/3b reservation (posted <-> posted, pending <-> pending).
+        // Same-state Stage 3a/3b reservation strictly for unbound historical rows (`external_id IS NULL`)
+        // so feed-handoff backfill stays order-independent (H48) without stealing pending settlement
+        // when a different active provider ID already exists on the same day (H52).
         let raw_fp = compute_fingerprint(
             account_id,
             &inc.posted_date,
@@ -449,10 +495,8 @@ fn plan_with_imports(
             .copied()
             .filter(|t| {
                 t.is_pending == inc.is_pending
-                    && !(matched_existing_ids.contains(&t.id)
-                        || (imported.contains(&t.id)
-                            && t.external_id.is_some()
-                            && inc.external_id.is_some()))
+                    && t.external_id.is_none()
+                    && !matched_existing_ids.contains(&t.id)
             });
         let has_merchant = !normalize_merchant(if inc.merchant_name.is_empty() {
             &inc.raw_name
@@ -485,18 +529,9 @@ fn plan_with_imports(
         if let Some(&ex) = fp_matches.first() {
             matched_existing_ids.insert(ex.id.clone());
             summary.skipped_duplicates += 1;
-            let bucket_count = incoming_bucket_counts
-                .get(&(
-                    inc.posted_date.as_str(),
-                    inc.amount_cents,
-                    inc.currency.as_str(),
-                ))
-                .copied()
-                .unwrap_or(0);
             let rebind_external_id = !imported.contains(&ex.id)
-                && ex.external_id.is_none()
                 && fp_matches.len() == 1
-                && bucket_count == 1
+                && count_competing_incoming(ex) == 1
                 && inc
                     .external_id
                     .as_deref()
@@ -529,18 +564,9 @@ fn plan_with_imports(
         if let Some(&ex) = fuzzy_matches.first() {
             matched_existing_ids.insert(ex.id.clone());
             summary.skipped_duplicates += 1;
-            let bucket_count = incoming_bucket_counts
-                .get(&(
-                    inc.posted_date.as_str(),
-                    inc.amount_cents,
-                    inc.currency.as_str(),
-                ))
-                .copied()
-                .unwrap_or(0);
             let rebind_external_id = !imported.contains(&ex.id)
-                && ex.external_id.is_none()
                 && fuzzy_matches.len() == 1
-                && bucket_count == 1
+                && count_competing_incoming(ex) == 1
                 && inc
                     .external_id
                     .as_deref()

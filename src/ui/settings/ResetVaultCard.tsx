@@ -69,6 +69,7 @@ export const ResetVaultCard: React.FC<ResetVaultCardProps> = ({
       openedPrimaryIdRef.current = activePrimaryVaultId;
       setAckPermanent(false);
       setAckBackup(false);
+      setClearAiKeys(false);
       setConfirmPhrase("");
       setSummary(null);
       setResetError(

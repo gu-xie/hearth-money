@@ -2391,7 +2391,8 @@ async fn astra_r3_hidden_private_links_detached_privacy_merge_conflicts_provenan
             "display_name": "Stale Managed Plaid",
             "credentials": { "access_token": "access-stale-123" },
             "config": { "managed": true },
-            "expected_vault_generation": stale_gen
+            "expected_vault_generation": stale_gen,
+            "expected_vault_instance_id": state.vault_instance_id()
         })),
     )
     .await;
@@ -3805,7 +3806,8 @@ async fn test_astra_round6_h30_to_h35_and_m26() {
                 "display_name": "Stale Post-Restart Managed Plaid",
                 "credentials": { "access_token": "access-stale-restart" },
                 "config": { "managed": true },
-                "expected_vault_generation": stale_gen
+                "expected_vault_generation": stale_gen,
+                "expected_vault_instance_id": cfg2["vault_instance_id"]
             })),
         )
         .await;
@@ -5329,6 +5331,433 @@ async fn test_astra_round9_h45_to_h49() {
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "H49: replaying pre-reset generation must return 409");
+
+    server_handle.abort();
+}
+
+/// Regression suite covering Astra Round-10 findings (H50–H54, M40):
+/// - H50: Retained private marker vetoes shared auto-linking AND shared reattachment (both active
+///        and disconnected shared candidates), materializing the replacement ID as Private.
+/// - H51: Maskless materialized private account whose SimpleFIN inferred type flips on balance-sign
+///        change preserves Private visibility on a replacement external ID even with 0 tx overlaps.
+/// - H52: Incremental Plaid settlement (`added: B, removed: P`) promotes pending `P` to `B` without
+///        Pass 1 stealing an already-bound posted `A` on the same day/amount.
+/// - M40: Two distinct unbound historical transactions on the same day with identical amount/currency
+///        at different merchants BOTH cleanly rebind their provider IDs on backfill.
+/// - H53: Deleting a synced transaction, re-syncing the SAME feed (reimporting it with its original
+///        external_id), then calling Undo reconciles edits onto the existing row without duplicating it.
+/// - H54: Managed Plaid credentials captured from Vault A (gen 0) are rejected with 409 by a
+///        replacement Vault B also at gen 0 via `expected_vault_instance_id`.
+#[tokio::test]
+async fn test_astra_round10_h50_to_h54_and_m40() {
+    use hearth_connectors::reconcile::{apply_reconciliation_to_db, ReconcileConfig};
+    use hearth_connectors::ConnectorTransaction;
+
+    let (state, app, cookie_admin, cookie_sam) = setup_household_with_two_users().await;
+    let feeds: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_fake_simplefin(Arc::clone(&feeds)).await;
+
+    let alex_id: String = {
+        let db = state.lock_db().unwrap();
+        db.conn()
+            .query_row("SELECT id FROM users WHERE email = 'alex@household.test'", [], |r| r.get(0))
+            .unwrap()
+    };
+
+    // --- H50: Detached private marker vetoes both disconnected AND active shared candidates ---
+    feeds.lock().unwrap().insert(
+        "h50_sam".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h50-old",
+                "name": "Chase Checking 8899",
+                "currency": "USD",
+                "balance": "1000.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Chase", "domain": "chase.com" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (_, _, c_h50) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_sam),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Sam H50",
+            "credentials": { "access_url": format!("{base_url}/feed/h50_sam") }
+        })),
+    )
+    .await;
+    let h50_conn = c_h50["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h50_conn}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, sam_h50) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_sam), None).await;
+    let h50_acct = sam_h50
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["connection_id"] == h50_conn)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h50_acct}"),
+        Some(&cookie_sam),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Delete Sam's private account -> leaves detached `retained_private` marker for Chase 8899
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/accounts/{h50_acct}"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Seed a DISCONNECTED Shared Chase Checking 8899 belonging to Alex!
+    {
+        let db = state.lock_db().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO accounts (id, connection_id, owner_user_id, visibility, external_id, name, mask, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, provider_name, created_at, updated_at)
+                 VALUES ('a-h50-shared-disc', NULL, ?1, 'shared', NULL, 'Chase Checking 8899', '8899', 'Chase', 'checking', 'USD', 100000, 0, 0, 0, 'Chase Checking 8899', '2025-02-01T00:00:00Z', '2025-02-01T00:00:00Z')",
+                [&alex_id],
+            )
+            .unwrap();
+    }
+    // Sam's feed now returns a replacement external ID with private transactions -> MUST NOT reattach to Shared!
+    feeds.lock().unwrap().insert(
+        "h50_sam".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h50-replacement",
+                "name": "Chase Checking 8899",
+                "currency": "USD",
+                "balance": "1000.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Chase", "domain": "chase.com" },
+                "transactions": [{
+                    "id": "tx-h50-priv",
+                    "posted": 1739491200,
+                    "amount": "-62.00",
+                    "description": "H50 PRIVATE EXPENSE"
+                }]
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h50_conn}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    // Disconnected Shared account MUST remain detached (connection_id IS NULL) and Alex sees ZERO private txs!
+    let shared_conn_id: Option<String> = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT connection_id FROM accounts WHERE id = 'a-h50-shared-disc'", [], |r| r.get(0))
+        .unwrap();
+    assert!(shared_conn_id.is_none(), "H50: detached private marker must veto reattachment to disconnected shared account");
+    let (_, _, admin_txs_h50) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_admin), None).await;
+    assert!(!admin_txs_h50.to_string().contains("H50 PRIVATE EXPENSE"));
+
+    // --- H51: Maskless SimpleFIN account whose balance sign flips (checking -> credit) with 0 tx overlaps stays Private ---
+    feeds.lock().unwrap().insert(
+        "h51_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h51-pos",
+                "name": "Everyday",
+                "currency": "USD",
+                "balance": "300.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Mercury Bank", "domain": "mercury.com" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (_, _, c_h51) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_sam),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Sam H51",
+            "credentials": { "access_url": format!("{base_url}/feed/h51_feed") }
+        })),
+    )
+    .await;
+    let h51_conn = c_h51["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h51_conn}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, sam_h51) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_sam), None).await;
+    let h51_acct = sam_h51
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["connection_id"] == h51_conn)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h51_acct}"),
+        Some(&cookie_sam),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Replace ID, flip balance negative (`credit`), no mask, 0 historical overlaps -> MUST stay Private!
+    feeds.lock().unwrap().insert(
+        "h51_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h51-neg",
+                "name": "Everyday",
+                "currency": "USD",
+                "balance": "-150.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Mercury Bank", "domain": "mercury.com" },
+                "transactions": [{
+                    "id": "tx-h51-secret",
+                    "posted": 1739491200,
+                    "amount": "-44.00",
+                    "description": "H51 MASKLESS SECRET"
+                }]
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h51_conn}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, admin_accts_h51) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_admin), None).await;
+    assert!(
+        !admin_accts_h51.as_array().unwrap().iter().any(|a| a["connection_id"] == h51_conn),
+        "H51: maskless private account with flipped balance sign must stay Private: {admin_accts_h51}"
+    );
+    let (_, _, admin_txs_h51) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_admin), None).await;
+    assert!(!admin_txs_h51.to_string().contains("H51 MASKLESS SECRET"));
+
+    // --- H52: Incremental Plaid settlement (`added: B, removed: P`) preserves BOTH A and B ---
+    // --- M40: Same-day same-amount distinct-merchant unbound rows BOTH rebind provider IDs ---
+    {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, created_at, updated_at)
+             VALUES ('a-h52', ?1, 'shared', 'H52 Card', 'Chase', 'credit', 'USD', -2000, 0, 0, 0, '2025-12-01T00:00:00Z', '2025-12-01T00:00:00Z'),
+                    ('a-m40', ?1, 'shared', 'M40 Card', 'Chase', 'credit', 'USD', -2000, 0, 0, 0, '2025-12-01T00:00:00Z', '2025-12-01T00:00:00Z')",
+            [&alex_id],
+        )
+        .unwrap();
+        // H52: Existing posted A (Dec 10, -$10 Cafe, external_id='A') + pending P (Dec 9, -$10 Cafe, external_id='P')
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, is_pending, is_hidden, is_reviewed, created_at, updated_at)
+             VALUES ('t-h52-a', 'a-h52', 'A', 'fp-h52-a', '2025-12-10', -1000, 'USD', 'CAFE', 'Cafe', 0, 0, 0, '2025-12-10T00:00:00Z', '2025-12-10T00:00:00Z'),
+                    ('t-h52-p', 'a-h52', 'P', 'fp-h52-p', '2025-12-09', -1000, 'USD', 'CAFE', 'Cafe', 1, 0, 0, '2025-12-09T00:00:00Z', '2025-12-09T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let added_b = vec![ConnectorTransaction {
+            external_id: Some("B".to_string()),
+            account_external_id: "ext".to_string(),
+            posted_date: "2025-12-10".to_string(),
+            authorized_date: None,
+            amount_cents: -1000,
+            currency: "USD".to_string(),
+            raw_name: "CAFE".to_string(),
+            merchant_name: "Cafe".to_string(),
+            is_pending: false,
+            category_hint: None,
+            notes: None,
+            tags: Vec::new(),
+        }];
+        let s_h52 = apply_reconciliation_to_db(conn, "a-h52", &added_b, &["P".to_string()], &ReconcileConfig::default()).unwrap();
+        assert_eq!(s_h52.promoted_pending, 1, "H52: B must promote pending P rather than colliding with posted A: {s_h52:?}");
+        assert_eq!(s_h52.removed, 0);
+        let h52_ids: Vec<Option<String>> = conn
+            .prepare("SELECT external_id FROM transactions WHERE account_id = 'a-h52' ORDER BY external_id ASC")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(h52_ids, vec![Some("A".to_string()), Some("B".to_string())], "H52: both A and B must survive");
+
+        // M40: Two unbound historical rows on same day/amount/currency at DIFFERENT merchants
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, is_pending, is_hidden, is_reviewed, created_at, updated_at)
+             VALUES ('t-m40-cafe', 'a-m40', NULL, 'fp-m40-cafe', '2025-12-10', -1000, 'USD', 'BLUE BOTTLE CAFE', 'Blue Bottle Cafe', 0, 0, 0, '2025-12-10T00:00:00Z', '2025-12-10T00:00:00Z'),
+                    ('t-m40-hw', 'a-m40', NULL, 'fp-m40-hw', '2025-12-10', -1000, 'USD', 'ACE HARDWARE', 'Ace Hardware', 0, 0, 0, '2025-12-10T00:00:00Z', '2025-12-10T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let m40_backfill = vec![
+            ConnectorTransaction {
+                external_id: Some("B-cafe".to_string()),
+                account_external_id: "ext".to_string(),
+                posted_date: "2025-12-10".to_string(),
+                authorized_date: None,
+                amount_cents: -1000,
+                currency: "USD".to_string(),
+                raw_name: "BLUE BOTTLE CAFE".to_string(),
+                merchant_name: "Blue Bottle Cafe".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: Vec::new(),
+            },
+            ConnectorTransaction {
+                external_id: Some("B-hw".to_string()),
+                account_external_id: "ext".to_string(),
+                posted_date: "2025-12-10".to_string(),
+                authorized_date: None,
+                amount_cents: -1000,
+                currency: "USD".to_string(),
+                raw_name: "ACE HARDWARE".to_string(),
+                merchant_name: "Ace Hardware".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: Vec::new(),
+            },
+        ];
+        apply_reconciliation_to_db(conn, "a-m40", &m40_backfill, &[], &ReconcileConfig::default()).unwrap();
+        let m40_bound: Vec<(String, Option<String>)> = conn
+            .prepare("SELECT id, external_id FROM transactions WHERE account_id = 'a-m40' ORDER BY id ASC")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            m40_bound,
+            vec![
+                ("t-m40-cafe".to_string(), Some("B-cafe".to_string())),
+                ("t-m40-hw".to_string(), Some("B-hw".to_string())),
+            ],
+            "M40: distinct same-day merchants must both rebind their provider IDs: {m40_bound:?}"
+        );
+    }
+
+    // --- H53: Delete -> same-feed resync restores external_id -> Undo reconciles edits without duplicating ---
+    feeds.lock().unwrap().insert(
+        "h53_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h53",
+                "name": "H53 Checking 1919",
+                "currency": "USD",
+                "balance": "500.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Capital One", "domain": "capitalone.com" },
+                "transactions": [{
+                    "id": "h53-tx-1",
+                    "posted": 1739491200,
+                    "amount": "-18.00",
+                    "description": "H53 BOOKSHOP"
+                }]
+            }]
+        }),
+    );
+    let (_, _, c_h53) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H53 Feed",
+            "credentials": { "access_url": format!("{base_url}/feed/h53_feed") }
+        })),
+    )
+    .await;
+    let h53_conn = c_h53["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h53_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (h53_acct, h53_tx): (String, String) = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT t.account_id, t.id FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE a.connection_id = ?1",
+            [&h53_conn],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    // Add a user note before deleting so we verify Undo reconciles it onto the reimported row!
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/transactions/{h53_tx}"),
+        Some(&cookie_admin),
+        Some(json!({ "notes": "gift for birthday" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/transactions/{h53_tx}"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    // Resync SAME connection -> reimports `h53-tx-1`!
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h53_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    // Now click Undo -> MUST NOT duplicate; MUST reconcile `"gift for birthday"` onto the single row!
+    let (st, _, _) = send_json(&app, Method::POST, "/api/v1/undo", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h53_rows: Vec<(Option<String>, String)> = {
+        let db = state.lock_db().unwrap();
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT external_id, notes FROM transactions WHERE account_id = ?1")
+            .unwrap();
+        stmt.query_map([&h53_acct], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        h53_rows,
+        vec![(Some("h53-tx-1".to_string()), "gift for birthday".to_string())],
+        "H53: Undo after same-feed reimport must reconcile edits onto the single row without duplicating: {h53_rows:?}"
+    );
+
+    // --- H54: Replacement vault at equal generation (0) rejects Managed Plaid exchange from Vault A ---
+    let (state_va, app_va, cookie_va, _) = setup_household_with_two_users().await;
+    let (state_vb, app_vb, cookie_vb, _) = setup_household_with_two_users().await;
+    let (_, _, cfg_va) = send_json(&app_va, Method::GET, "/api/v1/connections/plaid/config", Some(&cookie_va), None).await;
+    assert_eq!(cfg_va["vault_generation"].as_u64(), Some(0));
+    assert_eq!(state_vb.vault_generation(), 0);
+    assert_ne!(state_va.vault_instance_id(), state_vb.vault_instance_id());
+    let (st, _, rej_vb) = send_json(
+        &app_vb,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_vb),
+        Some(json!({
+            "connector_kind": "plaid",
+            "display_name": "Vault A Managed Plaid",
+            "credentials": { "access_token": "access-vault-a" },
+            "config": { "managed": true },
+            "expected_vault_generation": cfg_va["vault_generation"],
+            "expected_vault_instance_id": cfg_va["vault_instance_id"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "H54: replacement Vault B at equal generation 0 must reject Vault A exchange: {rej_vb}");
+    let vb_conns: i64 = state_vb
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT COUNT(*) FROM connections", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(vb_conns, 0);
 
     server_handle.abort();
 }

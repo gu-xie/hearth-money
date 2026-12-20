@@ -109,9 +109,10 @@ struct CreateConnectionRequest {
     credentials: Option<HashMap<String, String>>,
     /// Non-secret metadata (e.g. `environment`: `"sandbox"` | `"production"`).
     config: Option<serde_json::Value>,
-    /// Optional vault generation precondition (captured before remote OAuth/Plaid exchange
-    /// so a concurrent Reset Vault rejects stale connection provisioning with 409 Conflict).
+    /// Optional vault generation & instance preconditions (captured before remote OAuth/Plaid
+    /// exchange so a concurrent Reset Vault or vault replacement rejects stale provisioning with 409).
     expected_vault_generation: Option<u64>,
+    expected_vault_instance_id: Option<String>,
 }
 
 async fn create_connection(
@@ -155,9 +156,16 @@ async fn create_connection(
         .get("managed")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    if is_managed_plaid && req.expected_vault_generation.is_none() {
+    let expected_instance_id = req
+        .expected_vault_instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if is_managed_plaid
+        && (req.expected_vault_generation.is_none() || expected_instance_id.is_none())
+    {
         return Err(ApiError::bad_request(
-            "expected_vault_generation is required for managed Plaid connections",
+            "expected_vault_generation and expected_vault_instance_id are required for managed Plaid connections",
         ));
     }
     let config_json = serde_json::to_string(&cfg_obj)?;
@@ -178,6 +186,13 @@ async fn create_connection(
     };
 
     let mut db = state.lock_db()?;
+    if let Some(expected_inst) = expected_instance_id {
+        if state.vault_instance_id() != expected_inst {
+            return Err(ApiError::conflict(
+                "Target vault changed while connecting this bank feed. Please reconnect again.",
+            ));
+        }
+    }
     if let Some(expected_gen) = req.expected_vault_generation {
         if state.vault_generation() != expected_gen {
             return Err(ApiError::conflict(
@@ -1343,6 +1358,7 @@ fn find_cross_connection_duplicate(
     let mut unclaimed_matches: Vec<(DedupCandidate, &'static str)> = Vec::new();
     let mut any_matched_private = false;
     let mut total_matches = 0usize;
+    let mut private_matches = 0usize;
     for cand in candidates {
         let same_conn = cand.connection_id.as_deref() == Some(record.id.as_str());
         let is_own_private = cand.visibility == "private" && cand.owner_user_id == record.owner_user_id;
@@ -1369,7 +1385,7 @@ fn find_cross_connection_duplicate(
         }
 
         let (cand_mask, cand_provider_label) = candidate_provider_identity(&cand);
-        // Contradictory 4-digit masks NEVER auto-link under any tier.
+        // Contradictory 4-digit masks NEVER auto-link or supply privacy evidence.
         if let (Some(a), Some(b)) = (&inc_mask, &cand_mask) {
             if a != b {
                 continue;
@@ -1385,6 +1401,14 @@ fn find_cross_connection_duplicate(
         } else {
             0
         };
+
+        // H51: Conservative same-owner privacy evidence is calculated independently of strict
+        // automatic-linking criteria (e.g. maskless account whose inferred type changed on
+        // balance-sign flip still matches via institution + specific provider label).
+        if is_own_private && (mask_matches || name_matches || tx_overlap >= 2) {
+            any_matched_private = true;
+            private_matches += 1;
+        }
 
         let reason = if mask_matches && tx_overlap >= 1 {
             Some("mask+transactions")
@@ -1411,8 +1435,8 @@ fn find_cross_connection_duplicate(
 
     // H45: Also evaluate detached same-owner retained/separated private link markers for
     // conservative privacy evidence so a deleted private account reappearing under a
-    // replacement or additional external ID never defaults to Shared.
-    if !any_matched_private {
+    // replacement or additional external ID never defaults to Shared or reattaches to Shared.
+    {
         let mut marker_stmt = conn.prepare(
             "SELECT l.source_name, l.source_institution, l.source_mask
              FROM connection_account_links l
@@ -1449,16 +1473,25 @@ fn find_cross_connection_duplicate(
         }
     }
 
-    // Require an unambiguous unique match across ALL matching targets (claimed or unclaimed)
-    // so previously claimed or retained private accounts still constrain fallback visibility
-    // to Private (H30/H36/H41/H45/H46).
+    // H50: Whenever matching same-owner private evidence exists (materialized OR detached),
+    // veto ALL shared auto-linking and shared reattachment while still permitting clean
+    // unique same-owner private re-linking when no competing live account matches (M26).
+    if any_matched_private {
+        unclaimed_matches
+            .retain(|(c, _)| c.visibility == "private" && c.owner_user_id == record.owner_user_id);
+        if total_matches == 1 && unclaimed_matches.len() == 1 && private_matches == 1 {
+            let (cand, reason) = unclaimed_matches.into_iter().next().unwrap();
+            return Ok(DedupLookupResult::Unique(Box::new(cand), reason));
+        }
+        return Ok(DedupLookupResult::Ambiguous { any_private: true });
+    }
+
+    // Require an unambiguous unique match across ALL matching targets (claimed or unclaimed).
     if total_matches == 1 && unclaimed_matches.len() == 1 {
         let (cand, reason) = unclaimed_matches.into_iter().next().unwrap();
         Ok(DedupLookupResult::Unique(Box::new(cand), reason))
-    } else if total_matches > 0 || any_matched_private {
-        Ok(DedupLookupResult::Ambiguous {
-            any_private: any_matched_private,
-        })
+    } else if total_matches > 0 {
+        Ok(DedupLookupResult::Ambiguous { any_private: false })
     } else {
         Ok(DedupLookupResult::None)
     }
@@ -3714,6 +3747,7 @@ struct VaultPlaidConfigResponse {
     managed_proxy_available: bool,
     local_only_mode: bool,
     vault_generation: u64,
+    vault_instance_id: String,
 }
 
 fn read_byo_plaid_environment(state: &AppState) -> PlaidEnvironment {
@@ -3741,6 +3775,7 @@ async fn get_plaid_config(
         managed_proxy_available: state.cloud_relay.is_some(),
         local_only_mode: state.local_only_mode(),
         vault_generation: state.vault_generation(),
+        vault_instance_id: state.vault_instance_id().to_string(),
     }))
 }
 
@@ -3791,6 +3826,7 @@ async fn update_plaid_config(
         managed_proxy_available: state.cloud_relay.is_some(),
         local_only_mode: state.local_only_mode(),
         vault_generation: state.vault_generation(),
+        vault_instance_id: state.vault_instance_id().to_string(),
     }))
 }
 

@@ -704,6 +704,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     vaultUpdateWatchSeqRef.current += 1;
     setVaultConnectionPhase("idle");
     setConnectingVaultName(null);
+    // M41: Reset any in-flight remote update progress so cancelling an update watcher via
+    // vault revocation never leaves update controls permanently disabled on a new vault.
+    setVaultUpdateProgress({ phase: "idle", targetVersion: null, message: null, error: null });
   }, []);
 
   const beginVaultConnectionWatch = useCallback(
