@@ -70,47 +70,52 @@ const baseInput = (overrides: Partial<MonarchInput> = {}): MonarchInput => ({
   ...overrides,
 });
 
-const makeAccount = (overrides: Partial<MonarchAccount> = {}): MonarchAccount => ({
-  name: "Test Account",
-  target: "new",
-  reason: "new",
-  suggested_id: null,
-  candidates: [],
-  source_mask: null,
-  metadata: {
-    institution: null,
-    kind: null,
-    subtype: null,
-    status: "unknown",
+const makeAccount = (overrides: Partial<MonarchAccount> = {}): MonarchAccount => {
+  const latest = overrides.latest_balance ?? 50000;
+  return {
+    name: "Test Account",
+    target: "new",
+    reason: "new",
+    suggested_id: null,
+    candidates: [],
+    source_mask: null,
+    metadata: {
+      institution: null,
+      kind: null,
+      subtype: null,
+      status: "unknown",
+      closed_on: null,
+      closed_label: false,
+      ended_early: false,
+      ...(latest > 0 ? { has_positive_balance: true } : {}),
+      ...(latest < 0 ? { has_negative_balance: true } : {}),
+    },
+    same_source_as: null,
+    issues: [],
+    bulk_ready: true,
+    asset_kind: null,
+    remembered_id: null,
+    account_type: "other",
+    visibility: "shared",
+    before: null,
     closed_on: null,
-    closed_label: false,
-    ended_early: false,
-  },
-  same_source_as: null,
-  issues: [],
-  bulk_ready: true,
-  asset_kind: null,
-  remembered_id: null,
-  account_type: "other",
-  visibility: "shared",
-  before: null,
-  closed_on: null,
-  invert_balances: false,
-  skip_balances: false,
-  transactions: 0,
-  balances: 10,
-  from: "2023-01-01",
-  to: "2024-06-01",
-  bank_from: null,
-  new_rows: 0,
-  matched_rows: 0,
-  excluded_rows: 0,
-  balance_new: 10,
-  balance_kept: 0,
-  latest_balance: 50000,
-  current_after: 50000,
-  ...overrides,
-});
+    invert_balances: false,
+    skip_balances: false,
+    transactions: 0,
+    balances: 10,
+    from: "2023-01-01",
+    to: "2024-06-01",
+    bank_from: null,
+    new_rows: 0,
+    matched_rows: 0,
+    excluded_rows: 0,
+    balance_new: 10,
+    balance_kept: 0,
+    latest_balance: latest,
+    current_after: latest,
+    ...overrides,
+  };
+};
 
 const makeWizard = (overrides: Partial<Wizard> = {}): Wizard => ({
   step: "accounts",
@@ -397,6 +402,7 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
         suggested_closed_on: "2024-03-02",
         closed_label: true,
         ended_early: false,
+        has_positive_balance: true,
       },
     });
     const zeroActive = makeAccount({
@@ -1816,6 +1822,7 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
         suggested_closed_on: today >= "2024-02-15" ? "2024-02-15" : null,
         closed_label: true,
         ended_early: false,
+        has_positive_balance: true,
       },
     });
     const plan: MonarchPreview = {
@@ -3507,5 +3514,148 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     expect(accountBulkStatus(demoCard, demoOptions).ready).toBe(false);
     expect(demoChecking.bulk_ready).toBe(true);
     expect(accountBulkStatus(demoChecking, demoOptions).ready).toBe(true);
+  });
+
+  it("Astra R16: legacy vault previews without sign metadata skip automatic debt inversion, expose manual reversal, and offline demo checks previously imported signs", async () => {
+    const legacyMeta = {
+      institution: null,
+      kind: null,
+      subtype: null,
+      status: "unknown" as const,
+      closed_on: null,
+      closed_label: false,
+      ended_early: false,
+    };
+    const legacyPositiveEnd = makeAccount({
+      name: "Legacy Overpaid Card",
+      target: "new",
+      account_type: "other",
+      balances: 3,
+      latest_balance: 2500,
+      metadata: legacyMeta,
+    });
+    const legacyNegativeEnd = makeAccount({
+      name: "Legacy Neg Card",
+      target: "new",
+      account_type: "credit",
+      balances: 3,
+      latest_balance: -2500,
+      metadata: legacyMeta,
+    });
+    const legacyZeroEnd = makeAccount({
+      name: "Legacy Zero Loan",
+      target: "new",
+      account_type: "loan",
+      balances: 3,
+      latest_balance: 0,
+      metadata: legacyMeta,
+    });
+    const legacyPlan: MonarchPreview = {
+      revision: "rev-r16-legacy",
+      files: [{ name: "balances.csv", kind: "balances", count: 9, needs_account: false }],
+      accounts: [legacyPositiveEnd, legacyNegativeEnd, legacyZeroEnd],
+      categories: {},
+      created_tags: [],
+      created_categories: [],
+      rows: [],
+      balance_conflicts: [],
+      warnings: [],
+      blockers: [],
+      summary: emptySummary,
+    };
+
+    // Part 1: Legacy preview with positive latest balance (+25) must NOT auto-invert on 99% credit classification.
+    const reviewSpy = vi.spyOn(api, "reviewMonarch").mockResolvedValue([
+      { label: "credit", confidence: 0.99 },
+      { label: "credit", confidence: 0.99 },
+      { label: "loan", confidence: 0.99 },
+    ]);
+    const live = makeLiveEdit(baseInput(), legacyPlan);
+    const StatefulLegacyStep = () => {
+      const [currentAccount, setCurrentAccount] = useState<string | null>(null);
+      return (
+        <LiveAccountStep
+          live={live}
+          plan={legacyPlan}
+          wizardOverrides={{
+            currentAccount,
+            setCurrentAccount,
+            options: {
+              accounts: [],
+              categories: [],
+              manual_ids: [],
+              saved_imports: true,
+              decision_review: {
+                revision: "rev-r16-dec",
+                providers: ["Local"],
+                mode: "single",
+                minimum: 0.7,
+                demo: false,
+                structural_clues: false,
+              },
+            },
+          }}
+        />
+      );
+    };
+    const { unmount } = render(<StatefulLegacyStep />);
+    fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
+    await waitFor(() => expect(reviewSpy).toHaveBeenCalled());
+    await waitFor(() => expect(live.getInput().mappings["Legacy Overpaid Card"]?.account_type).toBe("credit"));
+    expect(live.getInput().mappings["Legacy Overpaid Card"]?.invert_balances).toBeUndefined();
+
+    // Part 2: Legacy previews ending negative or zero still expose the manual reversal toggle.
+    fireEvent.click(screen.getByRole("button", { name: /Review Legacy Neg Card/i }));
+    const negToggle = screen.getByLabelText("Reverse balances for Legacy Neg Card") as HTMLInputElement;
+    expect(negToggle.checked).toBe(false);
+    fireEvent.click(negToggle);
+    expect(live.getInput().mappings["Legacy Neg Card"]?.invert_balances).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: /Review Legacy Zero Loan/i }));
+    const zeroToggle = screen.getByLabelText("Reverse balances for Legacy Zero Loan") as HTMLInputElement;
+    expect(zeroToggle.checked).toBe(false);
+    fireEvent.click(zeroToggle);
+    expect(live.getInput().mappings["Legacy Zero Loan"]?.invert_balances).toBe(true);
+    unmount();
+
+    // Part 3: Offline demo blocks bulk confirmation when incoming positive balance contradicts
+    // a previously imported negative balance on the same debt account.
+    demoApi.reset();
+    const janInput = {
+      ...baseInput(),
+      files: [{
+        name: "jan.csv",
+        content: "Date,Account,Balance\n2024-01-31,Multi Batch Card,-500",
+      }],
+      mappings: {
+        "Multi Batch Card": { target: "new", account_type: "credit" as const },
+      },
+      remember: true,
+    };
+    const janPreview = await demoApi.previewMonarch(janInput);
+    await demoApi.commitMonarch(janInput, janPreview.revision);
+
+    const demoOpts = await demoApi.getMonarchOptions();
+    const febPreview = await demoApi.previewMonarch({
+      ...baseInput(),
+      files: [{
+        name: "feb.csv",
+        content: [
+          "Date,Account,Balance",
+          "2024-02-29,Multi Batch Card,250",
+          "2024-02-29,Regular Checking,1200",
+        ].join("\n"),
+      }],
+      mappings: {
+        "Regular Checking": { target: "new", account_type: "checking" },
+      },
+    });
+    const febCard = febPreview.accounts.find((a) => a.name === "Multi Batch Card")!;
+    const febChecking = febPreview.accounts.find((a) => a.name === "Regular Checking")!;
+    expect(febCard.bulk_ready).toBe(false);
+    expect(accountBulkStatus(febCard, demoOpts).ready).toBe(false);
+    expect(febChecking.bulk_ready).toBe(true);
+    expect(accountBulkStatus(febChecking, demoOpts).ready).toBe(true);
   });
 });

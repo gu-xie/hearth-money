@@ -234,8 +234,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
         const effectiveType = next.account_type ?? a.account_type;
         const effectiveAsset = next.account_type ? (next.asset_kind ?? null) : (a.asset_kind ?? null);
         const isDebt = ["credit", "loan", "mortgage"].includes(effectiveType) && !effectiveAsset;
-        const hasPositiveEvidence = meta?.has_positive_balance === true
-          || (meta?.has_positive_balance === undefined && (a.latest_balance ?? 0) > 0);
+        const hasPositiveEvidence = meta?.has_positive_balance === true;
         const hasNegativeEvidence = meta?.has_negative_balance === true;
         if (
           validType &&
@@ -671,8 +670,9 @@ function AccountRow({ w, account: a, plan, advisor, autoFillBadge, onEditAccount
   const asset = local?.account_type ? local.asset_kind ?? null : a.asset_kind;
   const inverted = local?.invert_balances ?? a.invert_balances;
   const skipBalances = local?.skip_balances ?? a.skip_balances;
+  const hasSignMetadata = meta?.has_positive_balance !== undefined || meta?.has_negative_balance !== undefined;
   const positiveDebt = ["credit", "loan", "mortgage"].includes(type) && !asset
-    && ((a.latest_balance ?? 0) > 0 || meta?.has_positive_balance === true);
+    && ((a.latest_balance ?? 0) > 0 || meta?.has_positive_balance === true || !hasSignMetadata);
   const patch = (changes: Partial<AccountMapping>) => {
     onEditAccount(a.name, changes);
   };
@@ -851,7 +851,7 @@ function AccountRow({ w, account: a, plan, advisor, autoFillBadge, onEditAccount
             Include balance history for {a.name}
           </label>
         )}
-        {active && !skipBalances && a.balances > 0 && (positiveDebt || inverted || asset && ((a.latest_balance ?? 0) < 0 || meta?.has_negative_balance === true || !!a.issues?.length)) && (
+        {active && !skipBalances && a.balances > 0 && (positiveDebt || inverted || asset && ((a.latest_balance ?? 0) < 0 || meta?.has_negative_balance === true || !hasSignMetadata || !!a.issues?.length)) && (
           <label className="migration-check"><input type="checkbox" aria-label={"Reverse balances for " + a.name} checked={inverted} onChange={(e) => patch({ invert_balances: e.target.checked })} />
             Reverse balance signs for {a.name}. {asset ? "Assets use positive values." : "Debts usually appear as negative amounts."}
           </label>

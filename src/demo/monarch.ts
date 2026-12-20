@@ -513,6 +513,15 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
     if (!balMembers.length) continue;
     const rawPos = balMembers.some((m) => m.metadata?.has_positive_balance === true);
     const rawNeg = balMembers.some((m) => m.metadata?.has_negative_balance === true);
+    const retained = links.balances.get(id);
+    let retainedPos = false;
+    let retainedNeg = false;
+    if (retained) {
+      for (const cents of retained.values()) {
+        if (cents > 0) retainedPos = true;
+        else if (cents < 0) retainedNeg = true;
+      }
+    }
     for (const m of members) {
       if (rawPos && m.metadata) m.metadata.has_positive_balance = true;
       if (rawNeg && m.metadata) m.metadata.has_negative_balance = true;
@@ -521,7 +530,7 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
     const mixedInversion = balMembers.length >= 2 &&
       balMembers.some((m) => m.invert_balances) &&
       balMembers.some((m) => !m.invert_balances);
-    if ((isDebt && rawPos && rawNeg) || mixedInversion) {
+    if ((isDebt && ((rawPos && rawNeg) || (retainedPos && retainedNeg))) || mixedInversion) {
       destSignConflict.add(id);
     }
   }
