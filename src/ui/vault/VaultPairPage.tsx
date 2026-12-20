@@ -64,20 +64,43 @@ export const VaultPage: React.FC = () => {
   const hadPrimaryInOverviewRef = useRef(
     Boolean(vaultOverview?.vaults.some((v) => v.is_primary && !v.revoked_at)),
   );
+  const hadActivePrimaryRef = useRef(
+    Boolean(vaultOverview?.vaults.some((v) => v.is_primary && !v.revoked_at)),
+  );
   const loadSeqRef = useRef(0);
-  const confirmedPrimaryRef = useRef<CloudVaultInfo | null>(null);
+  const loadInFlightRef = useRef(false);
+  const confirmedPrimaryRef = useRef<{ vault: CloudVaultInfo; confirmedAt: number } | null>(null);
+  const [hasPendingOptimisticPrimary, setHasPendingOptimisticPrimary] = useState(false);
+
+  const OPTIMISTIC_PRIMARY_TTL_MS = 15_000;
 
   const applyVaultList = useCallback((nextVaults: CloudVaultInfo[], nextConnected: boolean) => {
     const hasPrimary = nextVaults.some((v) => v.is_primary && !v.revoked_at);
+    const pending = confirmedPrimaryRef.current;
     if (hasPrimary) {
       confirmedPrimaryRef.current = null;
+      setHasPendingOptimisticPrimary(false);
       setVaults(nextVaults);
-    } else if (confirmedPrimaryRef.current) {
-      // Preserve a just-confirmed primary vault if an edge/cache read temporarily returns empty.
-      setVaults([
-        { ...confirmedPrimaryRef.current, connected: nextConnected },
-        ...nextVaults.filter((v) => v.id !== confirmedPrimaryRef.current!.id),
-      ]);
+    } else if (pending) {
+      // M28: Honor authoritative revocation immediately if the server explicitly returns the
+      // confirmed vault as revoked or non-primary, and bound optimistic retention so stale
+      // client state can never mask a deleted/revoked device indefinitely.
+      const authoritativeRow = nextVaults.find((v) => v.id === pending.vault.id);
+      const explicitlyRevoked = Boolean(
+        authoritativeRow && (authoritativeRow.revoked_at || !authoritativeRow.is_primary),
+      );
+      const expired = Date.now() - pending.confirmedAt >= OPTIMISTIC_PRIMARY_TTL_MS;
+      if (explicitlyRevoked || expired) {
+        confirmedPrimaryRef.current = null;
+        setHasPendingOptimisticPrimary(false);
+        setVaults(nextVaults);
+      } else {
+        // Preserve the just-confirmed primary vault briefly if an edge read temporarily returns empty.
+        setVaults([
+          { ...pending.vault, connected: nextConnected },
+          ...nextVaults.filter((v) => v.id !== pending.vault.id),
+        ]);
+      }
     } else {
       setVaults(nextVaults);
     }
@@ -86,39 +109,64 @@ export const VaultPage: React.FC = () => {
 
   const loadVaults = useCallback(
     async (silent = false, forceRefresh = false) => {
+      // M29: Serialize silent background polls so a slow response is never repeatedly
+      // discarded by an overlapping poll timer; explicit non-silent/forced loads preempt.
+      if (silent && !forceRefresh && loadInFlightRef.current) return;
       const seq = ++loadSeqRef.current;
+      loadInFlightRef.current = true;
       if (!silent) setLoading(true);
       try {
         const res = await api.getVaults(forceRefresh ? { refresh: true } : undefined);
         if (loadSeqRef.current !== seq) return;
         const list = Array.isArray(res?.vaults) ? res.vaults : [];
-        const foundPrimary = list.some((v) => v.is_primary && !v.revoked_at);
-        applyVaultList(list, Boolean(res?.connected));
+        const foundPrimary = list.find((v) => v.is_primary && !v.revoked_at);
+        const nextConnected = Boolean(res?.connected);
+        applyVaultList(list, nextConnected);
         setLatestRelease(res?.latest_release ?? null);
         if (foundPrimary && !hadPrimaryInOverviewRef.current) {
           void refreshVaultOverview();
+        }
+        // M27: If another tab confirmed pairing before the tunnel came online, start the
+        // connection watcher on this tab too so it transitions online immediately.
+        if (foundPrimary && !hadActivePrimaryRef.current && !nextConnected) {
+          beginVaultConnectionWatch(foundPrimary.device_name);
+        }
+        if (foundPrimary) {
+          hadActivePrimaryRef.current = true;
+        } else if (!confirmedPrimaryRef.current) {
+          hadActivePrimaryRef.current = false;
         }
       } catch (err) {
         if (!silent && loadSeqRef.current === seq) {
           pushToast(err instanceof Error ? err.message : "Failed to load vaults");
         }
       } finally {
-        if (!silent && loadSeqRef.current === seq) setLoading(false);
+        if (loadSeqRef.current === seq) {
+          loadInFlightRef.current = false;
+          if (!silent) setLoading(false);
+        }
       }
     },
-    [applyVaultList, pushToast, refreshVaultOverview],
+    [applyVaultList, beginVaultConnectionWatch, pushToast, refreshVaultOverview],
   );
 
   // Keep local state in sync when background monitoring or remote update polling refreshes vaultOverview.
   useEffect(() => {
     if (!vaultOverview) return;
-    hadPrimaryInOverviewRef.current = vaultOverview.vaults.some(
-      (v) => v.is_primary && !v.revoked_at,
-    );
+    const overviewPrimary = vaultOverview.vaults.find((v) => v.is_primary && !v.revoked_at);
+    hadPrimaryInOverviewRef.current = Boolean(overviewPrimary);
     applyVaultList(vaultOverview.vaults, vaultOverview.connected);
     setLatestRelease(vaultOverview.latest_release ?? null);
     setLoading(false);
-  }, [vaultOverview, applyVaultList]);
+    if (overviewPrimary && !hadActivePrimaryRef.current && !vaultOverview.connected) {
+      beginVaultConnectionWatch(overviewPrimary.device_name);
+    }
+    if (overviewPrimary) {
+      hadActivePrimaryRef.current = true;
+    } else if (!confirmedPrimaryRef.current) {
+      hadActivePrimaryRef.current = false;
+    }
+  }, [vaultOverview, applyVaultList, beginVaultConnectionWatch]);
 
   useEffect(() => {
     void loadVaults(hadInitialOverviewRef.current);
@@ -133,28 +181,57 @@ export const VaultPage: React.FC = () => {
 
   const activePrimary = vaults.find((v) => v.is_primary && !v.revoked_at);
 
-  // Auto-refresh while unpaired (or if relay reports online before vault metadata catches up)
-  // so pairing in another tab, via Connect in Browser, or via CLI immediately updates this screen.
+  // Auto-refresh while unpaired, while relay reports online before vault metadata catches up,
+  // or while an optimistic confirmation is still awaiting authoritative metadata (M28/M29).
+  // Uses serialized post-completion scheduling and cached release metadata (no `refresh=1`).
   useEffect(() => {
-    if (activePrimary || loading || pairing) return;
-    const pollMs = connected ? 1500 : 3000;
-    const timer = window.setInterval(() => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      void loadVaults(true, connected);
-    }, pollMs);
+    const needsPoll = !activePrimary || hasPendingOptimisticPrimary;
+    if (!needsPoll || loading || pairing) return;
+    let cancelled = false;
+    let timer: number | null = null;
+    const pollMs = connected || hasPendingOptimisticPrimary ? 1500 : 3000;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      timer = window.setTimeout(() => {
+        void runPoll();
+      }, pollMs);
+    };
+
+    const runPoll = async () => {
+      if (cancelled) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        scheduleNext();
+        return;
+      }
+      await loadVaults(true, false);
+      scheduleNext();
+    };
+
+    scheduleNext();
+
     const onFocusOrVisible = () => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      void loadVaults(true, true);
+      void loadVaults(true, false);
       void refreshVaultOverview();
     };
     window.addEventListener("focus", onFocusOrVisible);
     document.addEventListener("visibilitychange", onFocusOrVisible);
     return () => {
-      window.clearInterval(timer);
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
       window.removeEventListener("focus", onFocusOrVisible);
       document.removeEventListener("visibilitychange", onFocusOrVisible);
     };
-  }, [activePrimary, connected, loading, pairing, loadVaults, refreshVaultOverview]);
+  }, [
+    activePrimary,
+    hasPendingOptimisticPrimary,
+    connected,
+    loading,
+    pairing,
+    loadVaults,
+    refreshVaultOverview,
+  ]);
   const isConnecting = vaultConnectionPhase === "connecting" && !connected;
   const isUpdatingVault =
     vaultUpdateProgress.phase === "requesting" || vaultUpdateProgress.phase === "updating";
@@ -208,8 +285,11 @@ export const VaultPage: React.FC = () => {
         // Immediately reflect the newly paired primary vault in UI state so the manual
         // pairing wizard disappears right away without waiting on a follow-up GET.
         if (res?.vault) {
-          confirmedPrimaryRef.current = res.vault;
+          confirmedPrimaryRef.current = { vault: res.vault, confirmedAt: Date.now() };
+          hadActivePrimaryRef.current = true;
+          setHasPendingOptimisticPrimary(true);
           loadSeqRef.current += 1;
+          loadInFlightRef.current = false;
           setVaults((prev) => [
             res.vault,
             ...prev
@@ -259,6 +339,8 @@ export const VaultPage: React.FC = () => {
     try {
       await api.revokeVault(vaultId);
       confirmedPrimaryRef.current = null;
+      hadActivePrimaryRef.current = false;
+      setHasPendingOptimisticPrimary(false);
       setConfirmRevokeId(null);
       clearDataCache();
       pushToast("Vault revoked and disconnected");

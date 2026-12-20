@@ -617,4 +617,176 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
       expect(screen.queryByText(/No Privacy Vault is paired yet/)).not.toBeInTheDocument();
     });
   });
+
+  it("M27: starts connection watch when another tab pairs an offline primary, then transitions online", async () => {
+    setDemoAdapterMode(false);
+    window.location.hash = "#/vault";
+    let phase: "unpaired" | "paired_offline" | "online" = "unpaired";
+    let offlinePolls = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/auth/status")) {
+          return jsonResponse({
+            edition: "saas",
+            auth_mode: "google_oauth",
+            setup_required: false,
+            vault_locked: false,
+            demo_mode: false,
+            current_user: {
+              id: "u1",
+              email: "alex@example.com",
+              display_name: "Alex",
+              role: "admin",
+              platform_role: "user",
+              created_at: "2026-12-01T00:00:00Z",
+              updated_at: "2026-12-01T00:00:00Z",
+            },
+          });
+        }
+        if (url.includes("/vaults")) {
+          if (phase === "paired_offline") {
+            offlinePolls += 1;
+            if (offlinePolls >= 2) {
+              phase = "online";
+            }
+          }
+          if (phase === "unpaired") {
+            return jsonResponse({ connected: false, vaults: [] });
+          }
+          return jsonResponse({
+            connected: phase === "online",
+            vaults: [
+              {
+                id: "v-cross-tab",
+                household_id: "hh-1",
+                device_name: "Home Mini",
+                os: "macos",
+                app_version: "0.14.3",
+                is_primary: true,
+                last_seen_at: phase === "online" ? "2026-12-20T00:00:00Z" : null,
+                revoked_at: null,
+                created_at: "2026-12-20T00:00:00Z",
+                connected: phase === "online",
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/household/users")) return jsonResponse([]);
+        if (url.includes("/transactions")) return jsonResponse([]);
+        if (url.endsWith("/sandbox/status")) return jsonResponse({ has_sample_data: false });
+        return jsonResponse({});
+      }),
+    );
+
+    render(<App />);
+
+    expect(await screen.findByText(/No Privacy Vault is paired yet/)).toBeInTheDocument();
+
+    // Another tab confirms pairing BEFORE the vault agent establishes its tunnel
+    phase = "paired_offline";
+    window.dispatchEvent(new Event("focus"));
+
+    expect(await screen.findByText("Home Mini")).toBeInTheDocument();
+    // Connection watcher automatically picks up the offline vault and brings it online
+    await waitFor(
+      () => {
+        expect(screen.getAllByText(/Online/).length).toBeGreaterThan(0);
+      },
+      { timeout: 4000 },
+    );
+  });
+
+  it("M28 & M29: honors authoritative revocation over optimistic pairing and never passes refresh=1 on automatic polls", async () => {
+    setDemoAdapterMode(false);
+    window.location.hash = "#/vault/pair?code=REVK-1234";
+    let revoked = false;
+    const seenVaultUrls: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/auth/status")) {
+          return jsonResponse({
+            edition: "saas",
+            auth_mode: "google_oauth",
+            setup_required: false,
+            vault_locked: false,
+            demo_mode: false,
+            current_user: {
+              id: "u1",
+              email: "alex@example.com",
+              display_name: "Alex",
+              role: "admin",
+              platform_role: "user",
+              created_at: "2026-12-01T00:00:00Z",
+              updated_at: "2026-12-01T00:00:00Z",
+            },
+          });
+        }
+        if (url.endsWith("/vaults/pair/confirm") && init?.method === "POST") {
+          return jsonResponse({
+            ok: true,
+            vault: {
+              id: "v-revoked",
+              household_id: "hh-1",
+              device_name: "Temp Laptop",
+              os: "macos",
+              app_version: "0.14.3",
+              is_primary: true,
+              last_seen_at: null,
+              revoked_at: null,
+              created_at: "2026-12-20T00:00:00Z",
+            },
+          });
+        }
+        if (url.includes("/vaults")) {
+          seenVaultUrls.push(url);
+          if (!revoked) {
+            return jsonResponse({ connected: false, vaults: [] });
+          }
+          // Authoritative revocation arrives from server
+          return jsonResponse({
+            connected: false,
+            vaults: [
+              {
+                id: "v-revoked",
+                household_id: "hh-1",
+                device_name: "Temp Laptop",
+                os: "macos",
+                app_version: "0.14.3",
+                is_primary: false,
+                last_seen_at: null,
+                revoked_at: "2026-12-20T00:05:00Z",
+                created_at: "2026-12-20T00:00:00Z",
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/household/users")) return jsonResponse([]);
+        if (url.includes("/transactions")) return jsonResponse([]);
+        if (url.endsWith("/sandbox/status")) return jsonResponse({ has_sample_data: false });
+        return jsonResponse({});
+      }),
+    );
+
+    render(<App />);
+
+    // Initially renders optimistically after confirm despite stale empty GET /vaults
+    expect(await screen.findByText("Temp Laptop")).toBeInTheDocument();
+
+    // Another tab revokes the vault; focus refresh receives authoritative revoked_at
+    revoked = true;
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => {
+      expect(screen.getByText(/No Privacy Vault is paired yet/)).toBeInTheDocument();
+    });
+
+    // Automatic polls/focus refreshes must never bypass the GitHub release cache (`refresh=1`)
+    expect(seenVaultUrls.length).toBeGreaterThan(0);
+    expect(seenVaultUrls.every((u) => !u.includes("refresh=1"))).toBe(true);
+  });
 });

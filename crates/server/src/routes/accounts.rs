@@ -434,15 +434,16 @@ async fn delete_account(
          )",
         rusqlite::params![&now, &id],
     )?;
-    // If the deleted account was private, preserve detached `user_separated_private`
-    // decisions for BOTH surviving same-owner secondary links AND the account's own
-    // primary `(connection_id, external_id)` so syncing either feed later never
-    // resurrects the deleted private account as Shared.
+    // If the deleted account was private, preserve detached `retained_private`
+    // privacy markers for BOTH surviving same-owner secondary links AND the account's own
+    // primary `(connection_id, external_id)` so syncing either feed later never resurrects
+    // the deleted private account as Shared, while still allowing the same-owner feeds to
+    // re-link cleanly when rematerialized.
     if meta.visibility == "private" {
         tx.execute(
             "UPDATE connection_account_links
              SET action = 'separate', account_id = NULL,
-                 match_reason = 'user_separated_private', updated_at = ?1
+                 match_reason = 'retained_private', updated_at = ?1
              WHERE account_id = ?2 AND action = 'linked'
                AND connection_id IN (SELECT id FROM connections WHERE owner_user_id = ?3)",
             rusqlite::params![&now, &id, &meta.owner_id],
@@ -452,11 +453,11 @@ async fn delete_account(
                 "INSERT INTO connection_account_links (
                     connection_id, external_id, account_id, action, match_reason,
                     source_name, source_institution, source_mask, created_at, updated_at
-                 ) VALUES (?1, ?2, NULL, 'separate', 'user_separated_private', ?3, ?4, ?5, ?6, ?6)
+                 ) VALUES (?1, ?2, NULL, 'separate', 'retained_private', ?3, ?4, ?5, ?6, ?6)
                  ON CONFLICT(connection_id, external_id) DO UPDATE SET
                     account_id = NULL,
                     action = 'separate',
-                    match_reason = 'user_separated_private',
+                    match_reason = 'retained_private',
                     updated_at = excluded.updated_at",
                 rusqlite::params![
                     conn_id,

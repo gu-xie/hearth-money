@@ -988,6 +988,7 @@ async fn categorize_transactions_batch(
         recategorize_suggested: true,
         detect_transfers: true,
     });
+    let start_gen = state.vault_generation();
     let summary = run_categorization_pipeline(
         &state,
         CategorizeOptions {
@@ -999,6 +1000,11 @@ async fn categorize_transactions_batch(
         },
     )
     .await?;
+    if summary.cancelled || state.vault_generation() != start_gen {
+        return Err(ApiError::conflict(
+            "Vault was reset while categorization was running; please retry if needed.",
+        ));
+    }
     state.emit_event("categorization_completed", serde_json::json!(&summary));
     Ok(Json(summary))
 }

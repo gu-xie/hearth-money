@@ -213,12 +213,28 @@ impl AppState {
             }
         }
 
+        let persisted_gen: u64 = {
+            let guard = db
+                .lock()
+                .map_err(|_| anyhow::anyhow!("database lock poisoned during startup"))?;
+            guard
+                .conn()
+                .query_row(
+                    "SELECT value FROM vault_state WHERE key = 'vault_generation'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+
         let decision_provider =
             Self::build_decision_provider(&config, demo_mode, &db, &vault);
         let insights_provider =
             Self::build_insights_provider(&config, demo_mode, &db, &vault);
         let (events_tx, _) = broadcast::channel(256);
-        let (vault_generation_tx, _) = tokio::sync::watch::channel(0u64);
+        let (vault_generation_tx, _) = tokio::sync::watch::channel(persisted_gen);
         let demo_mocks = DemoMockConnectors::new(Arc::clone(&db));
 
         Ok(Self(Arc::new(AppStateInner {
@@ -235,7 +251,7 @@ impl AppState {
             tunnel_auth_secret,
             cloud_relay,
             plaid_byo_configured: AtomicBool::new(plaid_byo_configured),
-            vault_generation: AtomicU64::new(0),
+            vault_generation: AtomicU64::new(persisted_gen),
             vault_generation_tx,
             decision_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
             monarch_source_cache: Mutex::new(VecDeque::with_capacity(4)),
@@ -354,9 +370,17 @@ impl AppState {
         self.vault_generation_tx.subscribe()
     }
 
+    pub fn set_vault_generation(&self, next: u64) -> u64 {
+        self.vault_generation.store(next, Ordering::Release);
+        // Use `send_replace` so the watch channel persists the updated generation even when
+        // there are zero active subscribers (e.g. resetting an idle vault).
+        self.vault_generation_tx.send_replace(next);
+        next
+    }
+
     pub fn bump_vault_generation(&self) -> u64 {
         let next = self.vault_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.vault_generation_tx.send(next);
+        self.vault_generation_tx.send_replace(next);
         next
     }
 

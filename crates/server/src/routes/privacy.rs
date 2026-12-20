@@ -198,15 +198,30 @@ async fn reset_vault(
             tx.execute("DELETE FROM secrets WHERE key LIKE 'ai.%'", [])?;
         }
         seed_default_categories_if_empty(&tx)?;
+        // Persist the incremented vault generation inside the reset transaction so stale
+        // pre-reset Managed Plaid exchanges stay rejected even across a vault restart.
+        tx.execute(
+            "INSERT INTO vault_state (key, value) VALUES ('vault_generation', '1')
+             ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+            [],
+        )?;
+        let next_gen: u64 = tx
+            .query_row(
+                "SELECT value FROM vault_state WHERE key = 'vault_generation'",
+                [],
+                |r| r.get::<_, String>(0),
+            )?
+            .parse::<u64>()
+            .unwrap_or_else(|_| state.vault_generation() + 1);
         tx.commit()?;
-        // Clear cached Plaid BYO flag and bump vault generation while still holding the
-        // DB lock so concurrent update_plaid_config / claim_simplefin / exchange_plaid_token
-        // workflows stay strictly ordered with this reset.
+        // Clear cached Plaid BYO flag and update in-memory vault generation while still holding
+        // the DB lock so concurrent update_plaid_config / claim_simplefin / exchange_plaid_token /
+        // categorization workflows stay strictly ordered with this reset.
         state.set_plaid_byo_configured(false);
         if let Ok(mut cache) = state.monarch_source_cache.lock() {
             cache.clear();
         }
-        state.bump_vault_generation();
+        state.set_vault_generation(next_gen);
         (accts, txs, conns, imports)
     };
 

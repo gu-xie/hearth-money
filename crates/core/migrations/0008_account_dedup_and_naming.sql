@@ -19,3 +19,8 @@ CREATE INDEX IF NOT EXISTS idx_conn_acct_links_account ON connection_account_lin
 CREATE UNIQUE INDEX IF NOT EXISTS idx_conn_acct_links_conn_acct
     ON connection_account_links(connection_id, account_id)
     WHERE account_id IS NOT NULL AND action = 'linked';
+
+CREATE TABLE IF NOT EXISTS vault_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);

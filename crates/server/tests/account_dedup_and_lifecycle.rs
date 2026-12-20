@@ -3183,3 +3183,675 @@ async fn test_astra_round5_privacy_dedup_merge_and_reset_hardening() {
 
     server_handle.abort();
 }
+
+/// Regression suite covering Astra Round-6 findings (H30–H35, M26):
+/// - H30: Ambiguous cross-connection dedup (both competing proposals in a batch AND multiple
+///        matching private candidates) preserves Private visibility instead of defaulting to Shared.
+/// - M26: Deleting a linked private account preserves privacy on BOTH feeds AND re-links them into
+///        a single private account (not two duplicate accounts) when both feeds resync.
+/// - H31: Same-currency cross-provider external_id collision with differing date/amount blocks
+///        merge with 409 instead of silently deleting the second purchase.
+/// - H32: Mirrored 1-to-2 AND 2-to-1 repeated same-day purchases both block merge with 409.
+/// - H33: Idle reset (and multiple consecutive resets) keeps subsequent inline AND background AI
+///        categorization working (`watch::Sender::send_replace`).
+/// - H34: Manual `POST /api/v1/transactions/categorize` interrupted by concurrent `reset-vault`
+///        returns 409 Conflict and emits ZERO `categorization_completed` SSE events.
+/// - H35: Persisted `vault_generation` survives a full vault restart (`Database::open` + new `AppState`)
+///        so stale pre-reset Managed Plaid exchanges are still rejected with 409.
+#[tokio::test]
+async fn test_astra_round6_h30_to_h35_and_m26() {
+    use hearth_classify::{ClassifyError, DecisionProvider};
+    use hearth_core::config::HearthConfig;
+    use hearth_core::db::{Database, MasterKey};
+    use hearth_core::types::{DecisionRequest, DecisionResponse, PrivacyScope};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let (state, app, cookie_admin, cookie_sam) = setup_household_with_two_users().await;
+    let feeds: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_fake_simplefin(Arc::clone(&feeds)).await;
+
+    let alex_id: String = {
+        let db = state.lock_db().unwrap();
+        db.conn()
+            .query_row("SELECT id FROM users WHERE email = 'alex@household.test'", [], |r| r.get(0))
+            .unwrap()
+    };
+
+    // --- H30a: Competing proposals on a hidden private account stay Private (never Shared) ---
+    feeds.lock().unwrap().insert(
+        "h30_base".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h30-base",
+                "name": "Private Checking 7744",
+                "currency": "USD",
+                "balance": "500.00",
+                "balance-date": 1735689600,
+                "org": { "name": "SoFi Bank", "domain": "sofi.com" },
+                "transactions": []
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "h30_competing".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [
+                {
+                    "id": "sf-h30-c1",
+                    "name": "Private Checking 7744",
+                    "currency": "USD",
+                    "balance": "500.00",
+                    "balance-date": 1735689600,
+                    "org": { "name": "SoFi Bank", "domain": "sofi.com" },
+                    "transactions": [{
+                        "id": "tx-h30-secret-1",
+                        "posted": 1735603200,
+                        "amount": "-77.00",
+                        "description": "COMPETING PRIVATE 1"
+                    }]
+                },
+                {
+                    "id": "sf-h30-c2",
+                    "name": "Private Checking 7744",
+                    "currency": "USD",
+                    "balance": "500.00",
+                    "balance-date": 1735689600,
+                    "org": { "name": "SoFi Bank", "domain": "sofi.com" },
+                    "transactions": [{
+                        "id": "tx-h30-secret-2",
+                        "posted": 1735603200,
+                        "amount": "-88.00",
+                        "description": "COMPETING PRIVATE 2"
+                    }]
+                }
+            ]
+        }),
+    );
+    let (_, _, c_h30_1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_sam),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Sam H30 Base",
+            "credentials": { "access_url": format!("{base_url}/feed/h30_base") }
+        })),
+    )
+    .await;
+    let h30_conn1 = c_h30_1["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h30_conn1}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, sam_accts) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_sam), None).await;
+    let h30_acct1 = sam_accts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["connection_id"] == h30_conn1)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h30_acct1}"),
+        Some(&cookie_sam),
+        Some(json!({ "visibility": "private", "is_hidden": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (_, _, c_h30_2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_sam),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Sam H30 Competing",
+            "credentials": { "access_url": format!("{base_url}/feed/h30_competing") }
+        })),
+    )
+    .await;
+    let h30_conn2 = c_h30_2["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h30_conn2}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    // Neither competing account nor its transactions may be visible to Alex!
+    let (_, _, admin_accts_h30) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_admin), None).await;
+    assert!(
+        !admin_accts_h30.as_array().unwrap().iter().any(|a| a["connection_id"] == h30_conn2),
+        "H30a: competing proposals on hidden private account must NEVER become Shared: {admin_accts_h30}"
+    );
+    let (_, _, admin_txs_h30) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_admin), None).await;
+    assert!(!admin_txs_h30.to_string().contains("COMPETING PRIVATE"));
+
+    // --- H30b: Multiple matching private candidates also keep incoming account Private ---
+    // Now Sam has multiple private accounts matching "Private Checking 7744" on h30_conn1/h30_conn2.
+    // A 3rd feed with 1 matching account triggers `matched.len() > 1` -> MUST stay Private!
+    feeds.lock().unwrap().insert(
+        "h30_multi_cand".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h30-third",
+                "name": "Private Checking 7744",
+                "currency": "USD",
+                "balance": "500.00",
+                "balance-date": 1735689600,
+                "org": { "name": "SoFi Bank", "domain": "sofi.com" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (_, _, c_h30_3) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_sam),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Sam H30 MultiCand",
+            "credentials": { "access_url": format!("{base_url}/feed/h30_multi_cand") }
+        })),
+    )
+    .await;
+    let h30_conn3 = c_h30_3["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h30_conn3}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, admin_accts_h30b) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_admin), None).await;
+    assert!(
+        !admin_accts_h30b.as_array().unwrap().iter().any(|a| a["connection_id"] == h30_conn3),
+        "H30b: multiple matching private candidates must NEVER become Shared: {admin_accts_h30b}"
+    );
+
+    // --- M26: Deleting a linked private account preserves privacy AND re-links both feeds into ONE account ---
+    feeds.lock().unwrap().insert(
+        "m26_a".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-m26-a",
+                "name": "M26 Private Savings 3344",
+                "currency": "USD",
+                "balance": "100.00",
+                "balance-date": 1735689600,
+                "org": { "name": "Ally Bank", "domain": "ally.com" },
+                "transactions": []
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "m26_b".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-m26-b",
+                "name": "M26 Private Savings 3344",
+                "currency": "USD",
+                "balance": "100.00",
+                "balance-date": 1735689600,
+                "org": { "name": "Ally Bank", "domain": "ally.com" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (_, _, m26_c1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_sam),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Sam M26 A",
+            "credentials": { "access_url": format!("{base_url}/feed/m26_a") }
+        })),
+    )
+    .await;
+    let m26_conn1 = m26_c1["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{m26_conn1}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, sam_m26_list) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_sam), None).await;
+    let m26_acct = sam_m26_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["connection_id"] == m26_conn1)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{m26_acct}"),
+        Some(&cookie_sam),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (_, _, m26_c2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_sam),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Sam M26 B",
+            "credentials": { "access_url": format!("{base_url}/feed/m26_b") }
+        })),
+    )
+    .await;
+    let m26_conn2 = m26_c2["id"].as_str().unwrap().to_string();
+    let (st, _, m26_s2) = send_json(&app, Method::POST, &format!("/api/v1/connections/{m26_conn2}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(m26_s2["deduplicated_accounts"], 1);
+
+    // Delete the private account, then resync BOTH feeds -> must yield ONE private $100 account, NOT two!
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/accounts/{m26_acct}"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{m26_conn1}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, m26_resync2) = send_json(&app, Method::POST, &format!("/api/v1/connections/{m26_conn2}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(m26_resync2["deduplicated_accounts"], 1, "M26: second feed must re-link instead of creating a duplicate: {m26_resync2}");
+    let (_, _, sam_m26_after) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_sam), None).await;
+    let m26_rows: Vec<&Value> = sam_m26_after
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["name"].as_str().unwrap_or("").contains("3344"))
+        .collect();
+    assert_eq!(m26_rows.len(), 1, "M26: must materialize exactly 1 private $100 account, got: {m26_rows:?}");
+    assert_eq!(m26_rows[0]["visibility"], "private");
+    let (_, _, admin_m26_after) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_admin), None).await;
+    assert!(!admin_m26_after.to_string().contains("3344"));
+
+    // --- H31 (same-currency external_id collision) + H32 (mirrored 1-to-2 and 2-to-1 repeated purchases) ---
+    {
+        let db = state.lock_db().unwrap();
+        db.conn()
+            .execute_batch(&format!(
+                "INSERT INTO connections (id, owner_user_id, connector_kind, display_name, status, config_json, created_at, updated_at)
+                 VALUES ('c-r6-1', '{alex_id}', 'simplefin', 'R6-1', 'healthy', '{{}}', '2025-02-01T00:00:00Z', '2025-02-01T00:00:00Z'),
+                        ('c-r6-2', '{alex_id}', 'simplefin', 'R6-2', 'healthy', '{{}}', '2025-02-02T00:00:00Z', '2025-02-02T00:00:00Z'),
+                        ('c-r6-3', '{alex_id}', 'simplefin', 'R6-3', 'healthy', '{{}}', '2025-02-01T00:00:00Z', '2025-02-01T00:00:00Z'),
+                        ('c-r6-4', '{alex_id}', 'simplefin', 'R6-4', 'healthy', '{{}}', '2025-02-02T00:00:00Z', '2025-02-02T00:00:00Z'),
+                        ('c-r6-5', '{alex_id}', 'simplefin', 'R6-5', 'healthy', '{{}}', '2025-02-01T00:00:00Z', '2025-02-01T00:00:00Z'),
+                        ('c-r6-6', '{alex_id}', 'simplefin', 'R6-6', 'healthy', '{{}}', '2025-02-02T00:00:00Z', '2025-02-02T00:00:00Z');
+                 -- H31 pair: same currency USD, same external_id '123', different date & amount
+                 INSERT INTO accounts (id, connection_id, owner_user_id, visibility, external_id, name, mask, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, provider_name, created_at, updated_at)
+                 VALUES ('a-h31-p', 'c-r6-1', '{alex_id}', 'shared', 'e-h31-p', 'H31 Card', '1234', 'Chase', 'credit', 'USD', -10999, 0, 0, 0, 'H31 Card', '2025-02-01T00:00:00Z', '2025-02-01T00:00:00Z'),
+                        ('a-h31-d', 'c-r6-2', '{alex_id}', 'shared', 'e-h31-d', 'H31 Card', '1234', 'Chase', 'credit', 'USD', -10999, 0, 0, 0, 'H31 Card', '2025-02-02T00:00:00Z', '2025-02-02T00:00:00Z');
+                 INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, is_pending, is_hidden, is_reviewed, created_at, updated_at)
+                 VALUES ('t-h31-p', 'a-h31-p', '123', 'fp-h31-p', '2025-02-10', -1000, 'USD', 'AMAZON', 'Amazon', 0, 0, 0, '2025-02-10T00:00:00Z', '2025-02-10T00:00:00Z'),
+                        ('t-h31-d', 'a-h31-d', '123', 'fp-h31-d', '2025-02-14', -9999, 'USD', 'AMAZON', 'Amazon', 0, 0, 0, '2025-02-14T00:00:00Z', '2025-02-14T00:00:00Z');
+                 -- H32a pair: 1 primary coffee vs 2 identical same-day duplicate coffees
+                 INSERT INTO accounts (id, connection_id, owner_user_id, visibility, external_id, name, mask, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, provider_name, created_at, updated_at)
+                 VALUES ('a-h32a-p', 'c-r6-3', '{alex_id}', 'shared', 'e-h32a-p', 'H32A Card', '2345', 'Citi', 'credit', 'USD', -1000, 0, 0, 0, 'H32A Card', '2025-02-01T00:00:00Z', '2025-02-01T00:00:00Z'),
+                        ('a-h32a-d', 'c-r6-4', '{alex_id}', 'shared', 'e-h32a-d', 'H32A Card', '2345', 'Citi', 'credit', 'USD', -1000, 0, 0, 0, 'H32A Card', '2025-02-02T00:00:00Z', '2025-02-02T00:00:00Z');
+                 INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, is_pending, is_hidden, is_reviewed, created_at, updated_at)
+                 VALUES ('t-h32a-p1', 'a-h32a-p', 'ext-a-p1', 'fp-a-p1', '2025-02-11', -500, 'USD', 'COFFEE', 'Coffee', 0, 0, 0, '2025-02-11T00:00:00Z', '2025-02-11T00:00:00Z'),
+                        ('t-h32a-d1', 'a-h32a-d', 'ext-a-d1', 'fp-a-d1', '2025-02-11', -500, 'USD', 'COFFEE', 'Coffee', 0, 0, 0, '2025-02-11T00:00:00Z', '2025-02-11T00:00:00Z'),
+                        ('t-h32a-d2', 'a-h32a-d', 'ext-a-d2', 'fp-a-d2', '2025-02-11', -500, 'USD', 'COFFEE', 'Coffee', 0, 0, 0, '2025-02-11T00:00:00Z', '2025-02-11T00:00:00Z');
+                 -- H32b pair: 2 identical same-day primary coffees vs 1 duplicate coffee
+                 INSERT INTO accounts (id, connection_id, owner_user_id, visibility, external_id, name, mask, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, provider_name, created_at, updated_at)
+                 VALUES ('a-h32b-p', 'c-r6-5', '{alex_id}', 'shared', 'e-h32b-p', 'H32B Card', '3456', 'Amex', 'credit', 'USD', -1000, 0, 0, 0, 'H32B Card', '2025-02-01T00:00:00Z', '2025-02-01T00:00:00Z'),
+                        ('a-h32b-d', 'c-r6-6', '{alex_id}', 'shared', 'e-h32b-d', 'H32B Card', '3456', 'Amex', 'credit', 'USD', -1000, 0, 0, 0, 'H32B Card', '2025-02-02T00:00:00Z', '2025-02-02T00:00:00Z');
+                 INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, is_pending, is_hidden, is_reviewed, created_at, updated_at)
+                 VALUES ('t-h32b-p1', 'a-h32b-p', 'ext-b-p1', 'fp-b-p1', '2025-02-11', -500, 'USD', 'COFFEE', 'Coffee', 0, 0, 0, '2025-02-11T00:00:00Z', '2025-02-11T00:00:00Z'),
+                        ('t-h32b-p2', 'a-h32b-p', 'ext-b-p2', 'fp-b-p2', '2025-02-11', -500, 'USD', 'COFFEE', 'Coffee', 0, 0, 0, '2025-02-11T00:00:00Z', '2025-02-11T00:00:00Z'),
+                        ('t-h32b-d1', 'a-h32b-d', 'ext-b-d1', 'fp-b-d1', '2025-02-11', -500, 'USD', 'COFFEE', 'Coffee', 0, 0, 0, '2025-02-11T00:00:00Z', '2025-02-11T00:00:00Z');"
+            ))
+            .unwrap();
+    }
+    let (_, _, r6_dupes) = send_json(&app, Method::GET, "/api/v1/accounts/duplicates", Some(&cookie_admin), None).await;
+    for (p_id, d_id, expected_substr) in [
+        ("a-h31-p", "a-h31-d", "provider external ID"),
+        ("a-h32a-p", "a-h32a-d", "Ambiguous"),
+        ("a-h32b-p", "a-h32b-d", "Ambiguous"),
+    ] {
+        let sug = r6_dupes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["primary_account_id"] == p_id && d["duplicate_account_id"] == d_id)
+            .unwrap_or_else(|| panic!("expected duplicate suggestion for ({p_id}, {d_id})"));
+        assert!(
+            sug["blockers"].to_string().contains(expected_substr),
+            "expected '{expected_substr}' blocker for ({p_id}, {d_id}), got: {sug}"
+        );
+        let rev = sug["merge_revision"].as_str().unwrap().to_string();
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/accounts/merge-duplicate",
+            Some(&cookie_admin),
+            Some(json!({
+                "primary_account_id": p_id,
+                "duplicate_account_id": d_id,
+                "merge_revision": rev
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "merge for ({p_id}, {d_id}) must fail 409");
+    }
+
+    // --- H33: Idle reset + multiple consecutive resets keep subsequent inline & background AI categorization working ---
+    struct CountingProvider {
+        calls: Arc<AtomicUsize>,
+    }
+    impl DecisionProvider for CountingProvider {
+        fn provider_id(&self) -> &str {
+            "counting-test-provider"
+        }
+        fn privacy_scope(&self) -> PrivacyScope {
+            PrivacyScope::OnThisHost
+        }
+        fn decide<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            req: &'life1 DecisionRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<DecisionResponse, ClassifyError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let calls = Arc::clone(&self.calls);
+            let chosen = req
+                .labels
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Groceries".to_string());
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(DecisionResponse {
+                    label: chosen.clone(),
+                    confidence: 0.99,
+                    scores: BTreeMap::from([(chosen, 0.99)]),
+                    latency_ms: 1,
+                    provider_id: "counting-test-provider".to_string(),
+                    privacy_scope: PrivacyScope::OnThisHost,
+                    leaves_device: false,
+                    uncalibrated: false,
+                })
+            })
+        }
+        fn health_check<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ClassifyError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let post_reset_calls = Arc::new(AtomicUsize::new(0));
+    *state.decision_provider.write().unwrap() = Arc::new(CountingProvider {
+        calls: Arc::clone(&post_reset_calls),
+    });
+
+    // Perform TWO consecutive idle resets (zero active watch subscribers) retaining AI settings!
+    for _ in 0..2 {
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/privacy/reset-vault",
+            Some(&cookie_admin),
+            Some(json!({ "confirm_phrase": "RESET VAULT", "acknowledge_permanent": true, "clear_ai_keys": false })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // Seed two uncategorized transactions (one for inline manual categorize, one for background)
+    {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, created_at, updated_at)
+             VALUES ('a-h33-in', ?1, 'shared', 'H33 Inline', 'Chase', 'credit', 'USD', -5000, 1, 0, 0, '2025-03-01T00:00:00Z', '2025-03-01T00:00:00Z'),
+                    ('a-h33-bg', ?1, 'shared', 'H33 Bg', 'Chase', 'credit', 'USD', -5000, 1, 0, 0, '2025-03-01T00:00:00Z', '2025-03-01T00:00:00Z')",
+            [&alex_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, is_pending, is_hidden, is_reviewed, created_at, updated_at)
+             VALUES ('tx-h33-in', 'a-h33-in', 'fp-h33-in', '2025-03-05', -1900, 'USD', 'POST RESET SHOP 1', 'Post Reset Shop 1', 0, 0, 0, '2025-03-05T00:00:00Z', '2025-03-05T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    }
+    let (st, _, inline_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/transactions/categorize",
+        Some(&cookie_admin),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "H33: inline categorize after idle resets must succeed: {inline_res}");
+    assert_eq!(inline_res["ai_auto_applied"], 1, "H33: inline AI categorization must still run after idle resets: {inline_res}");
+
+    // Now test background categorization after the idle resets too!
+    {
+        let db = state.lock_db().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, is_pending, is_hidden, is_reviewed, created_at, updated_at)
+                 VALUES ('tx-h33-bg', 'a-h33-bg', 'fp-h33-bg', '2025-03-06', -2100, 'USD', 'POST RESET SHOP 2', 'Post Reset Shop 2', 0, 0, 0, '2025-03-06T00:00:00Z', '2025-03-06T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+    }
+    let mut sse_h33 = state.events_tx.subscribe();
+    let bg_res = hearth_server::categorize::run_categorization_pipeline(
+        &state,
+        hearth_server::categorize::CategorizeOptions {
+            account_ids: Some(vec!["a-h33-bg".to_string()]),
+            user_id: None,
+            recategorize_suggested: true,
+            detect_transfers: false,
+            max_inline_ai_groups: Some(0),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(bg_res.queued_background, 1);
+    let ev = tokio::time::timeout(std::time::Duration::from_secs(2), sse_h33.recv())
+        .await
+        .expect("H33: background categorization after idle resets should emit completion")
+        .unwrap();
+    assert_eq!(ev.event, "categorization_completed");
+    assert_eq!(ev.data["ai_auto_applied"], 1);
+    assert!(post_reset_calls.load(Ordering::SeqCst) >= 2);
+
+    // --- H34: Manual POST /transactions/categorize interrupted by concurrent reset returns 409 & emits NO categorization_completed ---
+    struct BlockingManualProvider {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+    impl DecisionProvider for BlockingManualProvider {
+        fn provider_id(&self) -> &str {
+            "blocking-manual"
+        }
+        fn privacy_scope(&self) -> PrivacyScope {
+            PrivacyScope::OnThisHost
+        }
+        fn decide<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _req: &'life1 DecisionRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<DecisionResponse, ClassifyError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let entered = Arc::clone(&self.entered);
+            let release = Arc::clone(&self.release);
+            Box::pin(async move {
+                entered.notify_waiters();
+                release.notified().await;
+                Ok(DecisionResponse {
+                    label: "cat-groceries".to_string(),
+                    confidence: 0.99,
+                    scores: BTreeMap::from([("cat-groceries".to_string(), 0.99)]),
+                    latency_ms: 5,
+                    provider_id: "blocking-manual".to_string(),
+                    privacy_scope: PrivacyScope::OnThisHost,
+                    leaves_device: false,
+                    uncalibrated: false,
+                })
+            })
+        }
+        fn health_check<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ClassifyError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let h34_entered = Arc::new(Notify::new());
+    let h34_release = Arc::new(Notify::new());
+    *state.decision_provider.write().unwrap() = Arc::new(BlockingManualProvider {
+        entered: Arc::clone(&h34_entered),
+        release: Arc::clone(&h34_release),
+    });
+    {
+        let db = state.lock_db().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, is_pending, is_hidden, is_reviewed, created_at, updated_at)
+                 VALUES ('tx-h34', 'a-h33-in', 'fp-h34', '2025-03-07', -3300, 'USD', 'MANUAL BLOCKED SHOP', 'Manual Blocked Shop', 0, 0, 0, '2025-03-07T00:00:00Z', '2025-03-07T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+    }
+    let mut sse_h34 = state.events_tx.subscribe();
+    let app_h34 = app.clone();
+    let cookie_h34 = cookie_admin.clone();
+    let manual_task = tokio::spawn(async move {
+        send_json(
+            &app_h34,
+            Method::POST,
+            "/api/v1/transactions/categorize",
+            Some(&cookie_h34),
+            Some(json!({})),
+        )
+        .await
+    });
+    h34_entered.notified().await;
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/privacy/reset-vault",
+        Some(&cookie_admin),
+        Some(json!({ "confirm_phrase": "RESET VAULT", "acknowledge_permanent": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    h34_release.notify_waiters();
+    let (manual_st, _, manual_body) = manual_task.await.unwrap();
+    assert_eq!(
+        manual_st,
+        StatusCode::CONFLICT,
+        "H34: manual categorize interrupted by reset-vault must return 409: {manual_body}"
+    );
+    while let Ok(ev) = sse_h34.try_recv() {
+        assert_ne!(
+            ev.event, "categorization_completed",
+            "H34: interrupted manual categorize must NEVER emit categorization_completed"
+        );
+    }
+
+    // --- H35: Persisted vault_generation survives a full vault restart ---
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("hearth_h35.db");
+    let master_key = MasterKey::from_bytes([0x55; 32]);
+
+    let (stale_gen, restart_cookie) = {
+        let db1 = Database::open_file(&db_path, &master_key).unwrap();
+        let st1 = AppState::new(db1, &master_key, HearthConfig::default(), PathBuf::from("./dist")).unwrap();
+        let app1 = build_router(st1);
+        let (st, hdrs, _) = send_json(
+            &app1,
+            Method::POST,
+            "/api/v1/auth/setup",
+            None,
+            Some(json!({
+                "email": "restart@household.test",
+                "display_name": "Restart Admin",
+                "password": "CorrectHorseBattery1!"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let ck = extract_cookie(&hdrs);
+        let (_, _, cfg1) = send_json(&app1, Method::GET, "/api/v1/connections/plaid/config", Some(&ck), None).await;
+        let gen0 = cfg1["vault_generation"].as_u64().unwrap();
+        assert_eq!(gen0, 0);
+        let (st, _, _) = send_json(
+            &app1,
+            Method::POST,
+            "/api/v1/privacy/reset-vault",
+            Some(&ck),
+            Some(json!({ "confirm_phrase": "RESET VAULT", "acknowledge_permanent": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        (gen0, ck)
+    };
+
+    // Reopen SQLCipher DB and construct a brand-new AppState (simulating full vault restart).
+    {
+        let db2 = Database::open_file(&db_path, &master_key).unwrap();
+        let st2 = AppState::new(db2, &master_key, HearthConfig::default(), PathBuf::from("./dist")).unwrap();
+        let app2 = build_router(st2);
+        let (_, _, cfg2) = send_json(
+            &app2,
+            Method::GET,
+            "/api/v1/connections/plaid/config",
+            Some(&restart_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(
+            cfg2["vault_generation"].as_u64(),
+            Some(1),
+            "H35: persisted vault_generation must survive vault restart: {cfg2}"
+        );
+        let (st, _, stale_res) = send_json(
+            &app2,
+            Method::POST,
+            "/api/v1/connections",
+            Some(&restart_cookie),
+            Some(json!({
+                "connector_kind": "plaid",
+                "display_name": "Stale Post-Restart Managed Plaid",
+                "credentials": { "access_token": "access-stale-restart" },
+                "config": { "managed": true },
+                "expected_vault_generation": stale_gen
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::CONFLICT,
+            "H35: stale pre-reset exchange arriving after restart must be rejected with 409: {stale_res}"
+        );
+    }
+
+    server_handle.abort();
+}

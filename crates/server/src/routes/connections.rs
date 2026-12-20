@@ -433,7 +433,7 @@ async fn list_connection_links(
          WHERE l.connection_id = ?1
            AND (a.id IS NULL OR a.visibility = 'shared' OR a.owner_user_id = ?2)
            AND (mat.id IS NULL OR mat.visibility = 'shared' OR mat.owner_user_id = ?2)
-           AND NOT (l.match_reason = 'user_separated_private' AND c.owner_user_id != ?2)
+           AND NOT (l.match_reason IN ('user_separated_private', 'retained_private') AND c.owner_user_id != ?2)
          ORDER BY l.updated_at DESC",
     )?;
     let links = stmt
@@ -684,13 +684,13 @@ async fn delete_connection(
                )",
             rusqlite::params![&now, &id],
         )?;
-        // Preserve detached private links on surviving same-owner connections BEFORE
-        // ON DELETE CASCADE deletes the purged private accounts, so a subsequent sync
-        // of the surviving feed never resurrects private history as Shared.
+        // Preserve detached `retained_private` markers on surviving same-owner connections BEFORE
+        // ON DELETE CASCADE deletes the purged private accounts, so a subsequent sync of the
+        // surviving feed never resurrects private history as Shared while still allowing re-linking.
         tx.execute(
             "UPDATE connection_account_links
              SET action = 'separate', account_id = NULL,
-                 match_reason = 'user_separated_private', updated_at = ?1
+                 match_reason = 'retained_private', updated_at = ?1
              WHERE action = 'linked'
                AND connection_id != ?2
                AND EXISTS (
@@ -1259,13 +1259,20 @@ fn count_overlapping_transactions(
     matches
 }
 
+enum DedupLookupResult {
+    Unique(Box<DedupCandidate>, &'static str),
+    Ambiguous { any_private: bool },
+    None,
+}
+
 fn find_cross_connection_duplicate(
     conn: &rusqlite::Connection,
     record: &HearthConnection,
     acct: &ConnectorAccount,
     incoming_txs: &[&ConnectorTransaction],
     claimed_targets: &HashSet<String>,
-) -> ApiResult<Option<(DedupCandidate, &'static str)>> {
+    private_only: bool,
+) -> ApiResult<DedupLookupResult> {
     // Inspect visible shared non-hidden accounts AND same-owner accounts (including already-hidden
     // private accounts so connecting a second feed never exposes an already-hidden private account
     // as a new Shared copy). Never inspect another user's private accounts.
@@ -1305,6 +1312,9 @@ fn find_cross_connection_duplicate(
     let mut matched: Vec<(DedupCandidate, &'static str)> = Vec::new();
     for cand in candidates {
         if claimed_targets.contains(&cand.id) {
+            continue;
+        }
+        if private_only && (cand.visibility != "private" || cand.owner_user_id != record.owner_user_id) {
             continue;
         }
         if !cand.currency.eq_ignore_ascii_case(&acct.currency) {
@@ -1353,11 +1363,18 @@ fn find_cross_connection_duplicate(
     }
 
     // Require an unambiguous unique match so two distinct accounts at the same bank
-    // can never be mistakenly merged.
+    // can never be mistakenly merged. Preserve whether any candidate is a same-owner
+    // private account so ambiguous matches never materialize as Shared (H30).
     if matched.len() == 1 {
-        Ok(matched.into_iter().next())
+        let (cand, reason) = matched.into_iter().next().unwrap();
+        Ok(DedupLookupResult::Unique(Box::new(cand), reason))
+    } else if matched.len() > 1 {
+        let any_private = matched
+            .iter()
+            .any(|(c, _)| c.visibility == "private" && c.owner_user_id == record.owner_user_id);
+        Ok(DedupLookupResult::Ambiguous { any_private })
     } else {
-        Ok(None)
+        Ok(DedupLookupResult::None)
     }
 }
 
@@ -1500,18 +1517,32 @@ async fn run_connection_sync(
                 // Order-independent batch-wide deduplication resolution: evaluate every new
                 // incoming account against already-saved claims first. If two or more new
                 // incoming accounts in the same batch propose the same target account, treat
-                // that target as ambiguous and reject all competing auto-links.
+                // that target as ambiguous and reject all competing auto-links, while preserving
+                // private visibility whenever a same-owner private account is implicated (H30).
                 let mut precomputed_dedup: HashMap<String, (DedupCandidate, &'static str)> =
                     HashMap::new();
+                let mut ambiguous_private_exts: HashSet<String> = HashSet::new();
                 {
                     let mut saved_link_exts: HashSet<String> = HashSet::new();
+                    let mut retained_private_exts: HashSet<String> = HashSet::new();
                     {
                         let mut stmt = conn.prepare(
-                            "SELECT external_id FROM connection_account_links WHERE connection_id = ?1",
+                            "SELECT external_id, action, match_reason FROM connection_account_links WHERE connection_id = ?1",
                         )?;
-                        let exts = stmt.query_map([&record.id], |r| r.get::<_, String>(0))?;
-                        for ext in exts.flatten() {
-                            saved_link_exts.insert(ext);
+                        let rows = stmt.query_map([&record.id], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, Option<String>>(2)?,
+                            ))
+                        })?;
+                        for row in rows.flatten() {
+                            let (ext, action, reason) = row;
+                            if action == "separate" && reason.as_deref() == Some("retained_private") {
+                                retained_private_exts.insert(ext);
+                            } else {
+                                saved_link_exts.insert(ext);
+                            }
                         }
                     }
 
@@ -1527,23 +1558,39 @@ async fn run_connection_sync(
                             .get(acct.external_id.as_str())
                             .map(Vec::as_slice)
                             .unwrap_or(&[]);
-                        if let Some((cand, reason)) = find_cross_connection_duplicate(
+                        let private_only = retained_private_exts.contains(&acct.external_id);
+                        match find_cross_connection_duplicate(
                             conn,
                             &record,
                             acct,
                             inc_txs,
                             &claimed_dedup_targets,
+                            private_only,
                         )? {
-                            proposals_by_target
-                                .entry(cand.id.clone())
-                                .or_default()
-                                .push((acct.external_id.clone(), cand, reason));
+                            DedupLookupResult::Unique(cand, reason) => {
+                                proposals_by_target
+                                    .entry(cand.id.clone())
+                                    .or_default()
+                                    .push((acct.external_id.clone(), *cand, reason));
+                            }
+                            DedupLookupResult::Ambiguous { any_private } => {
+                                if any_private {
+                                    ambiguous_private_exts.insert(acct.external_id.clone());
+                                }
+                            }
+                            DedupLookupResult::None => {}
                         }
                     }
                     for (_target_id, mut proposers) in proposals_by_target {
                         if proposers.len() == 1 {
                             let (ext_id, cand, reason) = proposers.remove(0);
                             precomputed_dedup.insert(ext_id, (cand, reason));
+                        } else if proposers.iter().any(|(_, cand, _)| {
+                            cand.visibility == "private" && cand.owner_user_id == record.owner_user_id
+                        }) {
+                            for (ext_id, _, _) in proposers {
+                                ambiguous_private_exts.insert(ext_id);
+                            }
                         }
                     }
                 }
@@ -1626,15 +1673,24 @@ async fn run_connection_sync(
 
                     let mut skip_auto_dedup = false;
                     let mut separated_as_private = false;
+                    let mut consume_retained_private = false;
                     if let Some((action, linked_acct_id, existing_reason)) = link_row {
                         match action.as_str() {
                             "ignored" => {
                                 continue;
                             }
                             "separate" => {
-                                skip_auto_dedup = true;
-                                if existing_reason.as_deref() == Some("user_separated_private") {
+                                if existing_reason.as_deref() == Some("retained_private") {
+                                    // Retained privacy after deletion/purge: stay private if
+                                    // rematerialized, while still permitting automatic re-linking
+                                    // with the owner's rematerialized private account (M26).
                                     separated_as_private = true;
+                                    consume_retained_private = true;
+                                } else {
+                                    skip_auto_dedup = true;
+                                    if existing_reason.as_deref() == Some("user_separated_private") {
+                                        separated_as_private = true;
+                                    }
                                 }
                             }
                             "linked" => {
@@ -1875,11 +1931,13 @@ async fn run_connection_sync(
                     }
 
                     let local_id = format!("acct-{}", Uuid::new_v4());
-                    let new_visibility = if separated_as_private {
-                        AccountVisibility::Private
-                    } else {
-                        AccountVisibility::Shared
-                    };
+                    let new_visibility =
+                        if separated_as_private || ambiguous_private_exts.contains(&acct.external_id)
+                        {
+                            AccountVisibility::Private
+                        } else {
+                            AccountVisibility::Shared
+                        };
                     conn.execute(
                         "INSERT INTO accounts (
                             id, connection_id, owner_user_id, visibility, external_id, name, mask,
@@ -1905,6 +1963,14 @@ async fn run_connection_sync(
                             now_str,
                         ],
                     )?;
+                    if consume_retained_private {
+                        conn.execute(
+                            "DELETE FROM connection_account_links
+                             WHERE connection_id = ?1 AND external_id = ?2
+                               AND action = 'separate' AND match_reason = 'retained_private'",
+                            rusqlite::params![record.id, acct.external_id],
+                        )?;
+                    }
 
                     conn.execute(
                         "INSERT INTO account_balances (id, account_id, as_of_date, balance_cents, source)
@@ -2347,39 +2413,45 @@ fn plan_duplicate_merge(
         .iter()
         .filter_map(|p| p.external_id.clone())
         .collect();
+    let prim_roots: Vec<&MergeTxRow> = prim_txs
+        .iter()
+        .filter(|p| p.parent_transaction_id.is_none())
+        .collect();
+    let dup_roots: Vec<&MergeTxRow> = dup_txs
+        .iter()
+        .filter(|d| d.parent_transaction_id.is_none())
+        .collect();
 
-    for d in &dup_txs {
-        // Split descendants move recursively with their top-level parent root transaction.
-        if d.parent_transaction_id.is_some() {
-            continue;
-        }
-        // Step 1: Prefer exact identity matches (same currency + exact fingerprint or external_id).
-        let exact_candidates: Vec<&MergeTxRow> = prim_txs
+    // Bidirectional, order-independent candidate matching (H31 + H32):
+    // 1. Treat external IDs as provider-scoped: equal external_id / fingerprint only qualifies as
+    //    an exact match when currency, posted_date, AND amount_cents all agree. Conflicting
+    //    external IDs remain unmatched and fail the M23a/H31 external-ID collision check (409).
+    // 2. Build the full candidate graph across ALL root transactions BEFORE consuming any match
+    //    so both 1-to-2 and 2-to-1 repeated same-day purchases are flagged symmetrically (H32).
+    let mut dup_candidates: HashMap<&str, Vec<(&MergeTxRow, bool)>> = HashMap::new();
+    let mut prim_candidates: HashMap<&str, Vec<&str>> = HashMap::new();
+
+    for d in &dup_roots {
+        let exact_cands: Vec<&MergeTxRow> = prim_roots
             .iter()
+            .copied()
             .filter(|p| {
-                p.parent_transaction_id.is_none()
-                    && !matched_prim_ids.contains(&p.id)
-                    && p.currency.eq_ignore_ascii_case(&d.currency)
+                p.currency.eq_ignore_ascii_case(&d.currency)
+                    && p.posted_date == d.posted_date
+                    && p.amount_cents == d.amount_cents
                     && (p.fingerprint == d.fingerprint
                         || (p.external_id.is_some() && p.external_id == d.external_id))
             })
             .collect();
 
-        // Step 2: Otherwise look for same-currency, same-date, same-amount fuzzy/name matches
-        // and reject ambiguous or weak fuzzy matches (e.g. "Amazon" vs "Amazon Pharmacy" or
-        // repeated identical same-day purchases) rather than risking deleting a distinct purchase.
-        let (matched, is_weak_fuzzy) = if exact_candidates.len() == 1 {
-            (Some(exact_candidates[0]), false)
-        } else if exact_candidates.len() > 1 {
-            ambiguous_tx_conflict = true;
-            (None, false)
+        let edges: Vec<(&MergeTxRow, bool)> = if !exact_cands.is_empty() {
+            exact_cands.into_iter().map(|p| (p, false)).collect()
         } else {
-            let fuzzy_candidates: Vec<&MergeTxRow> = prim_txs
+            prim_roots
                 .iter()
+                .copied()
                 .filter(|p| {
-                    p.parent_transaction_id.is_none()
-                        && !matched_prim_ids.contains(&p.id)
-                        && p.currency.eq_ignore_ascii_case(&d.currency)
+                    p.currency.eq_ignore_ascii_case(&d.currency)
                         && p.posted_date == d.posted_date
                         && p.amount_cents == d.amount_cents
                         && merchant_similarity(&p.merchant_name, &d.merchant_name)
@@ -2388,27 +2460,51 @@ fn plan_duplicate_merge(
                             .max(merchant_similarity(&p.raw_name, &d.merchant_name))
                             >= 0.70
                 })
-                .collect();
-            if fuzzy_candidates.len() > 1 {
+                .map(|p| {
+                    let exact_name_eq =
+                        p.merchant_name.trim().eq_ignore_ascii_case(d.merchant_name.trim())
+                            && p.raw_name.trim().eq_ignore_ascii_case(d.raw_name.trim());
+                    (p, !exact_name_eq)
+                })
+                .collect()
+        };
+
+        for (p, _) in &edges {
+            prim_candidates
+                .entry(p.id.as_str())
+                .or_default()
+                .push(d.id.as_str());
+        }
+        dup_candidates.insert(d.id.as_str(), edges);
+    }
+
+    for d in &dup_roots {
+        let edges = dup_candidates
+            .get(d.id.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let matched = if edges.len() > 1 {
+            ambiguous_tx_conflict = true;
+            None
+        } else if edges.len() == 1 {
+            let (p, is_weak_fuzzy) = edges[0];
+            let reverse_count = prim_candidates
+                .get(p.id.as_str())
+                .map(Vec::len)
+                .unwrap_or(0);
+            if reverse_count > 1 || is_weak_fuzzy {
                 ambiguous_tx_conflict = true;
-                (None, false)
-            } else if fuzzy_candidates.len() == 1 {
-                let p = fuzzy_candidates[0];
-                let exact_name_eq =
-                    p.merchant_name.trim().eq_ignore_ascii_case(d.merchant_name.trim())
-                        && p.raw_name.trim().eq_ignore_ascii_case(d.raw_name.trim());
-                (Some(p), !exact_name_eq)
+                None
             } else {
-                (None, false)
+                Some(p)
             }
+        } else {
+            None
         };
 
         if let Some(p) = matched {
             matched_prim_ids.insert(p.id.clone());
-            if is_weak_fuzzy {
-                ambiguous_tx_conflict = true;
-                continue;
-            }
             if split_parents.contains(&d.id) || split_parents.contains(&p.id) {
                 split_conflict = true;
                 continue;

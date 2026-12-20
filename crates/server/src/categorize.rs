@@ -73,6 +73,8 @@ pub struct CategorizeSummary {
     pub ai_deduplicated: usize,
     pub queued_background: usize,
     pub failed: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
 }
 
 pub fn serialize_top_ai_scores(scores: &BTreeMap<String, f64>) -> Option<String> {
@@ -603,7 +605,7 @@ pub async fn run_categorization_pipeline(
                 &mut bg_summary,
             )
             .await;
-            if bg_state.vault_generation() == start_gen {
+            if !bg_summary.cancelled && bg_state.vault_generation() == start_gen {
                 bg_state.emit_event(
                     "categorization_completed",
                     serde_json::json!(bg_summary),
@@ -629,6 +631,10 @@ pub async fn run_categorization_pipeline(
         .await;
     }
 
+    if state.vault_generation() != start_gen {
+        summary.cancelled = true;
+    }
+
     Ok(summary)
 }
 
@@ -641,6 +647,7 @@ async fn run_ai_groups(
     summary: &mut CategorizeSummary,
 ) {
     if state.vault_generation() != start_gen {
+        summary.cancelled = true;
         return;
     }
     let decision_provider = match state.decision_provider.read() {
@@ -692,6 +699,7 @@ async fn run_ai_groups(
     };
     // Discard in-flight categorization outputs if the vault was reset while AI calls were running.
     if state.vault_generation() != start_gen {
+        summary.cancelled = true;
         return;
     }
     let conn = db.conn();
