@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import type { Account, AccountVisibility } from "../../contracts/types";
 import { assetKindOf, assetLabels } from "../../contracts/assets";
-import type { AccountMapping, MonarchAccount, MonarchPreview } from "../../contracts/monarch";
+import type { AccountMapping, MonarchAccount, MonarchInput, MonarchPreview } from "../../contracts/monarch";
 import { Icon } from "../shared/Icon";
 import { MoneyCell } from "../shared/MoneyCell";
 import { accountLabel, countLabel, Diagnostics, evidence } from "./shared";
@@ -15,8 +15,35 @@ import "./accountReview.css";
 interface AccountBaseline {
   mappingKey: string;
   accountKey: string;
+  aliasesKey: string;
   reviewedEntry: string | undefined;
   wasReviewed: boolean;
+}
+
+interface ClassificationBaseline {
+  filesKey: string;
+  accounts: Map<string, AccountBaseline>;
+}
+
+function serializeAliases(
+  primaryName: string,
+  accounts: MonarchAccount[],
+  mappings: Record<string, AccountMapping>,
+): string {
+  const prefix = "source:" + primaryName;
+  const members = new Set<string>();
+  for (const other of accounts) {
+    const effectiveTarget = getOwn(mappings, other.name)?.target ?? other.target;
+    if (effectiveTarget === prefix) members.add(other.name);
+  }
+  for (const [name, m] of Object.entries(mappings)) {
+    if (m.target === prefix) members.add(name);
+  }
+  return JSON.stringify(Array.from(members).sort());
+}
+
+function serializeFiles(files: MonarchInput["files"]): string {
+  return JSON.stringify(files.map((f) => [f.name, f.account ?? "", f.content.length, f.content]));
 }
 
 function serializeMapping(m: AccountMapping | undefined): string {
@@ -87,7 +114,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
   const advisor = useDecisionAssist(!w.example && w.isWritable ? w.options.decision_review : undefined);
   const structuralClues = advisor.provider?.structural_clues === true;
   const questionsFor = (a: MonarchAccount) => accountQuestions(a, structuralClues);
-  const baselineRef = useRef<Map<string, AccountBaseline> | null>(null);
+  const baselineRef = useRef<ClassificationBaseline | null>(null);
   const [bulkOpen, setBulkOpen] = useState(false);
   const autoFilled = w.autoFilled;
   const autoFillEntries = Object.entries(autoFilled);
@@ -97,15 +124,16 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
     const liveAccounts = latest.preview?.accounts ?? rows;
     const snap = new Map<string, AccountBaseline>();
     for (const a of liveAccounts) {
-      const mapping = Object.hasOwn(latest.input.mappings, a.name) ? latest.input.mappings[a.name] : undefined;
+      const mapping = getOwn(latest.input.mappings, a.name);
       snap.set(a.name, {
         mappingKey: serializeMapping(mapping),
         accountKey: serializeAccount(a),
+        aliasesKey: serializeAliases(a.name, liveAccounts, latest.input.mappings),
         reviewedEntry: latest.reviewed.get(a.name),
         wasReviewed: latest.reviewed.size > 0 ? isAccountReviewed(a, latest.reviewed) : w.isReviewed(a),
       });
     }
-    baselineRef.current = snap;
+    baselineRef.current = { filesKey: serializeFiles(latest.input.files), accounts: snap };
   };
 
   const applyAutoFill = (collected: Map<string, { label: string; confidence: number }>) => {
@@ -114,6 +142,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
     const baseline = baselineRef.current;
 
     w.edit((liveInput, latest) => {
+      if (baseline && serializeFiles(liveInput.files) !== baseline.filesKey) return null;
       const liveAccounts = latest.preview?.accounts ?? rows;
       const updatedMappings = dict(liveInput.mappings);
       const nextAutoFill = dict(latest.autoFilled);
@@ -122,11 +151,12 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
 
       for (const a of liveAccounts) {
         if (baseline) {
-          const base = baseline.get(a.name);
+          const base = baseline.accounts.get(a.name);
           if (!base) continue;
           const liveMapping = getOwn(liveInput.mappings, a.name);
           if (serializeMapping(liveMapping) !== base.mappingKey) continue;
           if (serializeAccount(a) !== base.accountKey) continue;
+          if (serializeAliases(a.name, liveAccounts, liveInput.mappings) !== base.aliasesKey) continue;
           if (latest.reviewed.get(a.name) !== base.reviewedEntry) continue;
           if (isAccountReviewed(a, latest.reviewed) !== base.wasReviewed) continue;
         }
