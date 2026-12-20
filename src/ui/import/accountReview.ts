@@ -51,6 +51,72 @@ export function autoFillBadgeText(badge: AutoFillBadge): string {
     : "Auto-filled · Export metadata";
 }
 
+export function hasOwnedFields(fields: AutoFillFieldOwnership): boolean {
+  return Boolean(fields.type || fields.invert_balances || fields.closed_on);
+}
+
+export function rebuildAutoFillBadge(badge: AutoFillBadge, fields: AutoFillFieldOwnership): AutoFillBadge {
+  const next: AutoFillBadge = { confidence: badge.confidence };
+  if (fields.type && badge.typeLabel) next.typeLabel = badge.typeLabel;
+  if (fields.invert_balances && badge.inverted) next.inverted = true;
+  if (fields.closed_on && badge.closedOn) next.closedOn = badge.closedOn;
+  return next;
+}
+
+export function isDefaultNewMapping(m: AccountMapping): boolean {
+  return m.target === "new"
+    && !m.account_type
+    && !m.asset_kind
+    && !m.visibility
+    && !m.before
+    && !m.closed_on
+    && m.invert_balances == null
+    && !m.skip_balances
+    && !m.replace_imported_balances;
+}
+
+export function stripAutoFilledClosures(
+  mappings: Record<string, AccountMapping>,
+  autoFilled: Record<string, AutoFillAccountEntry>,
+  onlyAccount?: string,
+): {
+  mappings: Record<string, AccountMapping>;
+  autoFilled: Record<string, AutoFillAccountEntry>;
+  changed: boolean;
+} {
+  const nextMappings = dict(mappings);
+  const nextAutoFilled = dict(autoFilled);
+  let changed = false;
+  for (const [name, entry] of Object.entries(autoFilled)) {
+    if (onlyAccount !== undefined && name !== onlyAccount) continue;
+    if (!entry.fields.closed_on) continue;
+    const current = getOwn(nextMappings, name);
+    if (current) {
+      const updated: AccountMapping = { ...current };
+      if (entry.fields.closed_on.before === undefined) delete updated.closed_on;
+      else updated.closed_on = entry.fields.closed_on.before;
+      if (entry.created_mapping === true && isDefaultNewMapping(updated)) {
+        delete nextMappings[name];
+      } else {
+        setOwn(nextMappings, name, updated);
+      }
+    }
+    const fields: AutoFillFieldOwnership = { ...entry.fields };
+    delete fields.closed_on;
+    if (hasOwnedFields(fields)) {
+      setOwn(nextAutoFilled, name, {
+        badge: rebuildAutoFillBadge(entry.badge, fields),
+        fields,
+        created_mapping: entry.created_mapping,
+      });
+    } else {
+      delete nextAutoFilled[name];
+    }
+    changed = true;
+  }
+  return { mappings: nextMappings, autoFilled: nextAutoFilled, changed };
+}
+
 export function accountBulkStatus(a: MonarchAccount, options: Pick<MonarchOptions, "accounts" | "manual_ids">): {
   ready: boolean;
   reason?: string;

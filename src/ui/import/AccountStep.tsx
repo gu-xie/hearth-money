@@ -5,7 +5,7 @@ import type { AccountMapping, MonarchAccount, MonarchPreview } from "../../contr
 import { Icon } from "../shared/Icon";
 import { MoneyCell } from "../shared/MoneyCell";
 import { accountLabel, countLabel, Diagnostics, evidence } from "./shared";
-import { accountTypes, autoFillBadgeText, dict, getOwn, setOwn, typeChoice, typeLabel, type AutoFillBadge, type AutoFillFieldOwnership, type ClearedField } from "./accountReview";
+import { accountTypes, autoFillBadgeText, dict, getOwn, hasOwnedFields, isDefaultNewMapping, rebuildAutoFillBadge as rebuildBadge, setOwn, stripAutoFilledClosures, typeChoice, typeLabel, type AutoFillBadge, type AutoFillFieldOwnership, type ClearedField } from "./accountReview";
 import { BulkAccounts } from "./BulkAccounts";
 import type { Wizard } from "./useMonarch";
 import { reviewKey } from "./accountReview";
@@ -59,32 +59,8 @@ function isAccountReviewed(a: MonarchAccount, reviewed: ReadonlyMap<string, stri
   return Boolean(a.target && !a.issues?.length && reviewed.get(a.name) === reviewKey(a));
 }
 
-function hasOwnedFields(fields: AutoFillFieldOwnership): boolean {
-  return Boolean(fields.type || fields.invert_balances || fields.closed_on);
-}
-
-function rebuildBadge(badge: AutoFillBadge, fields: AutoFillFieldOwnership): AutoFillBadge {
-  const next: AutoFillBadge = { confidence: badge.confidence };
-  if (fields.type && badge.typeLabel) next.typeLabel = badge.typeLabel;
-  if (fields.invert_balances && badge.inverted) next.inverted = true;
-  if (fields.closed_on && badge.closedOn) next.closedOn = badge.closedOn;
-  return next;
-}
-
 function isValidIsoDate(value: string | null | undefined): value is string {
   return Boolean(value && /^\d{4}-\d{2}-\d{2}$/.test(value));
-}
-
-function isDefaultNewMapping(m: AccountMapping): boolean {
-  return m.target === "new"
-    && !m.account_type
-    && !m.asset_kind
-    && !m.visibility
-    && !m.before
-    && !m.closed_on
-    && m.invert_balances == null
-    && !m.skip_balances
-    && !m.replace_imported_balances;
 }
 
 function ownClearedFields(record: Record<string, ClearedField[]>, name: string): ClearedField[] {
@@ -399,8 +375,28 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           if (row.account_name === name) delete resolutions[row.row_index];
         }
       }
-      const nextMappings = dict(liveInput.mappings);
+      let nextMappings = dict(liveInput.mappings);
       setOwn(nextMappings, name, updated);
+      // If combining or uncombining an alias changes another account's combined
+      // evidence, clear any auto-filled closing date on the affected primary.
+      if (changes.target !== undefined) {
+        const affectedPrimaries = new Set<string>();
+        if (target.startsWith("source:")) affectedPrimaries.add(target.slice("source:".length));
+        if (changes.target.startsWith("source:")) affectedPrimaries.add(changes.target.slice("source:".length));
+        if (affectedPrimaries.size) {
+          let currentAuto = w.getLatestState().autoFilled;
+          let autoChanged = false;
+          for (const primaryName of affectedPrimaries) {
+            const stripped = stripAutoFilledClosures(nextMappings, currentAuto, primaryName);
+            if (stripped.changed) {
+              nextMappings = stripped.mappings;
+              currentAuto = stripped.autoFilled;
+              autoChanged = true;
+            }
+          }
+          if (autoChanged) w.setAutoFilled(currentAuto);
+        }
+      }
       return { mappings: nextMappings, resolutions };
     });
   };

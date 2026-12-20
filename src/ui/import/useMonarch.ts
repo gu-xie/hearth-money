@@ -3,7 +3,7 @@ import { api, ApiError } from "../../contracts/api";
 import type { AccountMapping, MonarchAccount, MonarchFile, MonarchInput, MonarchOptions, MonarchPreview, MonarchReceipt } from "../../contracts/monarch";
 import type { AutoFillAccountEntry, ClearedField, ImportProgress, MonarchStep, ReviewQueue, SavedImport } from "../../contracts/monarch";
 import { useImportDraft } from "./useImportDraft";
-import { dict, proposedInput, reviewKey, setOwn } from "./accountReview";
+import { dict, proposedInput, reviewKey, setOwn, stripAutoFilledClosures } from "./accountReview";
 import type { Connection, SyncSettings } from "../../contracts/types";
 import { SAMPLE_MONARCH_CSV } from "../../demo/demoApi";
 import { useApp } from "../../state/AppContext";
@@ -304,7 +304,15 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
       if (controller.signal.aborted) return;
       // Appending files preserves prior source row indexes. The vault checks
       // each decision's candidate ID and revision against the refreshed plan.
-      const next = { ...base, files: [...base.files, ...added] };
+      // Clear auto-filled closing dates before re-previewing since new files can change closure evidence.
+      const stripped = base.files.length
+        ? stripAutoFilledClosures(base.mappings, autoFilledRef.current)
+        : null;
+      const next = {
+        ...base,
+        mappings: stripped?.changed ? stripped.mappings : base.mappings,
+        files: [...base.files, ...added],
+      };
       setCurrentAccount(null);
       setQueue(null);
       setDraftOptOut(false);
@@ -312,6 +320,8 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
       if (!base.files.length) {
         setAutoFilledSync({});
         setClearedFieldsSync({});
+      } else if (stripped?.changed) {
+        setAutoFilledSync(stripped.autoFilled);
       }
       setExampleSync(false);
       setPreviewSync(null);
@@ -467,7 +477,20 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     if (inputRef.current.omitted_rows.length || Object.keys(inputRef.current.resolutions).length) {
       setNotice("The source rows changed. Review transaction choices again.");
     }
-    check({ ...inputRef.current, files, resolutions: {}, omitted_rows: [] }, "files");
+    const stripped = stripAutoFilledClosures(inputRef.current.mappings, autoFilledRef.current);
+    if (stripped.changed) {
+      setAutoFilledSync(stripped.autoFilled);
+    }
+    check(
+      {
+        ...inputRef.current,
+        mappings: stripped.changed ? stripped.mappings : inputRef.current.mappings,
+        files,
+        resolutions: {},
+        omitted_rows: [],
+      },
+      "files",
+    );
   };
 
   const s = preview?.summary;
@@ -557,16 +580,23 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     paste: (content: string) => {
       const base = exampleRef.current ? blank() : inputRef.current;
       setReviewedSync(new Map());
+      let mappings = base.mappings;
       if (!base.files.length) {
         setAutoFilledSync({});
         setClearedFieldsSync({});
+      } else {
+        const stripped = stripAutoFilledClosures(base.mappings, autoFilledRef.current);
+        if (stripped.changed) {
+          mappings = stripped.mappings;
+          setAutoFilledSync(stripped.autoFilled);
+        }
       }
       setExampleSync(false);
       setDraftOptOut(false);
       setPreviewSync(null);
       setCurrentAccount(null);
       setQueue(null);
-      check({ ...base, files: [...base.files, { name: "Pasted export.csv", content }] }, "accounts");
+      check({ ...base, mappings, files: [...base.files, { name: "Pasted export.csv", content }] }, "accounts");
     },
     attach: (manual_id: string, bank_id: string) => {
       const wasExample = exampleRef.current;

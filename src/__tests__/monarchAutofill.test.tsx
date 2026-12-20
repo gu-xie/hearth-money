@@ -2357,4 +2357,115 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     fireEvent.click(screen.getByRole("button", { name: "Undo auto-fill" }));
     expect(Object.hasOwn(live.getInput().mappings, protoName)).toBe(false);
   });
+
+  it("Astra R7: removing a source file clears auto-filled closing dates while preserving manual closing dates", async () => {
+    const previewInputs: MonarchInput[] = [];
+    vi.spyOn(api, "getMonarchOptions").mockResolvedValue({
+      accounts: [],
+      categories: [],
+      manual_ids: [],
+      saved_imports: false,
+      session_tags: true,
+    });
+    vi.spyOn(api, "getSyncSettings").mockResolvedValue(null as never);
+    vi.spyOn(api, "getAiStatus").mockResolvedValue({ local_only_mode: true } as never);
+    vi.spyOn(api, "getConnections").mockResolvedValue([]);
+    vi.spyOn(api, "previewMonarch").mockImplementation(async (input) => {
+      previewInputs.push(JSON.parse(JSON.stringify(input)));
+      const hasClosureFile = input.files.some((f) => f.name === "closure.csv");
+      return {
+        revision: `rev-${previewInputs.length}`,
+        created_categories: [],
+        created_tags: [],
+        files: input.files.map((f) => ({ name: f.name, kind: "balances" as const, count: 1, needs_account: false })),
+        accounts: [
+          makeAccount({
+            name: "Auto Closed Checking",
+            target: "new",
+            account_type: "checking",
+            closed_on: input.mappings["Auto Closed Checking"]?.closed_on ?? null,
+            latest_balance: 50000,
+            current_after: input.mappings["Auto Closed Checking"]?.closed_on ? 0 : 50000,
+            metadata: {
+              institution: null,
+              kind: null,
+              subtype: null,
+              status: hasClosureFile ? "closed" : "unknown",
+              closed_on: hasClosureFile ? "2024-03-01" : null,
+              suggested_closed_on: hasClosureFile ? "2024-03-01" : null,
+              closed_label: false,
+              ended_early: false,
+            },
+          }),
+          makeAccount({
+            name: "Manual Closed Checking",
+            target: "new",
+            account_type: "checking",
+            closed_on: input.mappings["Manual Closed Checking"]?.closed_on ?? null,
+            latest_balance: 50000,
+            current_after: input.mappings["Manual Closed Checking"]?.closed_on ? 0 : 50000,
+          }),
+        ],
+        categories: {},
+        rows: [],
+        balance_conflicts: [],
+        warnings: [],
+        blockers: [],
+        summary: emptySummary,
+      };
+    });
+
+    const Harness = () => {
+      const w = useMonarch({
+        sample: false,
+        initialFiles: null,
+        onSaving: vi.fn(),
+        onSelection: vi.fn(),
+      });
+      return (
+        <div>
+          <button onClick={() => w.changeFiles([
+            { name: "balances.csv", content: "Date,Account,Balance\n2024-02-01,Auto Closed Checking,500" },
+            { name: "closure.csv", content: "Date,Account,Account Status,Closed Date,Balance\n2024-02-01,Auto Closed Checking,closed,2024-03-01,500" },
+          ])}>LoadTwo</button>
+          <button onClick={() => {
+            w.setAutoFilled({
+              "Auto Closed Checking": {
+                badge: { confidence: 0, closedOn: "2024-03-01" },
+                fields: { closed_on: { before: undefined } },
+                created_mapping: true,
+              },
+            });
+            w.edit({
+              mappings: {
+                "Auto Closed Checking": { target: "new", closed_on: "2024-03-01" },
+                "Manual Closed Checking": { target: "new", closed_on: "2024-03-15" },
+              },
+            });
+          }}>ApplyBoth</button>
+          <button onClick={() => w.changeFiles([w.input.files[0]])}>RemoveSecond</button>
+          <span data-testid="auto-close">{String(w.input.mappings["Auto Closed Checking"]?.closed_on)}</span>
+          <span data-testid="manual-close">{String(w.input.mappings["Manual Closed Checking"]?.closed_on)}</span>
+        </div>
+      );
+    };
+
+    render(<AppProvider><Harness /></AppProvider>);
+    fireEvent.click(screen.getByText("LoadTwo"));
+    await waitFor(() => expect(previewInputs.length).toBeGreaterThanOrEqual(1));
+    fireEvent.click(screen.getByText("ApplyBoth"));
+    await waitFor(() => expect(screen.getByTestId("auto-close")).toHaveTextContent("2024-03-01"));
+    expect(screen.getByTestId("manual-close")).toHaveTextContent("2024-03-15");
+
+    // Removing closure.csv must strip the auto-filled closing date before the refreshed preview request,
+    // while preserving the manually entered closing date on Manual Closed Checking.
+    const beforeRemove = previewInputs.length;
+    fireEvent.click(screen.getByText("RemoveSecond"));
+    await waitFor(() => expect(previewInputs.length).toBeGreaterThan(beforeRemove));
+    const refreshedInput = previewInputs[previewInputs.length - 1];
+    expect(refreshedInput.mappings["Auto Closed Checking"]).toBeUndefined();
+    expect(refreshedInput.mappings["Manual Closed Checking"]?.closed_on).toBe("2024-03-15");
+    expect(screen.getByTestId("auto-close")).toHaveTextContent("undefined");
+    expect(screen.getByTestId("manual-close")).toHaveTextContent("2024-03-15");
+  });
 });
