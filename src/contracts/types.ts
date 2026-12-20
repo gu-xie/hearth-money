@@ -577,7 +577,9 @@ export interface ImportPreviewRow {
   merchant_name: string;
   category_name: string;
   account_name: string;
+  account_id?: string;
   amount_cents: number;
+  currency?: string;
   tags: string[];
   status: "new" | "duplicate" | "pending_match";
   reason?: string;

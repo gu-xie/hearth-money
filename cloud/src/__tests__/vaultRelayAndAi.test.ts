@@ -630,8 +630,8 @@ describe("Vault Pairing, Relay Proxy & Managed AI Proxy", () => {
     const primaryAfterBlocked = await store.findPrimaryVault(household.id);
     expect(primaryAfterBlocked?.id).toBe(vault1.id);
 
-    // 3. Explicit replace_primary: true succeeds using the still-valid code2
-    const approved = await app.request(
+    // 3. Explicit replace_primary: true WITHOUT expected_primary_vault_id fails 409 (H107)
+    const missingExpected = await app.request(
       "https://hearthmoney.app/api/v1/vaults/pair/confirm",
       {
         method: "POST",
@@ -640,11 +640,55 @@ describe("Vault Pairing, Relay Proxy & Managed AI Proxy", () => {
       },
       env,
     );
+    expect(missingExpected.status).toBe(409);
+
+    // 4. Explicit replace_primary: true WITH matching expected_primary_vault_id succeeds
+    const approved = await app.request(
+      "https://hearthmoney.app/api/v1/vaults/pair/confirm",
+      {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          code: code2,
+          replace_primary: true,
+          expected_primary_vault_id: vault1.id,
+        }),
+      },
+      env,
+    );
     expect(approved.status).toBe(200);
     const primaryAfterApproved = await store.findPrimaryVault(household.id);
     expect(primaryAfterApproved?.device_name).toBe("Replacement Mac");
 
-    // 4. Managed Cloud Vault households reject local vault pairing with 409
+    // 4b. H107: Second admin tab still holding stale expected_primary_vault_id = vault1.id
+    //     MUST fail 409 without revoking Replacement Mac and without consuming code2b.
+    const init2b = await app.request(
+      "https://hearthmoney.app/api/v1/vaults/pair/init",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ device_name: "Stale Tab Mac", os: "macos", app_version: "0.15.0" }),
+      },
+      env,
+    );
+    const { code: code2b } = (await init2b.json()) as { code: string };
+    const staleReplace = await app.request(
+      "https://hearthmoney.app/api/v1/vaults/pair/confirm",
+      {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          code: code2b,
+          replace_primary: true,
+          expected_primary_vault_id: vault1.id,
+        }),
+      },
+      env,
+    );
+    expect(staleReplace.status).toBe(409);
+    expect((await store.findPrimaryVault(household.id))?.id).toBe(primaryAfterApproved?.id);
+
+    // 5. Managed Cloud Vault households reject local vault pairing with 409
     await store.setHouseholdStorageMode(household.id, "cloud_vault");
     const init3 = await app.request(
       "https://hearthmoney.app/api/v1/vaults/pair/init",

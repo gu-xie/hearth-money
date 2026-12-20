@@ -1733,11 +1733,120 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
     expect(confirmPayloads).toEqual([]);
     expect(screen.getAllByText("Original Mac").length).toBeGreaterThanOrEqual(1);
 
-    // Clicking "Confirm & Replace Vault" explicitly approves replacement
+    // Clicking "Confirm & Replace Vault" explicitly approves replacement with expected_primary_vault_id (H107)
     fireEvent.click(screen.getByRole("button", { name: "Confirm & Replace Vault" }));
     await waitFor(() =>
-      expect(confirmPayloads).toEqual([{ code: "REPL-ACE2", replace_primary: true }]),
+      expect(confirmPayloads).toEqual([
+        { code: "REPL-ACE2", replace_primary: true, expected_primary_vault_id: "v-orig" },
+      ]),
     );
     await waitFor(() => expect(screen.getByText("Replacement Mac")).toBeInTheDocument());
+  });
+
+  it("H106: revoking the current primary clears a pending replacement code and NEVER auto-pairs it", async () => {
+    setDemoAdapterMode(false);
+    window.location.hash = "#/vault";
+    const confirmPayloads: Array<unknown> = [];
+    let currentPrimary: {
+      id: string;
+      household_id: string;
+      device_name: string;
+      os: string;
+      app_version: string;
+      is_primary: boolean;
+      last_seen_at: string;
+      revoked_at: string | null;
+      created_at: string;
+      connected: boolean;
+    } | null = {
+      id: "v-h106",
+      household_id: "hh-1",
+      device_name: "Existing Mac",
+      os: "macos",
+      app_version: "0.15.0",
+      is_primary: true,
+      last_seen_at: "2026-12-20T00:00:00Z",
+      revoked_at: null,
+      created_at: "2026-12-20T00:00:00Z",
+      connected: true,
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/auth/status")) {
+          return Promise.resolve(
+            jsonResponse({
+              edition: "saas",
+              auth_mode: "google_oauth",
+              setup_required: false,
+              vault_locked: false,
+              demo_mode: false,
+              household: {
+                id: "hh-1",
+                name: "Privacy Household",
+                storage_mode: "privacy_vault",
+              },
+              current_user: {
+                id: "u1",
+                email: "alex@example.com",
+                display_name: "Alex",
+                role: "admin",
+                platform_role: "user",
+                created_at: "2026-12-01T00:00:00Z",
+                updated_at: "2026-12-01T00:00:00Z",
+              },
+            }),
+          );
+        }
+        if (url.includes("/vaults/v-h106") && init?.method === "DELETE") {
+          currentPrimary = null;
+          return Promise.resolve(jsonResponse({ ok: true }));
+        }
+        if (url.includes("/vaults/pair/confirm") && init?.method === "POST") {
+          confirmPayloads.push(JSON.parse(String(init.body ?? "{}")));
+          return Promise.resolve(jsonResponse({ ok: true, vault: null }));
+        }
+        if (url.includes("/vaults")) {
+          return Promise.resolve(
+            jsonResponse({
+              connected: Boolean(currentPrimary),
+              vaults: currentPrimary ? [currentPrimary] : [],
+            }),
+          );
+        }
+        return Promise.resolve(jsonResponse({}));
+      }),
+    );
+
+    render(
+      <AppProvider initialRoute="vault">
+        <VaultPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText("Existing Mac")).toBeInTheDocument());
+
+    // Deliver a replacement pairing URL while Existing Mac is paired
+    await act(async () => {
+      window.location.hash = "#/vault/pair?code=UNAP-PRVD";
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    await waitFor(() =>
+      expect(screen.getByText(/Replace Existing Mac with a new Privacy Vault/i)).toBeInTheDocument(),
+    );
+    expect(confirmPayloads).toEqual([]);
+
+    // Leave the replacement unapproved and revoke Existing Mac instead
+    fireEvent.click(screen.getByRole("button", { name: "Revoke Vault" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Revoke" }));
+
+    await waitFor(() =>
+      expect(screen.getByText(/No Privacy Vault is paired yet/i)).toBeInTheDocument(),
+    );
+    expect(confirmPayloads).toEqual([]);
+    expect(screen.queryByTestId("instant-pair-card")).not.toBeInTheDocument();
+    expect(window.location.hash).toBe("#/vault");
   });
 });

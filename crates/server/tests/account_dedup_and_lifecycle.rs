@@ -10240,3 +10240,493 @@ VERSION:102
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn test_astra_round20_h101_to_h105_and_m54() {
+    use hearth_connectors::reconcile::{apply_reconciliation_to_db, ReconcileConfig};
+    use hearth_connectors::ConnectorTransaction;
+
+    let (state, app, cookie_admin, cookie_member) = setup_household_with_two_users().await;
+    let feeds: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_fake_simplefin(Arc::clone(&feeds)).await;
+
+    // --- H101: Reconnecting a detached private account when SimpleFIN switches from name ("Bank of America") to domain ("bankofamerica.com") stays Private ---
+    feeds.lock().unwrap().insert(
+        "h101_feed_1".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h101-old",
+                "name": "Checking 9494",
+                "currency": "USD",
+                "balance": "1500.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Bank of America", "domain": "bankofamerica.com" },
+                "transactions": [
+                    { "id": "h101-tx-1", "posted": 1739491200, "amount": "-30.00", "description": "H101 PRIVATE CLINIC" },
+                    { "id": "h101-tx-2", "posted": 1739404800, "amount": "-15.00", "description": "H101 PRIVATE PHARMACY" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h101_1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H101 Feed 1",
+            "credentials": { "access_url": format!("{base_url}/feed/h101_feed_1") }
+        })),
+    )
+    .await;
+    let h101_conn1 = c_h101_1["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h101_conn1}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h101_acct1: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h101_conn1], |r| r.get(0))
+        .unwrap();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h101_acct1}"),
+        Some(&cookie_admin),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/connections/{h101_conn1}"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Reconnect with blank org.name and org.domain = "bankofamerica.com"
+    feeds.lock().unwrap().insert(
+        "h101_feed_2".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h101-new",
+                "name": "Checking 9494",
+                "currency": "USD",
+                "balance": "1475.00",
+                "balance-date": 1739577600,
+                "org": { "name": "", "domain": "bankofamerica.com" },
+                "transactions": [
+                    { "id": "h101-tx-1b", "posted": 1739491200, "amount": "-30.00", "description": "H101 PRIVATE CLINIC" },
+                    { "id": "h101-tx-2b", "posted": 1739404800, "amount": "-15.00", "description": "H101 PRIVATE PHARMACY" },
+                    { "id": "h101-tx-3b", "posted": 1739577600, "amount": "-25.00", "description": "H101 DOMAIN SECRET" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h101_2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H101 Feed 2",
+            "credentials": { "access_url": format!("{base_url}/feed/h101_feed_2") }
+        })),
+    )
+    .await;
+    let h101_conn2 = c_h101_2["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h101_conn2}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h101_new_vis: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT visibility FROM accounts WHERE connection_id = ?1", [&h101_conn2], |r| r.get(0))
+        .unwrap();
+    assert_eq!(h101_new_vis, "private", "H101: domain-fallback reconnect must remain Private");
+    let (_, _, member_txs_h101) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_member), None).await;
+    assert!(!member_txs_h101.to_string().contains("H101 DOMAIN SECRET"));
+
+    // --- H102: Stale import preview rejects commit (409) when Private account is renamed and a Shared account takes its old name ---
+    let (st, _, h102_priv) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts",
+        Some(&cookie_admin),
+        Some(json!({
+            "name": "H102 Target",
+            "institution_name": "H102Bank",
+            "account_type": "checking",
+            "visibility": "private",
+            "current_balance_cents": 10000
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let h102_priv_id = h102_priv["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/transactions",
+        Some(&cookie_admin),
+        Some(json!({
+            "account_id": h102_priv_id,
+            "posted_date": "2026-04-04",
+            "amount_cents": -5000,
+            "merchant_name": "H102 SECRET DUP"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let ofx_h102 = r#"OFXHEADER:100
+DATA:OFXSGML
+VERSION:102
+<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>USD
+<BANKACCTFROM><ACCTID>H102 Target</BANKACCTFROM>
+<BANKTRANLIST>
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20260404<TRNAMT>-50.00<FITID>H102-1<NAME>H102 SECRET DUP</STMTTRN>
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20260405<TRNAMT>-12.00<FITID>H102-2<NAME>H102 NEW TX</STMTTRN>
+</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"#;
+    let (st, _, preview_h102) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/import/preview",
+        Some(&cookie_admin),
+        Some(json!({ "format": "ofx", "content": ofx_h102 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(preview_h102["rows"][0]["account_id"].as_str(), Some(h102_priv_id.as_str()));
+
+    // Rename Private account and create a Shared account with its former name
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h102_priv_id}"),
+        Some(&cookie_admin),
+        Some(json!({ "name": "H102 Renamed Private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, h102_shared) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts",
+        Some(&cookie_admin),
+        Some(json!({
+            "name": "H102 Target",
+            "institution_name": "H102Bank",
+            "account_type": "checking",
+            "visibility": "shared",
+            "current_balance_cents": 10000
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let h102_shared_id = h102_shared["id"].as_str().unwrap().to_string();
+
+    let (st, _, _) = send_json(&app, Method::POST, "/api/v1/import/commit", Some(&cookie_admin), Some(preview_h102)).await;
+    assert_eq!(st, StatusCode::CONFLICT, "H102: stale preview must fail 409 instead of redirecting private duplicate to Shared account");
+    let shared_leaked: i64 = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT COUNT(*) FROM transactions WHERE account_id = ?1", [&h102_shared_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(shared_leaked, 0);
+
+    // --- H103: Non-USD (CAD) OFX preview + commit preserves CAD currency and deduplicates against existing CAD purchase ---
+    let (st, _, h103_acct) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts",
+        Some(&cookie_admin),
+        Some(json!({
+            "name": "H103 CAD Checking",
+            "institution_name": "RBC",
+            "account_type": "checking",
+            "visibility": "shared",
+            "currency": "CAD",
+            "current_balance_cents": 50000
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let h103_acct_id = h103_acct["id"].as_str().unwrap().to_string();
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute(
+            "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, is_pending, is_reviewed, is_hidden, is_transfer, user_locked_category, created_at, updated_at)
+             VALUES ('t-h103-cad', ?1, NULL, 'fp-h103-cad', '2026-04-06', -1850, 'CAD', 'TIM HORTONS', 'Tim Hortons', '', 0, 0, 0, 0, 0, '2026-04-06T00:00:00Z', '2026-04-06T00:00:00Z')",
+            [&h103_acct_id],
+        )
+        .unwrap();
+
+    let ofx_cad = r#"OFXHEADER:100
+DATA:OFXSGML
+VERSION:102
+<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>CAD
+<BANKACCTFROM><ACCTID>H103 CAD Checking</BANKACCTFROM>
+<BANKTRANLIST>
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20260406<TRNAMT>-18.50<FITID>CAD-1<NAME>TIM HORTONS</STMTTRN>
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20260407<TRNAMT>-24.00<FITID>CAD-2<NAME>SHOPPERS DRUG MART</STMTTRN>
+</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"#;
+    let (st, _, preview_cad) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/import/preview",
+        Some(&cookie_admin),
+        Some(json!({ "format": "ofx", "content": ofx_cad })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(preview_cad["duplicate_rows"].as_u64(), Some(1));
+    assert_eq!(preview_cad["new_rows"].as_u64(), Some(1));
+    assert_eq!(preview_cad["rows"][1]["currency"].as_str(), Some("CAD"));
+    let (st, _, _) = send_json(&app, Method::POST, "/api/v1/import/commit", Some(&cookie_admin), Some(preview_cad)).await;
+    assert_eq!(st, StatusCode::OK);
+    let cad_rows: Vec<(i64, String)> = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .prepare("SELECT amount_cents, currency FROM transactions WHERE account_id = ?1 ORDER BY posted_date ASC")
+        .unwrap()
+        .query_map([&h103_acct_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        cad_rows,
+        vec![(-1850, "CAD".to_string()), (-2400, "CAD".to_string())],
+        "H103: CAD OFX import must deduplicate CAD purchase and preserve CAD currency: {cad_rows:?}"
+    );
+
+    // --- H104: Modifying a split parent's amount during reconciliation keeps split children summing to parent ---
+    {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let admin_id: String = conn.query_row("SELECT id FROM users WHERE role = 'admin' LIMIT 1", [], |r| r.get(0)).unwrap();
+        let now = "2026-04-08T00:00:00Z";
+        conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, created_at, updated_at)
+             VALUES ('a-h104', ?1, 'shared', 'H104 Card', 'Chase', 'credit', 'USD', -2000, 0, 0, 0, ?2, ?2)",
+            rusqlite::params![&admin_id, now],
+        )
+        .unwrap();
+        // Two identical $10 purchases, each split into -$6 and -$4
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, is_pending, is_reviewed, is_hidden, is_transfer, parent_transaction_id, user_locked_category, created_at, updated_at)
+             VALUES ('p-h104-1', 'a-h104', NULL, 'fp-h104-1', '2026-04-08', -1000, 'USD', 'SPLIT SHOP', 'Split Shop', '', 0, 1, 1, 0, NULL, 0, ?1, ?1),
+                    ('c-h104-1a', 'a-h104', NULL, 'fp-h104-1a', '2026-04-08', -600, 'USD', 'SPLIT SHOP', 'Split Shop', '60pct', 0, 1, 0, 0, 'p-h104-1', 0, ?1, ?1),
+                    ('c-h104-1b', 'a-h104', NULL, 'fp-h104-1b', '2026-04-08', -400, 'USD', 'SPLIT SHOP', 'Split Shop', '40pct', 0, 1, 0, 0, 'p-h104-1', 0, ?1, ?1),
+                    ('p-h104-2', 'a-h104', NULL, 'fp-h104-2', '2026-04-08', -1000, 'USD', 'SPLIT SHOP', 'Split Shop', '', 0, 1, 1, 0, NULL, 0, ?1, ?1),
+                    ('c-h104-2a', 'a-h104', NULL, 'fp-h104-2a', '2026-04-08', -600, 'USD', 'SPLIT SHOP', 'Split Shop', '60pct', 0, 1, 0, 0, 'p-h104-2', 0, ?1, ?1),
+                    ('c-h104-2b', 'a-h104', NULL, 'fp-h104-2b', '2026-04-08', -400, 'USD', 'SPLIT SHOP', 'Split Shop', '40pct', 0, 1, 0, 0, 'p-h104-2', 0, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+
+        let backfill = vec![
+            ConnectorTransaction {
+                external_id: Some("plaid-h104-a".to_string()),
+                account_external_id: "plaid-h104".to_string(),
+                posted_date: "2026-04-08".to_string(),
+                authorized_date: None,
+                amount_cents: -1000,
+                currency: "USD".to_string(),
+                raw_name: "SPLIT SHOP".to_string(),
+                merchant_name: "Split Shop".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            },
+            ConnectorTransaction {
+                external_id: Some("plaid-h104-b".to_string()),
+                account_external_id: "plaid-h104".to_string(),
+                posted_date: "2026-04-08".to_string(),
+                authorized_date: None,
+                amount_cents: -1000,
+                currency: "USD".to_string(),
+                raw_name: "SPLIT SHOP".to_string(),
+                merchant_name: "Split Shop".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            },
+        ];
+        apply_reconciliation_to_db(conn, "a-h104", &backfill, &[], &ReconcileConfig::default()).unwrap();
+
+        // Provider modifies plaid-h104-a from -$10 to -$12
+        let mod_batch = vec![ConnectorTransaction {
+            external_id: Some("plaid-h104-a".to_string()),
+            account_external_id: "plaid-h104".to_string(),
+            posted_date: "2026-04-08".to_string(),
+            authorized_date: None,
+            amount_cents: -1200,
+            currency: "USD".to_string(),
+            raw_name: "SPLIT SHOP".to_string(),
+            merchant_name: "Split Shop".to_string(),
+            is_pending: false,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        }];
+        apply_reconciliation_to_db(conn, "a-h104", &mod_batch, &[], &ReconcileConfig::default()).unwrap();
+
+        let (parent_id, parent_amt): (String, i64) = conn
+            .query_row(
+                "SELECT id, amount_cents FROM transactions WHERE account_id = 'a-h104' AND external_id = 'plaid-h104-a'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(parent_amt, -1200);
+        let child_sum: i64 = conn
+            .query_row(
+                "SELECT SUM(amount_cents) FROM transactions WHERE parent_transaction_id = ?1",
+                [&parent_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(child_sum, -1200, "H104: split children MUST remain balanced with updated parent amount");
+    }
+
+    // --- H105: First National Bank vs First Financial Bank MUST NOT falsely auto-deduplicate ---
+    feeds.lock().unwrap().insert(
+        "h105_feed_a".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h105-a",
+                "name": "Checking 4321",
+                "currency": "USD",
+                "balance": "2000.00",
+                "balance-date": 1739577600,
+                "org": { "name": "First National Bank", "domain": "firstnational.example" },
+                "transactions": [
+                    { "id": "h105-tx-a", "posted": 1739491200, "amount": "-19.00", "description": "H105 NATIONAL SHOP" }
+                ]
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "h105_feed_b".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h105-b",
+                "name": "Checking 4321",
+                "currency": "USD",
+                "balance": "8500.00",
+                "balance-date": 1739577600,
+                "org": { "name": "First Financial Bank", "domain": "firstfinancial.example" },
+                "transactions": [
+                    { "id": "h105-tx-b", "posted": 1739491200, "amount": "-64.00", "description": "H105 FINANCIAL SHOP" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h105a) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "First National Bank",
+            "credentials": { "access_url": format!("{base_url}/feed/h105_feed_a") }
+        })),
+    )
+    .await;
+    let (_, _, c_h105b) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "First Financial Bank",
+            "credentials": { "access_url": format!("{base_url}/feed/h105_feed_b") }
+        })),
+    )
+    .await;
+    let h105a_conn = c_h105a["id"].as_str().unwrap().to_string();
+    let h105b_conn = c_h105b["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h105a_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, sync_h105b) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h105b_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        sync_h105b["deduplicated_accounts"].as_u64(),
+        Some(0),
+        "H105: First National Bank and First Financial Bank must not auto-deduplicate: {sync_h105b}"
+    );
+
+    // --- M54: Category hints during import commit apply ONLY to newly inserted rows, never existing uncategorized duplicates ---
+    let (st, _, m54_acct) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts",
+        Some(&cookie_admin),
+        Some(json!({
+            "name": "M54 Checking",
+            "institution_name": "M54Bank",
+            "account_type": "checking",
+            "visibility": "shared",
+            "current_balance_cents": 50000
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let m54_acct_id = m54_acct["id"].as_str().unwrap().to_string();
+    let (st, _, existing_m54) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/transactions",
+        Some(&cookie_admin),
+        Some(json!({
+            "account_id": m54_acct_id,
+            "posted_date": "2026-04-09",
+            "amount_cents": -550,
+            "merchant_name": "M54 BAKERY"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let existing_m54_id = existing_m54["id"].as_str().unwrap().to_string();
+
+    let csv_m54 = "Transaction Date,Posted Date,Card No.,Description,Category,Debit,Credit\n2026-04-09,2026-04-09,M54 Checking,M54 BAKERY,M54 Pastries,5.50,\n2026-04-09,2026-04-09,M54 Checking,M54 BAKERY,M54 Pastries,5.50,\n";
+    let (st, _, preview_m54) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/import/preview",
+        Some(&cookie_admin),
+        Some(json!({ "format": "csv", "content": csv_m54 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::POST, "/api/v1/import/commit", Some(&cookie_admin), Some(preview_m54)).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let existing_cat: Option<String> = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT category_id FROM transactions WHERE id = ?1", [&existing_m54_id], |r| r.get(0))
+        .unwrap();
+    let new_cat: Option<String> = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT category_id FROM transactions WHERE account_id = ?1 AND id != ?2", rusqlite::params![&m54_acct_id, &existing_m54_id], |r| r.get(0))
+        .unwrap();
+    assert!(existing_cat.is_none(), "M54: existing uncategorized duplicate must stay uncategorized: {existing_cat:?}");
+    assert!(new_cat.is_some(), "M54: newly inserted purchase must receive its category hint");
+
+    server_handle.abort();
+}

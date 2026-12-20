@@ -104,6 +104,9 @@ pub struct ReconcileSummary {
     pub promoted_pending: usize,
     pub skipped_duplicates: usize,
     pub removed: usize,
+    /// Exact `(decision_index, transaction_id)` pairs created by `Insert` actions (M54).
+    #[serde(skip)]
+    pub inserted_ids: Vec<(usize, String)>,
 }
 
 /// Full plan returned by [`plan_reconciliation`].
@@ -1093,9 +1096,67 @@ pub fn apply_reconciliation_to_db(
         &imported,
         &removed_set,
     );
+    let mut summary = plan.summary;
     let now = Utc::now().to_rfc3339();
 
-    for decision in &plan.decisions {
+    // H104: Keep split children financially consistent (`SUM(children.amount_cents) ==
+    // parent.amount_cents`) whenever a bank update or pending promotion modifies a split
+    // parent's amount or posted date, preserving each child's category, notes, tags, and splits.
+    let rebalance_split_children = |conn: &Connection,
+                                    parent_id: &str,
+                                    new_parent_amount: i64,
+                                    new_posted_date: &str,
+                                    updated_at: &str|
+     -> Result<(), ConnectorError> {
+        let children: Vec<(String, i64)> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, amount_cents FROM transactions
+                 WHERE parent_transaction_id = ?1
+                 ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map([parent_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        if children.is_empty() {
+            return Ok(());
+        }
+        let old_sum: i128 = children.iter().map(|(_, amt)| *amt as i128).sum();
+        let target: i128 = new_parent_amount as i128;
+        if old_sum == target {
+            for (cid, _) in &children {
+                conn.prepare_cached(
+                    "UPDATE transactions SET posted_date = ?1, updated_at = ?2 WHERE id = ?3",
+                )?
+                .execute(rusqlite::params![new_posted_date, updated_at, cid])?;
+            }
+            return Ok(());
+        }
+        let n = children.len();
+        let mut allocated: i128 = 0;
+        for (idx, (cid, old_amt)) in children.iter().enumerate() {
+            let new_amt = if idx + 1 == n {
+                (target - allocated) as i64
+            } else if old_sum != 0 {
+                let scaled = ((*old_amt as i128) * target) / old_sum;
+                allocated += scaled;
+                scaled as i64
+            } else {
+                allocated += *old_amt as i128;
+                *old_amt
+            };
+            conn.prepare_cached(
+                "UPDATE transactions
+                 SET amount_cents = ?1, posted_date = ?2, updated_at = ?3
+                 WHERE id = ?4",
+            )?
+            .execute(rusqlite::params![new_amt, new_posted_date, updated_at, cid])?;
+        }
+        Ok(())
+    };
+
+    for (decision_idx, decision) in plan.decisions.iter().enumerate() {
         match &decision.action {
             ReconcileAction::Insert { fingerprint } => {
                 let id = format!("tx-{}", Uuid::new_v4());
@@ -1138,6 +1199,7 @@ pub fn apply_reconciliation_to_db(
                         now,
                     ],
                 )?;
+                summary.inserted_ids.push((decision_idx, id));
             }
             ReconcileAction::UpdateInPlace {
                 existing_id,
@@ -1176,6 +1238,13 @@ pub fn apply_reconciliation_to_db(
                         existing_id,
                         decision.incoming.external_id,
                     ],
+                )?;
+                rebalance_split_children(
+                    conn,
+                    existing_id,
+                    decision.incoming.amount_cents,
+                    &decision.incoming.posted_date,
+                    &now,
                 )?;
                 if decision
                     .incoming
@@ -1221,6 +1290,13 @@ pub fn apply_reconciliation_to_db(
                         now,
                         existing_id,
                     ],
+                )?;
+                rebalance_split_children(
+                    conn,
+                    existing_id,
+                    decision.incoming.amount_cents,
+                    &decision.incoming.posted_date,
+                    &now,
                 )?;
                 // H87: Invalidate any manual `create` op on this row once a provider ID is bound
                 // via pending promotion so Undo can never delete a now-bank-backed transaction.
@@ -1308,7 +1384,6 @@ pub fn apply_reconciliation_to_db(
         }
     }
 
-    let mut summary = plan.summary;
     for rem_ext_id in removed_external_ids {
         let historical = conn
             .query_row(

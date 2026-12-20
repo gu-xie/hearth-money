@@ -24,9 +24,10 @@ import type {
 
 export class ExistingPrimaryVaultError extends Error {
   readonly existingDeviceName: string;
-  constructor(existingDeviceName: string) {
+  constructor(existingDeviceName: string, customMessage?: string) {
     super(
-      `A primary Privacy Vault (${existingDeviceName}) is already paired. Explicitly confirm replacement to revoke it.`,
+      customMessage ??
+        `A primary Privacy Vault (${existingDeviceName}) is already paired. Explicitly confirm replacement to revoke it.`,
     );
     this.name = "ExistingPrimaryVaultError";
     this.existingDeviceName = existingDeviceName;
@@ -149,6 +150,7 @@ export interface ControlPlaneStore {
     userId: string;
     deviceNameOverride?: string;
     replacePrimary?: boolean;
+    expectedPrimaryVaultId?: string;
     nowIso: string;
   }): Promise<VaultRecord | null>;
   pollAndConsumePairingCode(params: {
@@ -885,6 +887,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     userId: string;
     deviceNameOverride?: string;
     replacePrimary?: boolean;
+    expectedPrimaryVaultId?: string;
     nowIso: string;
   }): Promise<VaultRecord | null> {
     await this.db.query("BEGIN");
@@ -923,10 +926,28 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
          FOR UPDATE`,
         [params.householdId],
       );
-      if (existingPrimaryRes.rows.length > 0 && !params.replacePrimary) {
+      if (existingPrimaryRes.rows.length > 0) {
+        const existingId = String(existingPrimaryRes.rows[0].id);
         const existingName = String(existingPrimaryRes.rows[0].device_name ?? "Primary Vault");
+        if (!params.replacePrimary) {
+          await this.db.query("ROLLBACK");
+          throw new ExistingPrimaryVaultError(existingName);
+        }
+        // H107: Replacement MUST match the exact primary vault ID reviewed by the administrator
+        // so concurrent replacement tabs can never silently revoke a newly paired vault.
+        if (!params.expectedPrimaryVaultId || params.expectedPrimaryVaultId !== existingId) {
+          await this.db.query("ROLLBACK");
+          throw new ExistingPrimaryVaultError(
+            existingName,
+            `The active primary Privacy Vault changed (${existingName}) before confirmation. Refresh and confirm replacement again.`,
+          );
+        }
+      } else if (params.expectedPrimaryVaultId) {
         await this.db.query("ROLLBACK");
-        throw new ExistingPrimaryVaultError(existingName);
+        throw new ExistingPrimaryVaultError(
+          "",
+          "The previously paired Privacy Vault is no longer active. Refresh and confirm pairing again.",
+        );
       }
 
       // Revoke any previous active primary vault for this household.
@@ -1693,6 +1714,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
     userId: string;
     deviceNameOverride?: string;
     replacePrimary?: boolean;
+    expectedPrimaryVaultId?: string;
     nowIso: string;
   }): Promise<VaultRecord | null> {
     const hh = this.households.get(params.householdId);
@@ -1708,12 +1730,28 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
       }
     }
     if (!target) return null;
+    let activePrimary: (VaultRecord & { token_hash: string }) | null = null;
     for (const v of this.vaults.values()) {
       if (v.household_id === params.householdId && v.is_primary && !v.revoked_at) {
-        if (!params.replacePrimary) {
-          throw new ExistingPrimaryVaultError(v.device_name);
-        }
+        activePrimary = v;
+        break;
       }
+    }
+    if (activePrimary) {
+      if (!params.replacePrimary) {
+        throw new ExistingPrimaryVaultError(activePrimary.device_name);
+      }
+      if (!params.expectedPrimaryVaultId || params.expectedPrimaryVaultId !== activePrimary.id) {
+        throw new ExistingPrimaryVaultError(
+          activePrimary.device_name,
+          `The active primary Privacy Vault changed (${activePrimary.device_name}) before confirmation. Refresh and confirm replacement again.`,
+        );
+      }
+    } else if (params.expectedPrimaryVaultId) {
+      throw new ExistingPrimaryVaultError(
+        "",
+        "The previously paired Privacy Vault is no longer active. Refresh and confirm pairing again.",
+      );
     }
     const now = new Date().toISOString();
     for (const v of this.vaults.values()) {

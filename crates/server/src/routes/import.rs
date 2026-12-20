@@ -57,6 +57,10 @@ fn default_monarch() -> WireImportFormat {
     WireImportFormat::MonarchCsv
 }
 
+fn default_usd() -> String {
+    "USD".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportPreviewRow {
     pub row_index: usize,
@@ -64,7 +68,14 @@ pub struct ImportPreviewRow {
     pub merchant_name: String,
     pub category_name: String,
     pub account_name: String,
+    /// Resolved target account ID captured at preview time so commit rejects renamed/swapped
+    /// accounts instead of redirecting rows across Private/Shared boundaries (H102).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     pub amount_cents: i64,
+    /// Transaction currency preserved from the parsed statement (H103).
+    #[serde(default = "default_usd")]
+    pub currency: String,
     pub tags: Vec<String>,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -125,7 +136,9 @@ async fn preview_import(
                     merchant_name: row.merchant_name,
                     category_name: row.category_name,
                     account_name: row.account_name,
+                    account_id: None,
                     amount_cents: row.amount_cents,
+                    currency: "USD".to_string(),
                     tags: row.tags,
                     status: match row.status {
                         "new" | "review" | "excluded" => row.status,
@@ -169,23 +182,33 @@ async fn preview_import(
         .map(|c| c.name.to_ascii_lowercase())
         .collect();
 
-    // Map account name (lowercased) -> account_id for visible accounts.
+    // Map account name (lowercased) -> account_id for visible accounts, detecting ambiguity (H102).
     let mut acct_stmt = conn.prepare(
         "SELECT id, lower(name) FROM accounts
          WHERE visibility = 'shared' OR owner_user_id = ?1",
     )?;
-    let acct_map: HashMap<String, String> = acct_stmt
-        .query_map([&user.id], |r| {
-            Ok((r.get::<_, String>(1)?, r.get::<_, String>(0)?))
-        })?
-        .collect::<Result<HashMap<_, _>, _>>()?;
+    let mut acct_map: HashMap<String, String> = HashMap::new();
+    let mut ambiguous_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for pair in acct_stmt.query_map([&user.id], |r| {
+        Ok((r.get::<_, String>(1)?, r.get::<_, String>(0)?))
+    })? {
+        let (lname, id) = pair?;
+        match acct_map.entry(lname) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                ambiguous_names.insert(e.key().clone());
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(id);
+            }
+        }
+    }
 
-    // H100: Group incoming transactions by resolved account_id and plan reconciliation ONCE per
-    // account with 1-to-1 assignments so duplicate multiplicity in preview matches commit_import.
+    // H100/H102/H103: Group incoming transactions by resolved account_id and plan reconciliation
+    // ONCE per account with 1-to-1 assignments, binding resolved `account_id` and `currency`.
     let rec_cfg = ReconcileConfig::default();
 
     let mut missing_cats_set: BTreeSet<String> = BTreeSet::new();
-    let mut row_meta: Vec<(String, String)> = Vec::with_capacity(parsed_txs.len());
+    let mut row_meta: Vec<(String, String, Option<String>)> = Vec::with_capacity(parsed_txs.len());
     let mut grouped_by_acct: HashMap<String, Vec<(usize, ConnectorTransaction)>> = HashMap::new();
 
     for (idx, tx) in parsed_txs.iter().enumerate() {
@@ -194,6 +217,12 @@ async fn preview_import(
         } else {
             tx.account_external_id.clone()
         };
+        let acct_lower = acct_name.trim().to_ascii_lowercase();
+        if ambiguous_names.contains(&acct_lower) {
+            return Err(ApiError::conflict(format!(
+                "Multiple visible accounts are named '{acct_name}'. Rename one before importing."
+            )));
+        }
         let cat_name = tx
             .category_hint
             .clone()
@@ -204,7 +233,8 @@ async fn preview_import(
         {
             missing_cats_set.insert(cat_name.clone());
         }
-        if let Some(acct_id) = acct_map.get(&acct_name.to_ascii_lowercase()) {
+        let resolved_acct_id = acct_map.get(&acct_lower).cloned();
+        if let Some(ref acct_id) = resolved_acct_id {
             let mut preview_tx = tx.clone();
             preview_tx.external_id = None;
             grouped_by_acct
@@ -212,7 +242,7 @@ async fn preview_import(
                 .or_default()
                 .push((idx, preview_tx));
         }
-        row_meta.push((acct_name, cat_name));
+        row_meta.push((acct_name, cat_name, resolved_acct_id));
     }
 
     let mut row_status: Vec<(String, Option<String>)> =
@@ -244,7 +274,7 @@ async fn preview_import(
     let mut new_rows = 0usize;
     let mut duplicate_rows = 0usize;
 
-    for (idx, ((tx, (acct_name, cat_name)), (status, reason))) in parsed_txs
+    for (idx, ((tx, (acct_name, cat_name, resolved_acct_id)), (status, reason))) in parsed_txs
         .iter()
         .zip(row_meta)
         .zip(row_status)
@@ -256,13 +286,21 @@ async fn preview_import(
             new_rows += 1;
         }
 
+        let currency = if tx.currency.trim().is_empty() {
+            "USD".to_string()
+        } else {
+            tx.currency.trim().to_ascii_uppercase()
+        };
+
         rows.push(ImportPreviewRow {
             row_index: idx,
             posted_date: tx.posted_date.clone(),
             merchant_name: tx.merchant_name.clone(),
             category_name: cat_name,
             account_name: acct_name,
+            account_id: resolved_acct_id,
             amount_cents: tx.amount_cents,
+            currency,
             tags: tx.tags.clone(),
             status,
             reason,
@@ -297,6 +335,64 @@ async fn commit_import(
     let conn = db.conn();
     let now = Utc::now().to_rfc3339();
 
+    // 0. H102: Validate every row's resolved account binding BEFORE writing any categories,
+    // accounts, or transactions so renamed/swapped Private->Shared accounts fail closed (409).
+    let mut validated_targets: Vec<Option<String>> = Vec::with_capacity(preview.rows.len());
+    for row in &preview.rows {
+        let acct_name = if row.account_name.trim().is_empty() {
+            "Imported Account".to_string()
+        } else {
+            row.account_name.trim().to_string()
+        };
+        let acct_lower = acct_name.to_ascii_lowercase();
+        let matching_ids: Vec<String> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id FROM accounts
+                 WHERE lower(name) = ?1 AND (visibility = 'shared' OR owner_user_id = ?2)",
+            )?;
+            let ids = stmt
+                .query_map(rusqlite::params![&acct_lower, &user.id], |r| r.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            ids
+        };
+        if matching_ids.len() > 1 {
+            return Err(ApiError::conflict(format!(
+                "Multiple visible accounts are named '{acct_name}'. Rename one and preview again."
+            )));
+        }
+        if let Some(ref expected_id) = row.account_id {
+            let live_acct: Option<(String, String, String)> = conn
+                .query_row(
+                    "SELECT lower(name), visibility, owner_user_id FROM accounts WHERE id = ?1",
+                    [expected_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((live_lower, vis, owner)) = live_acct else {
+                return Err(ApiError::conflict(
+                    "Import preview is stale because a target account was removed. Preview again before committing.",
+                ));
+            };
+            if vis == "private" && owner != user.id {
+                return Err(ApiError::forbidden(
+                    "Import preview targets an account that is no longer accessible.",
+                ));
+            }
+            if live_lower != acct_lower || matching_ids.first() != Some(expected_id) {
+                return Err(ApiError::conflict(
+                    "Import preview is stale because a target account was renamed or reassigned. Preview again before committing.",
+                ));
+            }
+            validated_targets.push(Some(expected_id.clone()));
+        } else if !matching_ids.is_empty() {
+            return Err(ApiError::conflict(
+                "Import preview is stale because an account with this name now exists. Preview again before committing.",
+            ));
+        } else {
+            validated_targets.push(None);
+        }
+    }
+
     // 1. Create missing categories.
     let mut created_categories = Vec::new();
     let mut cat_id_by_lower: HashMap<String, String> = load_all_categories(conn)?
@@ -322,56 +418,58 @@ async fn commit_import(
         }
     }
 
-    // 2. Group rows by account_name and resolve/create local accounts.
+    // 2. Group rows by validated account_id (creating new accounts once per lowercased name).
     // H100: Keep duplicate rows belonging to existing accounts in the per-account reconciliation
-    // batch so 1-to-1 duplicate multiplicity matches preview (e.g., 2 identical OFX rows against
-    // 1 existing purchase consume the 1 existing row and still insert the 2nd purchase).
+    // batch so 1-to-1 duplicate multiplicity matches preview.
     let mut by_acct_id: HashMap<String, Vec<(ConnectorTransaction, Option<String>, bool)>> =
         HashMap::new();
+    let mut created_acct_by_lower: HashMap<String, String> = HashMap::new();
     let mut skipped_duplicates = 0usize;
 
-    for row in &preview.rows {
+    for (row, target_id_opt) in preview.rows.iter().zip(validated_targets) {
         let is_preview_dup = row.status == "duplicate";
         let acct_name = if row.account_name.trim().is_empty() {
             "Imported Account".to_string()
         } else {
             row.account_name.trim().to_string()
         };
+        let currency = if row.currency.trim().is_empty() {
+            "USD".to_string()
+        } else {
+            row.currency.trim().to_ascii_uppercase()
+        };
 
-        let existing_acct_id: Option<String> = conn
-            .query_row(
-                "SELECT id FROM accounts
-                 WHERE lower(name) = lower(?1) AND (visibility = 'shared' OR owner_user_id = ?2)
-                 LIMIT 1",
-                rusqlite::params![&acct_name, &user.id],
-                |r| r.get(0),
-            )
-            .optional()?;
-
-        let acct_id = if let Some(id) = existing_acct_id {
+        let acct_id = if let Some(id) = target_id_opt {
             id
         } else if is_preview_dup {
             skipped_duplicates += 1;
             continue;
         } else {
-            let id = format!("acct-{}", Uuid::new_v4());
-            conn.execute(
-                "INSERT INTO accounts (
-                    id, connection_id, owner_user_id, visibility, external_id, name, mask,
-                    institution_name, account_type, account_subtype, currency,
-                    current_balance_cents, available_balance_cents, is_manual, is_hidden,
-                    created_at, updated_at
-                 ) VALUES (?1, NULL, ?2, ?3, NULL, ?4, NULL, 'Imported', ?5, NULL, 'USD', 0, NULL, 1, 0, ?6, ?6)",
-                rusqlite::params![
-                    id,
-                    user.id,
-                    AccountVisibility::Shared.as_str(),
-                    acct_name,
-                    AccountType::Checking.as_str(),
-                    now,
-                ],
-            )?;
-            id
+            let acct_lower = acct_name.to_ascii_lowercase();
+            if let Some(id) = created_acct_by_lower.get(&acct_lower) {
+                id.clone()
+            } else {
+                let id = format!("acct-{}", Uuid::new_v4());
+                conn.execute(
+                    "INSERT INTO accounts (
+                        id, connection_id, owner_user_id, visibility, external_id, name, mask,
+                        institution_name, account_type, account_subtype, currency,
+                        current_balance_cents, available_balance_cents, is_manual, is_hidden,
+                        created_at, updated_at
+                     ) VALUES (?1, NULL, ?2, ?3, NULL, ?4, NULL, 'Imported', ?5, NULL, ?6, 0, NULL, 1, 0, ?7, ?7)",
+                    rusqlite::params![
+                        id,
+                        user.id,
+                        AccountVisibility::Shared.as_str(),
+                        acct_name,
+                        AccountType::Checking.as_str(),
+                        currency,
+                        now,
+                    ],
+                )?;
+                created_acct_by_lower.insert(acct_lower, id.clone());
+                id
+            }
         };
 
         let cat_id = cat_id_by_lower
@@ -384,7 +482,7 @@ async fn commit_import(
             posted_date: row.posted_date.clone(),
             authorized_date: None,
             amount_cents: row.amount_cents,
-            currency: "USD".to_string(),
+            currency,
             raw_name: row.merchant_name.clone(),
             merchant_name: row.merchant_name.clone(),
             is_pending: false,
@@ -408,17 +506,15 @@ async fn commit_import(
         imported_count += summary.inserted + summary.promoted_pending;
         skipped_duplicates += summary.skipped_duplicates;
 
-        // Apply category hints to newly inserted rows.
-        for (tx, cat_opt, is_preview_dup) in &items {
-            if *is_preview_dup {
-                continue;
-            }
-            if let Some(cid) = cat_opt {
+        // M54: Apply category hints strictly to the exact newly inserted transaction IDs
+        // so existing uncategorized duplicate rows are never modified.
+        for (incoming_idx, inserted_tx_id) in &summary.inserted_ids {
+            if let Some((_, Some(cid), false)) = items.get(*incoming_idx) {
                 let _ = conn.execute(
                     "UPDATE transactions
                      SET category_id = COALESCE(category_id, ?1)
-                     WHERE account_id = ?2 AND posted_date = ?3 AND amount_cents = ?4 AND merchant_name = ?5",
-                    rusqlite::params![cid, acct_id, tx.posted_date, tx.amount_cents, tx.merchant_name],
+                     WHERE id = ?2",
+                    rusqlite::params![cid, inserted_tx_id],
                 );
             }
         }

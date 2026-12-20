@@ -1206,15 +1206,32 @@ fn normalize_institution_key(raw: &str) -> String {
         | "imported"
         | "qif import"
         | "manual" => return String::new(),
-        "us bank" | "u s bank" | "usbank" | "us bank na" | "u s bank na" => {
+        "us bank" | "u s bank" | "usbank" | "us bank na" | "u s bank na" | "usbank com" => {
             return "usbank".to_string();
         }
-        "bank of america" | "bankofamerica" | "bofa" => {
+        "bank of america" | "bankofamerica" | "bofa" | "bankofamerica com" => {
             return "bofa".to_string();
         }
         _ => {}
     }
-    let tokens: Vec<&str> = all_tokens
+    // H101/H105: Strip leading `www` and trailing DNS TLDs so domain-based fallbacks
+    // (`bankofamerica.com`, `chase.com`, `wellsfargo.com`) normalize identically to bank names,
+    // while keeping distinguishing institutional words (`national`, `financial`, `credit`,
+    // `union`, `services`, `group`) intact so distinct banks like `First National Bank` and
+    // `First Financial Bank` never collapse to the same key.
+    let mut domain_trimmed: &[&str] = &all_tokens;
+    if domain_trimmed.len() > 1 && domain_trimmed[0] == "www" {
+        domain_trimmed = &domain_trimmed[1..];
+    }
+    if domain_trimmed.len() > 1
+        && matches!(
+            *domain_trimmed.last().unwrap_or(&""),
+            "com" | "org" | "net" | "io" | "co" | "edu" | "gov" | "cu"
+        )
+    {
+        domain_trimmed = &domain_trimmed[..domain_trimmed.len() - 1];
+    }
+    let tokens: Vec<&str> = domain_trimmed
         .iter()
         .copied()
         .filter(|t| {
@@ -1229,15 +1246,9 @@ fn normalize_institution_key(raw: &str) -> String {
                     | "corp"
                     | "co"
                     | "ltd"
-                    | "credit"
-                    | "union"
                     | "fcu"
                     | "fsb"
-                    | "national"
                     | "association"
-                    | "financial"
-                    | "services"
-                    | "group"
                     | "usa"
                     | "us"
                     | "the"
@@ -1246,19 +1257,65 @@ fn normalize_institution_key(raw: &str) -> String {
         })
         .collect();
     let joined = if tokens.is_empty() {
-        all_joined
+        domain_trimmed.join(" ")
     } else {
         tokens.join(" ")
     };
     match joined.as_str() {
         "jpmorgan chase" | "jp morgan chase" | "jpmorgan" | "jp morgan" => "chase".to_string(),
-        "american express" => "amex".to_string(),
+        "american express" | "americanexpress" => "amex".to_string(),
         "bankofamerica" | "bofa" | "america" => "bofa".to_string(),
-        "capital one" => "capitalone".to_string(),
-        "wells fargo" => "wellsfargo".to_string(),
+        "capital one" | "capitalone" => "capitalone".to_string(),
+        "wells fargo" | "wellsfargo" => "wellsfargo".to_string(),
         "citibank" | "citigroup" => "citi".to_string(),
+        "usbank" => "usbank".to_string(),
         _ => joined,
     }
+}
+
+fn is_generic_institution_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "first"
+            | "second"
+            | "third"
+            | "fifth"
+            | "national"
+            | "federal"
+            | "financial"
+            | "credit"
+            | "union"
+            | "united"
+            | "citizens"
+            | "community"
+            | "american"
+            | "central"
+            | "state"
+            | "city"
+            | "metro"
+            | "pacific"
+            | "western"
+            | "eastern"
+            | "northern"
+            | "southern"
+            | "trust"
+            | "savings"
+            | "mutual"
+            | "commerce"
+            | "commercial"
+            | "services"
+            | "group"
+            | "regional"
+            | "local"
+            | "home"
+            | "peoples"
+            | "farmers"
+            | "merchants"
+            | "heritage"
+            | "liberty"
+            | "premier"
+            | "valley"
+    )
 }
 
 fn institutions_match(a: &str, b: &str) -> bool {
@@ -1270,16 +1327,20 @@ fn institutions_match(a: &str, b: &str) -> bool {
     if na == nb {
         return true;
     }
-    if (na.chars().count() >= 4 && nb.contains(&na))
-        || (nb.chars().count() >= 4 && na.contains(&nb))
-    {
-        return true;
-    }
     let set_a: HashSet<&str> = na.split_whitespace().collect();
     let set_b: HashSet<&str> = nb.split_whitespace().collect();
-    let inter = set_a.intersection(&set_b).count();
-    let union = set_a.union(&set_b).count();
-    union > 0 && (inter as f64 / union as f64) >= 0.5
+    if set_a.is_empty() || set_b.is_empty() {
+        return false;
+    }
+    // H105: Require whole-token containment (never raw substring like `ally` in `valley`),
+    // and require at least one non-generic distinguishing brand token in the matched subset
+    // so `First Bank` / `First National Bank` / `First Financial Bank` never falsely collide.
+    let (smaller, larger) = if set_a.len() <= set_b.len() {
+        (&set_a, &set_b)
+    } else {
+        (&set_b, &set_a)
+    };
+    smaller.is_subset(larger) && smaller.iter().any(|t| !is_generic_institution_token(t))
 }
 
 /// Conservative institution compatibility strictly for same-connection privacy evidence
@@ -1554,15 +1615,14 @@ fn find_cross_connection_duplicate(
             continue;
         }
         let inst_matches = institutions_match(&cand.institution_name, &acct.institution_name);
-        // H82/H90/H94: Separate cross-connection automatic linking (which ALWAYS requires
-        // affirmative `inst_matches`) from conservative same-owner privacy preservation
-        // (which also checks detached or same-connection private accounts when either side
-        // lacks a non-placeholder institution identity).
-        let privacy_inst_ok = is_own_private
-            && same_connection_privacy_inst_matches(&cand.institution_name, &acct.institution_name);
-        if !inst_matches && !privacy_inst_ok {
+        // H82/H90/H94/H101: Automatic cross-connection linking strictly requires `inst_matches`,
+        // while same-owner private accounts are ALWAYS evaluated for strong transaction overlap
+        // even if the provider switched institution names/domains or rebranded the bank.
+        if !inst_matches && !is_own_private {
             continue;
         }
+        let privacy_inst_ok = is_own_private
+            && same_connection_privacy_inst_matches(&cand.institution_name, &acct.institution_name);
 
         let (cand_mask, cand_provider_label) = candidate_provider_identity(&cand);
         // Contradictory 4-digit masks NEVER auto-link or supply privacy evidence.
@@ -1586,17 +1646,20 @@ fn find_cross_connection_duplicate(
             0
         };
 
-        // H51/H55/H90/H94: Conservative same-owner privacy evidence is evaluated independently
-        // of strict automatic-linking eligibility (including detached/reconnected private accounts
-        // with missing/placeholder institution metadata).
+        // H51/H55/H90/H94/H101: Conservative same-owner privacy evidence is evaluated
+        // independently of strict automatic-linking eligibility; >= 2 overlapping historical
+        // transactions ALWAYS preserve same-owner privacy regardless of institution label changes.
         let private_evidence = if !is_own_private {
             false
+        } else if tx_overlap >= 2 {
+            true
         } else if same_conn || inst_matches {
-            mask_matches || privacy_name_matches || tx_overlap >= 2
-        } else {
-            tx_overlap >= 2
-                || (mask_matches && privacy_name_matches)
+            mask_matches || privacy_name_matches
+        } else if privacy_inst_ok {
+            (mask_matches && privacy_name_matches)
                 || (cand.connection_id.is_none() && (mask_matches || privacy_name_matches))
+        } else {
+            false
         };
         if private_evidence {
             any_matched_private = true;

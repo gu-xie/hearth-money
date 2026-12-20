@@ -144,12 +144,18 @@ export function createVaultsRouter(releaseFetch?: ReleaseFetch) {
       );
     }
 
-    let body: { code?: unknown; device_name?: unknown; replace_primary?: unknown };
+    let body: {
+      code?: unknown;
+      device_name?: unknown;
+      replace_primary?: unknown;
+      expected_primary_vault_id?: unknown;
+    };
     try {
       body = (await c.req.json()) as {
         code?: unknown;
         device_name?: unknown;
         replace_primary?: unknown;
+        expected_primary_vault_id?: unknown;
       };
     } catch {
       return c.json({ error: "invalid JSON body" }, 400);
@@ -164,6 +170,10 @@ export function createVaultsRouter(releaseFetch?: ReleaseFetch) {
         ? body.device_name.trim().slice(0, 80)
         : undefined;
     const replacePrimary = body.replace_primary === true;
+    const expectedPrimaryVaultId =
+      typeof body.expected_primary_vault_id === "string" && body.expected_primary_vault_id.trim()
+        ? body.expected_primary_vault_id.trim()
+        : undefined;
 
     const codeHash = await sha256Hex(normalized);
     let vault;
@@ -174,6 +184,7 @@ export function createVaultsRouter(releaseFetch?: ReleaseFetch) {
         userId: session.user.id,
         deviceNameOverride,
         replacePrimary,
+        expectedPrimaryVaultId,
         nowIso: new Date().toISOString(),
       });
     } catch (err) {
