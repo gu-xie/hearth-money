@@ -19,7 +19,7 @@ use hearth_insights::{InsightsProvider, MockInsightsProvider, OpenAiCompatibleIn
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::broadcast;
 use zeroize::Zeroizing;
@@ -97,6 +97,10 @@ pub struct AppStateInner {
     pub cloud_relay: Option<CloudRelayConfig>,
     /// Cached flag indicating whether shared BYO Plaid credentials are saved in SQLCipher.
     pub plaid_byo_configured: AtomicBool,
+    /// Monotonic generation bumped inside the DB lock on every vault reset so in-flight
+    /// async credential workflows (SimpleFIN claim / Plaid exchange) can never commit stale
+    /// connections or secrets after a reset.
+    pub vault_generation: AtomicU64,
     /// Shared concurrency budget across all `/import/monarch/decisions` calls.
     pub decision_semaphore: Arc<tokio::sync::Semaphore>,
     /// Small bounded cache of immutable parsed Monarch CSV sources keyed by `(user_id, source_token)`.
@@ -229,6 +233,7 @@ impl AppState {
             tunnel_auth_secret,
             cloud_relay,
             plaid_byo_configured: AtomicBool::new(plaid_byo_configured),
+            vault_generation: AtomicU64::new(0),
             decision_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
             monarch_source_cache: Mutex::new(VecDeque::with_capacity(4)),
         })))
@@ -336,6 +341,14 @@ impl AppState {
 
     pub fn set_plaid_byo_configured(&self, configured: bool) {
         self.plaid_byo_configured.store(configured, Ordering::Relaxed);
+    }
+
+    pub fn vault_generation(&self) -> u64 {
+        self.vault_generation.load(Ordering::Acquire)
+    }
+
+    pub fn bump_vault_generation(&self) -> u64 {
+        self.vault_generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub fn emit_event(&self, event: impl Into<String>, data: serde_json::Value) {

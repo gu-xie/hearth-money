@@ -2296,10 +2296,15 @@ export const SettingsPage: React.FC = () => {
       </div>
       )}
 
-      {/* Danger Zone: Reset Vault (Admin only, both SaaS Privacy Vault & Self-Hosted) */}
+      {/* Danger Zone: Reset Vault (Admin only, SaaS Privacy Vault, Cloud Vault & Self-Hosted) */}
       {effectiveTab === "data" && isAdmin && (
         <ResetVaultCard
-          disabled={edition === "saas" && !demoMode && !vaultOverview?.connected}
+          disabled={
+            edition === "saas" &&
+            !demoMode &&
+            cloudHousehold?.storage_mode !== "cloud_vault" &&
+            !vaultOverview?.connected
+          }
           disabledReason="Connect your Privacy Vault before resetting its data."
         />
       )}

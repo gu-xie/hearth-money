@@ -658,6 +658,8 @@ export interface DuplicateAccountSuggestion {
   mask: string | null;
   match_reason: string;
   overlapping_transactions: number;
+  merge_revision: string;
+  blockers: string[];
 }
 
 export interface MergeDuplicateAccountResult {

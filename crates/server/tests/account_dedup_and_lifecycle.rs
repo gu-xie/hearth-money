@@ -590,8 +590,16 @@ async fn connection_purge_vs_disconnect_promotion_and_hidden_account_filtering()
     assert_eq!(st, StatusCode::OK);
     assert_eq!(exported["transactions"].as_array().unwrap().len(), 2);
 
-    // 3. Disconnect & Purge Sam's feed -> requires preview_revision, deletes Ally account + tx, keeps Alex's joint account!
-    let rev_b = preview_b["preview_revision"].as_str().unwrap().to_string();
+    // 3. Refresh purge preview (since hiding Ally updated its row) and Disconnect & Purge Sam's feed!
+    let (_, _, preview_b_fresh) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/connections/{conn_b_id}/purge-preview"),
+        Some(&cookie_b),
+        None,
+    )
+    .await;
+    let rev_b = preview_b_fresh["preview_revision"].as_str().unwrap().to_string();
     let (st, _, del_b) = send_json(
         &app,
         Method::DELETE,
@@ -1643,22 +1651,37 @@ async fn astra_r2_private_links_promoted_purge_revision_cursor_race_competing_cl
     };
     let (st, _, dupes) = send_json(&app, Method::GET, "/api/v1/accounts/duplicates", Some(&cookie_admin), None).await;
     assert_eq!(st, StatusCode::OK, "{dupes}");
-    assert!(
-        dupes.as_array().unwrap().iter().any(|d| d["primary_account_id"] == dup_prim_id && d["duplicate_account_id"] == dup_sec_id),
-        "existing pre-upgrade duplicates must be detected: {dupes}"
-    );
+    let matched_sug = dupes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["primary_account_id"] == dup_prim_id && d["duplicate_account_id"] == dup_sec_id)
+        .expect("existing pre-upgrade duplicates must be detected");
+    let merge_rev = matched_sug["merge_revision"].as_str().unwrap().to_string();
+    assert!(matched_sug["blockers"].as_array().unwrap().is_empty());
+
+    // Subscribe to SSE to confirm M18 (no private/entity IDs broadcast on merge)
+    let mut sse_rx = state.events_tx.subscribe();
     let (st, _, merge_res) = send_json(
         &app,
         Method::POST,
         "/api/v1/accounts/merge-duplicate",
         Some(&cookie_admin),
-        Some(json!({ "primary_account_id": dup_prim_id, "duplicate_account_id": dup_sec_id })),
+        Some(json!({
+            "primary_account_id": dup_prim_id,
+            "duplicate_account_id": dup_sec_id,
+            "merge_revision": merge_rev
+        })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{merge_res}");
     assert_eq!(merge_res["merged"], true);
     assert_eq!(merge_res["moved_transactions"], 1);
     assert_eq!(merge_res["deduplicated_transactions"], 1);
+    let ev = sse_rx.try_recv().expect("expected accounts_updated SSE event");
+    assert_eq!(ev.event, "accounts_updated");
+    assert!(!ev.data.to_string().contains(&dup_prim_id));
+    assert!(!ev.data.to_string().contains(&dup_sec_id));
     {
         let db = state.lock_db().unwrap();
         let preserved_note: String = db
@@ -1681,6 +1704,472 @@ async fn astra_r2_private_links_promoted_purge_revision_cursor_race_competing_cl
             .unwrap();
         assert_eq!(link_action, "linked");
     }
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn astra_r3_hidden_private_links_detached_privacy_merge_conflicts_provenance_vault_gen_and_m16() {
+    use tokio::sync::Notify;
+
+    let claim_started = Arc::new(Notify::new());
+    let claim_continue = Arc::new(Notify::new());
+    let cs = Arc::clone(&claim_started);
+    let cc = Arc::clone(&claim_continue);
+
+    let fake_app = Router::new().route(
+        "/data/{who}/accounts",
+        get({
+            move |axum::extract::Path(who): axum::extract::Path<String>| {
+                let cs = Arc::clone(&cs);
+                let cc = Arc::clone(&cc);
+                async move {
+                    let ts = 1766000000i64;
+                    match who.as_str() {
+                        "priv1" => Json(json!({
+                            "errors": [],
+                            "accounts": [{
+                                "org": { "name": "Chase Bank", "domain": "chase.com" },
+                                "id": "p1-chk",
+                                "name": "Hidden Priv Checking (...4040)",
+                                "currency": "USD",
+                                "balance": "900.00",
+                                "available-balance": "900.00",
+                                "balance-date": ts,
+                                "transactions": [{
+                                    "id": "p1-tx", "posted": ts, "amount": "-25.00",
+                                    "description": "SECRET SHOP", "payee": "Secret Shop"
+                                }]
+                            }]
+                        })),
+                        "priv2" => Json(json!({
+                            "errors": [],
+                            "accounts": [{
+                                "org": { "name": "Chase Bank", "domain": "chase.com" },
+                                "id": "p2-chk",
+                                "name": "Hidden Priv Checking (...4040)",
+                                "currency": "USD",
+                                "balance": "900.00",
+                                "available-balance": "900.00",
+                                "balance-date": ts,
+                                "transactions": [{
+                                    "id": "p2-tx", "posted": ts, "amount": "-25.00",
+                                    "description": "SECRET SHOP", "payee": "Secret Shop"
+                                }]
+                            }]
+                        })),
+                        "idx1" => Json(json!({
+                            "errors": [],
+                            "accounts": [{
+                                "org": { "name": "Fidelity", "domain": "fidelity.com" },
+                                "id": "idx-1",
+                                "name": "Freedom Index 2050",
+                                "currency": "USD",
+                                "balance": "40000.00",
+                                "available-balance": "40000.00",
+                                "balance-date": ts,
+                                "transactions": []
+                            }]
+                        })),
+                        "idx2" => Json(json!({
+                            "errors": [],
+                            "accounts": [{
+                                "org": { "name": "Fidelity", "domain": "fidelity.com" },
+                                "id": "idx-2",
+                                "name": "Freedom Index 2050",
+                                "currency": "USD",
+                                "balance": "95000.00",
+                                "available-balance": "95000.00",
+                                "balance-date": ts,
+                                "transactions": []
+                            }]
+                        })),
+                        "reset_race" => {
+                            cs.notify_one();
+                            cc.notified().await;
+                            Json(json!({ "errors": [], "accounts": [] }))
+                        }
+                        _ => Json(json!({ "errors": [], "accounts": [] })),
+                    }
+                }
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, fake_app).await;
+    });
+    let base_url = format!("http://u:p@{addr}");
+    let (state, app, cookie_admin, cookie_sam) = setup_household_with_two_users().await;
+
+    // --- H1a: Hiding a private account with a same-owner secondary link must NOT resurrect it as Shared ---
+    let (_, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections/simplefin/claim",
+        Some(&cookie_sam),
+        Some(json!({ "setup_token": format!("{base_url}/data/priv1"), "display_name": "Sam Priv 1", "sync_now": true })),
+    )
+    .await;
+    let (_, _, sam_accts) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_sam), None).await;
+    let priv_id = sam_accts[0]["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{priv_id}"),
+        Some(&cookie_sam),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (_, _, c_p2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections/simplefin/claim",
+        Some(&cookie_sam),
+        Some(json!({ "setup_token": format!("{base_url}/data/priv2"), "display_name": "Sam Priv 2", "sync_now": true })),
+    )
+    .await;
+    let conn_p2 = c_p2["connection"]["id"].as_str().unwrap().to_string();
+    assert_eq!(c_p2["sync"]["deduplicated_accounts"], 1);
+
+    // Owner hides the private account -> next sync on Sam Priv 2 must keep link & NOT create a shared account!
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{priv_id}"),
+        Some(&cookie_sam),
+        Some(json!({ "is_hidden": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, sync_p2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{conn_p2}/sync"),
+        Some(&cookie_sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sync_p2}");
+    assert_eq!(sync_p2["deduplicated_accounts"], 1, "{sync_p2}");
+    let (_, _, admin_accts) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_admin), None).await;
+    assert!(!admin_accts.to_string().contains("Hidden Priv Checking"), "{admin_accts}");
+    let (_, _, admin_txs) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_admin), None).await;
+    assert!(!admin_txs.to_string().contains("Secret Shop"), "{admin_txs}");
+
+    // --- H1b: Separating a shared link, materializing it, then making it Private must hide its detached link from Admin ---
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{priv_id}"),
+        Some(&cookie_sam),
+        Some(json!({ "is_hidden": false, "visibility": "shared" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{conn_p2}/links/separate"),
+        Some(&cookie_sam),
+        Some(json!({ "external_id": "p2-chk" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{conn_p2}/sync"),
+        Some(&cookie_sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, sam_accts2) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_sam), None).await;
+    let mat_id = sam_accts2
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["connection_id"] == conn_p2)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{mat_id}"),
+        Some(&cookie_sam),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, admin_links_after) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/connections/{conn_p2}/links"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        admin_links_after.as_array().unwrap().len(),
+        0,
+        "detached link for materialized private account must NOT leak to admin: {admin_links_after}"
+    );
+
+    // --- M14: Freedom Index 2050 must NOT auto-merge on 'x' in "Index" ---
+    let (_, _, c_i1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections/simplefin/claim",
+        Some(&cookie_admin),
+        Some(json!({ "setup_token": format!("{base_url}/data/idx1"), "display_name": "Idx 1", "sync_now": true })),
+    )
+    .await;
+    assert_eq!(c_i1["sync"]["updated_accounts"], 1);
+    let (_, _, c_i2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections/simplefin/claim",
+        Some(&cookie_sam),
+        Some(json!({ "setup_token": format!("{base_url}/data/idx2"), "display_name": "Idx 2", "sync_now": true })),
+    )
+    .await;
+    assert_eq!(c_i2["sync"]["deduplicated_accounts"], 0, "{c_i2}");
+
+    // --- M16: Same-count balance mutation changes purge preview_revision -> 409 Conflict ---
+    let conn_i1 = c_i1["connection"]["id"].as_str().unwrap().to_string();
+    let (_, _, prev_i1) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/connections/{conn_i1}/purge-preview"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    let rev_before = prev_i1["preview_revision"].as_str().unwrap().to_string();
+    {
+        let db = state.lock_db().unwrap();
+        db.conn()
+            .execute(
+                "UPDATE account_balances SET balance_cents = balance_cents + 100
+                 WHERE account_id IN (SELECT id FROM accounts WHERE connection_id = ?1)",
+                [&conn_i1],
+            )
+            .unwrap();
+    }
+    let (st, _, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/connections/{conn_i1}?purge=true&preview_revision={rev_before}"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "same-count balance value change must invalidate purge revision");
+
+    // --- H3 + H4 + H5c + H5d: Merge conflict guards (splits, notes, balances, link collision) & clean provenance/rule migration ---
+    let (uid_admin, uid_sam): (String, String) = {
+        let db = state.lock_db().unwrap();
+        let a: String = db
+            .conn()
+            .query_row("SELECT id FROM users WHERE email = 'alex@household.test'", [], |r| r.get(0))
+            .unwrap();
+        let s: String = db
+            .conn()
+            .query_row("SELECT id FROM users WHERE email = 'sam@household.test'", [], |r| r.get(0))
+            .unwrap();
+        db.conn()
+            .execute_batch(&format!(
+                "INSERT INTO connections (id, owner_user_id, connector_kind, display_name, status, config_json, created_at, updated_at)
+                 VALUES ('c-m1', '{a}', 'simplefin', 'M1', 'healthy', '{{}}', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z'),
+                        ('c-m2', '{a}', 'simplefin', 'M2', 'healthy', '{{}}', '2025-01-02T00:00:00Z', '2025-01-02T00:00:00Z'),
+                        ('c-m3', '{a}', 'simplefin', 'M3', 'healthy', '{{}}', '2025-01-03T00:00:00Z', '2025-01-03T00:00:00Z');
+                 INSERT INTO accounts (id, connection_id, owner_user_id, visibility, external_id, name, mask, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, provider_name, created_at, updated_at)
+                 VALUES ('a-m1', 'c-m1', '{a}', 'shared', 'e-m1', 'Shared Checking', '9191', 'Ally Bank', 'checking', 'USD', 50000, 0, 0, 0, 'Shared Checking', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z'),
+                        ('a-m2', 'c-m2', '{a}', 'shared', 'e-m2', 'Shared Checking', '9191', 'Ally Bank', 'checking', 'USD', 50000, 0, 0, 0, 'Shared Checking', '2025-01-02T00:00:00Z', '2025-01-02T00:00:00Z');
+                 INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, created_at, updated_at)
+                 VALUES ('t-p-ov', 'a-m1', 'fp-ov', '2025-01-10', -2000, 'USD', 'TARGET', 'Target', 'Note A', '2025-01-10T00:00:00Z', '2025-01-10T00:00:00Z'),
+                        ('t-d-ov', 'a-m2', 'fp-ov2', '2025-01-10', -2000, 'USD', 'TARGET', 'Target', 'Note B', '2025-01-10T00:00:00Z', '2025-01-10T00:00:00Z');
+                 INSERT INTO transactions (id, account_id, parent_transaction_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, created_at, updated_at)
+                 VALUES ('t-d-sp-parent', 'a-m2', NULL, 'fp-sp-p', '2025-01-15', -10000, 'USD', 'COSTCO', 'Costco', '', '2025-01-15T00:00:00Z', '2025-01-15T00:00:00Z'),
+                        ('t-d-sp-c1', 'a-m2', 't-d-sp-parent', 'fp-sp-1', '2025-01-15', -6000, 'USD', 'COSTCO', 'Costco', '', '2025-01-15T00:00:00Z', '2025-01-15T00:00:00Z'),
+                        ('t-d-sp-c2', 'a-m2', 't-d-sp-parent', 'fp-sp-2', '2025-01-15', -4000, 'USD', 'COSTCO', 'Costco', '', '2025-01-15T00:00:00Z', '2025-01-15T00:00:00Z');
+                 INSERT INTO account_balances (id, account_id, as_of_date, balance_cents, source)
+                 VALUES ('b-p-1', 'a-m1', '2025-01-10', 50000, 'manual'),
+                        ('b-d-1', 'a-m2', '2025-01-10', 51000, 'manual');
+                 INSERT INTO connection_account_links (connection_id, external_id, account_id, action, match_reason, created_at, updated_at)
+                 VALUES ('c-m3', 'e-m3-a', 'a-m1', 'linked', 'mask+name', '2025-01-03T00:00:00Z', '2025-01-03T00:00:00Z'),
+                        ('c-m3', 'e-m3-b', 'a-m2', 'linked', 'mask+name', '2025-01-03T00:00:00Z', '2025-01-03T00:00:00Z');
+                 INSERT INTO monarch_account_links (user_id, source_name, account_id, invert_balances)
+                 VALUES ('{a}', 'Monarch Shared Checking', 'a-m2', 0);
+                 INSERT INTO monarch_transaction_links (account_id, source_key, transaction_id)
+                 VALUES ('a-m2', 'src-key-costco', 't-d-sp-parent');
+                 INSERT INTO rules (id, name, priority, conditions_json, actions_json, is_enabled, created_at, updated_at)
+                 VALUES ('rule-m2', 'Account Rule', 1, '{{\"account_id\":\"a-m2\"}}', '{{}}', 1, '2025-01-02T00:00:00Z', '2025-01-02T00:00:00Z');"
+            ))
+            .unwrap();
+        (a, s)
+    };
+    let _ = (uid_admin, uid_sam);
+
+    // 1. Suggestion reports blockers (conflicting notes, conflicting balances, link collision) & merge returns 409!
+    let (_, _, dup_list) = send_json(&app, Method::GET, "/api/v1/accounts/duplicates", Some(&cookie_admin), None).await;
+    let sug = dup_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["primary_account_id"] == "a-m1" && d["duplicate_account_id"] == "a-m2")
+        .unwrap();
+    let blockers_str = sug["blockers"].to_string();
+    assert!(blockers_str.contains("Conflicting user edits"), "{sug}");
+    assert!(blockers_str.contains("Conflicting balance snapshots"), "{sug}");
+    assert!(blockers_str.contains("Another bank connection already links"), "{sug}");
+    let rev_blocked = sug["merge_revision"].as_str().unwrap().to_string();
+
+    // H4: Non-admin member cannot merge Admin's shared accounts (403)
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts/merge-duplicate",
+        Some(&cookie_sam),
+        Some(json!({ "primary_account_id": "a-m1", "duplicate_account_id": "a-m2", "merge_revision": rev_blocked })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // H3 + H5d: Admin attempting merge while conflicts exist gets 409 Conflict!
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts/merge-duplicate",
+        Some(&cookie_admin),
+        Some(json!({ "primary_account_id": "a-m1", "duplicate_account_id": "a-m2", "merge_revision": rev_blocked })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Resolve the 3 conflicts -> stale rev_blocked returns 409, fresh revision succeeds and preserves
+    // split children, Monarch provenance, and account-scoped rule!
+    {
+        let db = state.lock_db().unwrap();
+        db.conn()
+            .execute_batch(
+                "UPDATE transactions SET notes = 'Note A' WHERE id = 't-d-ov';
+                 UPDATE account_balances SET balance_cents = 50000 WHERE id = 'b-d-1';
+                 DELETE FROM connection_account_links WHERE connection_id = 'c-m3' AND external_id = 'e-m3-b';",
+            )
+            .unwrap();
+    }
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts/merge-duplicate",
+        Some(&cookie_admin),
+        Some(json!({ "primary_account_id": "a-m1", "duplicate_account_id": "a-m2", "merge_revision": rev_blocked })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "stale merge_revision must be rejected");
+
+    let (_, _, dup_list2) = send_json(&app, Method::GET, "/api/v1/accounts/duplicates", Some(&cookie_admin), None).await;
+    let sug2 = dup_list2
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["primary_account_id"] == "a-m1" && d["duplicate_account_id"] == "a-m2")
+        .unwrap();
+    assert!(sug2["blockers"].as_array().unwrap().is_empty(), "{sug2}");
+    let rev_clean = sug2["merge_revision"].as_str().unwrap().to_string();
+
+    let (st, _, merged_ok) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts/merge-duplicate",
+        Some(&cookie_admin),
+        Some(json!({ "primary_account_id": "a-m1", "duplicate_account_id": "a-m2", "merge_revision": rev_clean })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{merged_ok}");
+    {
+        let db = state.lock_db().unwrap();
+        // Split parent + BOTH split children moved intact to a-m1!
+        let split_cnt: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM transactions WHERE account_id = 'a-m1' AND (id = 't-d-sp-parent' OR parent_transaction_id = 't-d-sp-parent')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(split_cnt, 3, "split parent and both split children must move intact");
+        // Monarch provenance migrated!
+        let m_acct: String = db
+            .conn()
+            .query_row("SELECT account_id FROM monarch_account_links WHERE source_name = 'Monarch Shared Checking'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(m_acct, "a-m1");
+        let m_tx: String = db
+            .conn()
+            .query_row("SELECT account_id FROM monarch_transaction_links WHERE source_key = 'src-key-costco'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(m_tx, "a-m1");
+        // Account-scoped rule migrated!
+        let rule_cond: String = db
+            .conn()
+            .query_row("SELECT conditions_json FROM rules WHERE id = 'rule-m2'", [], |r| r.get(0))
+            .unwrap();
+        assert!(rule_cond.contains("\"a-m1\""), "{rule_cond}");
+    }
+
+    // --- H7c: In-flight SimpleFIN claim during Reset Vault returns 409 and commits ZERO connections/secrets ---
+    let app_bg = app.clone();
+    let cookie_bg = cookie_admin.clone();
+    let url_bg = format!("{base_url}/data/reset_race");
+    let claim_task = tokio::spawn(async move {
+        send_json(
+            &app_bg,
+            Method::POST,
+            "/api/v1/connections/simplefin/claim",
+            Some(&cookie_bg),
+            Some(json!({ "setup_token": url_bg, "display_name": "Race Conn", "sync_now": false })),
+        )
+        .await
+    });
+    claim_started.notified().await;
+
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/privacy/reset-vault",
+        Some(&cookie_admin),
+        Some(json!({ "confirm_phrase": "RESET VAULT", "acknowledge_permanent": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    claim_continue.notify_one();
+
+    let (st, _, claim_race_res) = claim_task.await.unwrap();
+    assert_eq!(st, StatusCode::CONFLICT, "in-flight claim across reset must be rejected: {claim_race_res}");
+    let conn_count: i64 = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT COUNT(*) FROM connections", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(conn_count, 0, "rejected in-flight claim must leave 0 connections");
+    let sec_count: i64 = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT COUNT(*) FROM secrets WHERE key LIKE 'connector.%'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sec_count, 0, "rejected in-flight claim must leave 0 connector secrets");
 
     server_handle.abort();
 }

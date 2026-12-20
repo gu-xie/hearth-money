@@ -309,6 +309,8 @@ describe("Account rename, joint-account dedup links, connection purge, and Reset
         mask: "4321",
         match_reason: "mask+name",
         overlapping_transactions: 3,
+        merge_revision: "merge-rev-1",
+        blockers: [],
       },
     ]);
     const mergeSpy = vi.spyOn(api, "mergeDuplicateAccount").mockResolvedValue({
@@ -325,6 +327,6 @@ describe("Account rename, joint-account dedup links, connection purge, and Reset
     const banner = await screen.findByTestId("duplicate-accounts-banner");
     expect(banner).toHaveTextContent(/Joint Checking \(Dup\)/);
     fireEvent.click(screen.getByRole("button", { name: /Merge & Deduplicate/i }));
-    await waitFor(() => expect(mergeSpy).toHaveBeenCalledWith("acct-1", "acct-dup-2"));
+    await waitFor(() => expect(mergeSpy).toHaveBeenCalledWith("acct-1", "acct-dup-2", "merge-rev-1"));
   });
 });

@@ -199,9 +199,11 @@ async fn reset_vault(
         }
         seed_default_categories_if_empty(&tx)?;
         tx.commit()?;
-        // Clear cached Plaid BYO flag while still holding the DB lock so it stays
-        // strictly ordered with any concurrent update_plaid_config transaction.
+        // Clear cached Plaid BYO flag and bump vault generation while still holding the
+        // DB lock so concurrent update_plaid_config / claim_simplefin / exchange_plaid_token
+        // workflows stay strictly ordered with this reset.
         state.set_plaid_byo_configured(false);
+        state.bump_vault_generation();
         (accts, txs, conns, imports)
     };
 

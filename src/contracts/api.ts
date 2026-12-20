@@ -553,14 +553,15 @@ export const api = {
   mergeDuplicateAccount: (
     primary_account_id: string,
     duplicate_account_id: string,
+    merge_revision: string,
   ): Promise<MergeDuplicateAccountResult> =>
     withFallback(
       () =>
         fetchJson<MergeDuplicateAccountResult>("/accounts/merge-duplicate", {
           method: "POST",
-          body: JSON.stringify({ primary_account_id, duplicate_account_id }),
+          body: JSON.stringify({ primary_account_id, duplicate_account_id, merge_revision }),
         }),
-      () => demoApi.mergeDuplicateAccount(primary_account_id, duplicate_account_id),
+      () => demoApi.mergeDuplicateAccount(primary_account_id, duplicate_account_id, merge_revision),
     ),
 
   getSyncSettings: (): Promise<SyncSettings> =>

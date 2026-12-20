@@ -314,6 +314,16 @@ async fn update_account(
                AND connection_id IN (SELECT id FROM connections WHERE owner_user_id != ?2)",
             rusqlite::params![&id, &existing.owner_user_id],
         )?;
+        // If this account was previously materialized from a `separate` link, mark that
+        // detached link private so admins cannot inspect its source metadata later.
+        if let (Some(ref conn_id), Some(ref ext_id)) = (&existing.connection_id, &existing.external_id) {
+            db.conn().execute(
+                "UPDATE connection_account_links
+                 SET match_reason = 'user_separated_private', updated_at = ?1
+                 WHERE connection_id = ?2 AND external_id = ?3 AND action = 'separate'",
+                rusqlite::params![&now_str, conn_id, ext_id],
+            )?;
+        }
     }
 
     if balance_changed {

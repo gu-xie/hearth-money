@@ -2531,6 +2531,7 @@ export const demoApi = {
   async mergeDuplicateAccount(
     primary_account_id: string,
     duplicate_account_id: string,
+    _merge_revision?: string,
   ): Promise<MergeDuplicateAccountResult> {
     const primary = state.accounts.find((a) => a.id === primary_account_id);
     const dup = state.accounts.find((a) => a.id === duplicate_account_id);

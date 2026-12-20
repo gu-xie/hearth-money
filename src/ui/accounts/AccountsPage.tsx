@@ -638,12 +638,13 @@ export const AccountsPage: React.FC = () => {
   };
 
   const handleMergeDuplicate = async (sug: DuplicateAccountSuggestion) => {
-    if (mergingDupId) return;
+    if (mergingDupId || (sug.blockers?.length ?? 0) > 0) return;
     setMergingDupId(sug.duplicate_account_id);
     try {
       const res = await api.mergeDuplicateAccount(
         sug.primary_account_id,
         sug.duplicate_account_id,
+        sug.merge_revision,
       );
       invalidateCache(["net-worth:", "accounts", "connections", "cash-flow:", "spend-pulse:", "transactions"]);
       triggerRefresh();
@@ -652,6 +653,7 @@ export const AccountsPage: React.FC = () => {
       );
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Could not merge duplicate accounts");
+      triggerRefresh();
     } finally {
       setMergingDupId(null);
     }
@@ -1136,43 +1138,56 @@ export const AccountsPage: React.FC = () => {
               </strong>
             </div>
             <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-              Merging preserves all user edits &amp; balances and keeps future syncs deduplicated
+              Conflict-checked merge: blocks conflicting edits, splits, or balances before changing any rows
             </span>
           </div>
-          {duplicateSuggestions.map((sug) => (
-            <div
-              key={`${sug.primary_account_id}:${sug.duplicate_account_id}`}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 12,
-                padding: "8px 10px",
-                borderRadius: 8,
-                background: "var(--surface-1)",
-                border: "1px solid var(--border-subtle)",
-                fontSize: 12,
-              }}
-            >
-              <div>
-                <strong>{sug.duplicate_account_name}</strong> → merge into{" "}
-                <strong>{sug.primary_account_name}</strong>
-                <span style={{ color: "var(--text-muted)", marginLeft: 8 }}>
-                  {sug.institution_name}
-                  {sug.mask ? ` ••••${sug.mask}` : ""} · matched by {sug.match_reason}
-                </span>
-              </div>
-              <button
-                type="button"
-                className="btn btn-primary"
-                style={{ fontSize: 12, padding: "4px 10px" }}
-                disabled={mergingDupId === sug.duplicate_account_id}
-                onClick={() => void handleMergeDuplicate(sug)}
+          {duplicateSuggestions.map((sug) => {
+            const hasBlockers = (sug.blockers?.length ?? 0) > 0;
+            return (
+              <div
+                key={`${sug.primary_account_id}:${sug.duplicate_account_id}`}
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  padding: "8px 10px",
+                  borderRadius: 8,
+                  background: "var(--surface-1)",
+                  border: "1px solid var(--border-subtle)",
+                  fontSize: 12,
+                }}
               >
-                {mergingDupId === sug.duplicate_account_id ? "Merging…" : "Merge & Deduplicate"}
-              </button>
-            </div>
-          ))}
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                  <div>
+                    <strong>{sug.duplicate_account_name}</strong> → merge into{" "}
+                    <strong>{sug.primary_account_name}</strong>
+                    <span style={{ color: "var(--text-muted)", marginLeft: 8 }}>
+                      {sug.institution_name}
+                      {sug.mask ? ` ••••${sug.mask}` : ""} · matched by {sug.match_reason}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ fontSize: 12, padding: "4px 10px" }}
+                    disabled={hasBlockers || mergingDupId === sug.duplicate_account_id}
+                    onClick={() => void handleMergeDuplicate(sug)}
+                  >
+                    {mergingDupId === sug.duplicate_account_id
+                      ? "Merging…"
+                      : hasBlockers
+                        ? "Resolve Conflicts First"
+                        : "Merge & Deduplicate"}
+                  </button>
+                </div>
+                {hasBlockers && (
+                  <div style={{ fontSize: 11, color: "var(--red)" }}>
+                    {sug.blockers.join(" ")}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
 
