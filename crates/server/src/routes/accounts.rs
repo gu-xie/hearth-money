@@ -297,6 +297,25 @@ async fn update_account(
         ],
     )?;
 
+    if visibility == AccountVisibility::Private && existing.visibility != AccountVisibility::Private {
+        // Reset sync cursors on cross-user connections whose dedup links are being invalidated,
+        // then delete those links so the other member can backfill cleanly if appropriate.
+        db.conn().execute(
+            "UPDATE connections SET cursor_json = NULL, updated_at = ?1
+             WHERE id IN (
+                 SELECT connection_id FROM connection_account_links
+                 WHERE account_id = ?2
+             ) AND owner_user_id != ?3",
+            rusqlite::params![&now_str, &id, &existing.owner_user_id],
+        )?;
+        db.conn().execute(
+            "DELETE FROM connection_account_links
+             WHERE account_id = ?1
+               AND connection_id IN (SELECT id FROM connections WHERE owner_user_id != ?2)",
+            rusqlite::params![&id, &existing.owner_user_id],
+        )?;
+    }
+
     if balance_changed {
         let today = now.format("%Y-%m-%d").to_string();
         db.conn().execute(
@@ -349,6 +368,10 @@ async fn delete_account(
         ));
     }
 
+    // Remove recurring series tied to this account inside the delete transaction
+    // so ON DELETE SET NULL cannot promote private recurring activity to household-visible.
+    db.conn()
+        .execute("DELETE FROM recurring_series WHERE account_id = ?1", [&id])?;
     db.conn().execute("DELETE FROM accounts WHERE id = ?1", [&id])?;
     Ok(Json(serde_json::json!({ "deleted": true, "id": id })))
 }

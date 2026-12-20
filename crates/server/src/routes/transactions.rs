@@ -1031,6 +1031,7 @@ async fn undo_last_operation(
             "SELECT id, entity_type, entity_id, op_kind, before_json, after_json
              FROM op_log
              WHERE user_id = ?1 AND undone_at IS NULL
+               AND op_kind NOT IN ('purge', 'reset')
              ORDER BY created_at DESC, rowid DESC
              LIMIT 1",
             [&user.id],
@@ -1111,8 +1112,19 @@ async fn undo_last_operation(
         ("transaction", "delete") => {
             if let Some(raw) = before_json {
                 let prev: Transaction = serde_json::from_str(&raw)?;
-                insert_transaction_row(conn, &prev)?;
-                format!("Restored deleted transaction {}", prev.merchant_name)
+                let acct_exists: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM accounts WHERE id = ?1)",
+                        [&prev.account_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                if acct_exists {
+                    insert_transaction_row(conn, &prev)?;
+                    format!("Restored deleted transaction {}", prev.merchant_name)
+                } else {
+                    "Skipped restore because the account was removed".to_string()
+                }
             } else {
                 "Restored deleted transaction".to_string()
             }

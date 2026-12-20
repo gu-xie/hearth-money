@@ -4,7 +4,7 @@
 
 use crate::auth::AuthUser;
 use crate::categorize::{run_categorization_pipeline, CategorizeOptions};
-use crate::db_helpers::{record_op_log, row_to_connection};
+use crate::db_helpers::row_to_connection;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
@@ -201,6 +201,8 @@ struct ConnectionPurgePreviewResponse {
     transaction_count: i64,
     balance_count: i64,
     linked_joint_account_count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    purge_blocked_reason: Option<String>,
     accounts: Vec<ConnectionPurgeAccountItem>,
 }
 
@@ -214,15 +216,23 @@ async fn connection_purge_preview(
 
     let db = state.lock_db()?;
     let conn = db.conn();
+    let has_other_private: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM accounts
+            WHERE connection_id = ?1 AND visibility = 'private' AND owner_user_id != ?2
+        )",
+        rusqlite::params![&id, &user.id],
+        |r| r.get(0),
+    )?;
     let mut acct_stmt = conn.prepare(
         "SELECT a.id, a.name,
                 (SELECT COUNT(*) FROM transactions t WHERE t.account_id = a.id) AS tx_count
          FROM accounts a
-         WHERE a.connection_id = ?1
+         WHERE a.connection_id = ?1 AND (a.visibility = 'shared' OR a.owner_user_id = ?2)
          ORDER BY a.name ASC",
     )?;
     let accounts = acct_stmt
-        .query_map([&id], |r| {
+        .query_map(rusqlite::params![&id, &user.id], |r| {
             Ok(ConnectionPurgeAccountItem {
                 id: r.get(0)?,
                 name: r.get(1)?,
@@ -236,14 +246,15 @@ async fn connection_purge_preview(
     let balance_count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM account_balances ab
          JOIN accounts a ON a.id = ab.account_id
-         WHERE a.connection_id = ?1",
-        [&id],
+         WHERE a.connection_id = ?1 AND (a.visibility = 'shared' OR a.owner_user_id = ?2)",
+        rusqlite::params![&id, &user.id],
         |r| r.get(0),
     )?;
     let linked_joint_account_count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM connection_account_links l
          JOIN accounts a ON a.id = l.account_id
          WHERE l.connection_id = ?1 AND l.action = 'linked'
+           AND a.is_hidden = 0
            AND (a.visibility = 'shared' OR a.owner_user_id = ?2)",
         rusqlite::params![&id, &user.id],
         |r| r.get(0),
@@ -256,6 +267,14 @@ async fn connection_purge_preview(
         transaction_count,
         balance_count,
         linked_joint_account_count,
+        purge_blocked_reason: if has_other_private {
+            Some(
+                "This connection includes another household member's private accounts. Disconnect without purging instead."
+                    .to_string(),
+            )
+        } else {
+            None
+        },
         accounts,
     }))
 }
@@ -344,13 +363,24 @@ async fn separate_connection_link(
 
     let now = Utc::now().to_rfc3339();
     let updated = {
-        let db = state.lock_db()?;
-        db.conn().execute(
+        let mut db = state.lock_db()?;
+        let tx = db.conn_mut().transaction()?;
+        let n = tx.execute(
             "UPDATE connection_account_links
              SET action = 'separate', account_id = NULL, match_reason = 'user_separated', updated_at = ?1
              WHERE connection_id = ?2 AND external_id = ?3",
-            rusqlite::params![now, &id, ext_id],
-        )?
+            rusqlite::params![&now, &id, ext_id],
+        )?;
+        if n > 0 {
+            // Reset sync cursor so the next sync performs a full lookback/backfill window
+            // and recovers historical transactions for the newly separated account.
+            tx.execute(
+                "UPDATE connections SET cursor_json = NULL, updated_at = ?1 WHERE id = ?2",
+                rusqlite::params![&now, &id],
+            )?;
+        }
+        tx.commit()?;
+        n
     };
     if updated == 0 {
         return Err(ApiError::not_found(format!(
@@ -377,6 +407,21 @@ async fn delete_connection(
         let mut db = state.lock_db()?;
         let tx = db.conn_mut().transaction()?;
 
+        // Never allow purging another household member's private accounts via connection purge.
+        let has_other_private: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM accounts
+                WHERE connection_id = ?1 AND visibility = 'private' AND owner_user_id != ?2
+            )",
+            rusqlite::params![&id, &user.id],
+            |r| r.get(0),
+        )?;
+        if has_other_private {
+            return Err(ApiError::forbidden(
+                "Cannot purge a connection that owns another household member's private accounts. Disconnect without purging instead.",
+            ));
+        }
+
         let purged_accounts: i64 = tx.query_row(
             "SELECT COUNT(*) FROM accounts WHERE connection_id = ?1",
             [&id],
@@ -397,6 +442,31 @@ async fn delete_connection(
             |r| r.get(0),
         )?;
 
+        let now = Utc::now().to_rfc3339();
+        // Invalidate pending undo records targeting accounts/transactions being permanently purged.
+        tx.execute(
+            "UPDATE op_log
+             SET undone_at = ?1
+             WHERE undone_at IS NULL
+               AND (
+                   (entity_type = 'account' AND entity_id IN (SELECT id FROM accounts WHERE connection_id = ?2))
+                   OR (entity_type = 'transaction' AND entity_id IN (
+                       SELECT t.id FROM transactions t
+                       JOIN accounts a ON a.id = t.account_id
+                       WHERE a.connection_id = ?2
+                   ))
+               )",
+            rusqlite::params![&now, &id],
+        )?;
+
+        // Delete recurring series tied to purged accounts so private recurring items never
+        // degrade into account_id=NULL household-visible entries.
+        tx.execute(
+            "DELETE FROM recurring_series
+             WHERE account_id IN (SELECT id FROM accounts WHERE connection_id = ?1)",
+            [&id],
+        )?;
+
         // Clear self-referencing and cross-account transfer/split pointers before cascading account deletion.
         tx.execute(
             "UPDATE transactions
@@ -415,24 +485,26 @@ async fn delete_connection(
             [&id],
         )?;
 
+        // Reset sync cursors on other connections whose deduplication links point to
+        // accounts being purged so they can backfill cleanly if re-synced later.
+        tx.execute(
+            "UPDATE connections
+             SET cursor_json = NULL, updated_at = ?1
+             WHERE id != ?2
+               AND id IN (
+                   SELECT l.connection_id
+                   FROM connection_account_links l
+                   JOIN accounts a ON a.id = l.account_id
+                   WHERE a.connection_id = ?2 AND l.action = 'linked'
+               )",
+            rusqlite::params![&now, &id],
+        )?;
+
         tx.execute("DELETE FROM accounts WHERE connection_id = ?1", [&id])?;
         tx.execute("DELETE FROM connections WHERE id = ?1", [&id])?;
-        record_op_log(
-            &tx,
-            &user.id,
-            "connection",
-            &id,
-            "purge",
-            Some(
-                serde_json::json!({
-                    "display_name": existing.display_name,
-                    "purged_accounts": purged_accounts,
-                    "purged_transactions": purged_transactions,
-                    "purged_balances": purged_balances,
-                })
-                .to_string(),
-            ),
-            None,
+        tx.execute(
+            "DELETE FROM secrets WHERE key LIKE ?1",
+            [format!("connector.{id}.%")],
         )?;
         tx.commit()?;
         (purged_accounts, purged_transactions, purged_balances)
@@ -441,24 +513,33 @@ async fn delete_connection(
         let tx = db.conn_mut().transaction()?;
 
         // If any joint account on this connection has a secondary linked feed on another
-        // connection, promote that secondary feed so the joint account keeps syncing seamlessly.
-        let mut acct_stmt = tx.prepare("SELECT id FROM accounts WHERE connection_id = ?1")?;
-        let acct_ids: Vec<String> = acct_stmt
-            .query_map([&id], |r| r.get(0))?
+        // connection whose owner is authorized to access the account, promote that secondary
+        // feed and reset its sync cursor so it backfills smoothly with zero lost history.
+        let mut acct_stmt = tx.prepare(
+            "SELECT id, visibility, owner_user_id FROM accounts WHERE connection_id = ?1",
+        )?;
+        let accts: Vec<(String, String, String)> = acct_stmt
+            .query_map([&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         drop(acct_stmt);
 
         let now = Utc::now().to_rfc3339();
-        for acct_id in acct_ids {
+        for (acct_id, visibility, owner_user_id) in accts {
             let secondary: Option<(String, String)> = tx
                 .query_row(
                     "SELECT l.connection_id, l.external_id
                      FROM connection_account_links l
                      JOIN connections c ON c.id = l.connection_id
                      WHERE l.account_id = ?1 AND l.action = 'linked' AND l.connection_id != ?2
+                       AND (?3 = 'shared' OR c.owner_user_id = ?4)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM accounts existing
+                           WHERE existing.connection_id = l.connection_id
+                             AND existing.external_id = l.external_id
+                       )
                      ORDER BY CASE WHEN c.status = 'healthy' THEN 0 ELSE 1 END, l.created_at ASC
                      LIMIT 1",
-                    rusqlite::params![&acct_id, &id],
+                    rusqlite::params![&acct_id, &id, &visibility, &owner_user_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
@@ -470,13 +551,22 @@ async fn delete_connection(
                     rusqlite::params![&sec_conn_id, &sec_ext_id, &now, &acct_id],
                 )?;
                 tx.execute(
-                    "DELETE FROM connection_account_links WHERE connection_id = ?1 AND external_id = ?2",
-                    rusqlite::params![&sec_conn_id, &sec_ext_id],
+                    "DELETE FROM connection_account_links
+                     WHERE connection_id = ?1 AND (external_id = ?2 OR account_id = ?3)",
+                    rusqlite::params![&sec_conn_id, &sec_ext_id, &acct_id],
+                )?;
+                tx.execute(
+                    "UPDATE connections SET cursor_json = NULL, updated_at = ?1 WHERE id = ?2",
+                    rusqlite::params![&now, &sec_conn_id],
                 )?;
             }
         }
 
         tx.execute("DELETE FROM connections WHERE id = ?1", [&id])?;
+        tx.execute(
+            "DELETE FROM secrets WHERE key LIKE ?1",
+            [format!("connector.{id}.%")],
+        )?;
         tx.commit()?;
         (0, 0, 0)
     };
@@ -912,6 +1002,8 @@ fn balances_close(a: i64, b: i64) -> bool {
 struct DedupCandidate {
     id: String,
     connection_id: Option<String>,
+    owner_user_id: String,
+    visibility: String,
     name: String,
     provider_name: Option<String>,
     mask: Option<String>,
@@ -981,8 +1073,8 @@ fn find_cross_connection_duplicate(
     // Only inspect visible non-hidden accounts from OTHER connections (or disconnected
     // synced accounts). Never inspect another user's private accounts.
     let mut stmt = conn.prepare(
-        "SELECT id, connection_id, name, provider_name, mask, institution_name,
-                account_type, currency, current_balance_cents
+        "SELECT id, connection_id, owner_user_id, visibility, name, provider_name, mask,
+                institution_name, account_type, currency, current_balance_cents
          FROM accounts
          WHERE is_hidden = 0
            AND (visibility = 'shared' OR owner_user_id = ?1)
@@ -994,13 +1086,15 @@ fn find_cross_connection_duplicate(
             Ok(DedupCandidate {
                 id: r.get(0)?,
                 connection_id: r.get(1)?,
-                name: r.get(2)?,
-                provider_name: r.get(3)?,
-                mask: r.get(4)?,
-                institution_name: r.get(5)?,
-                account_type: r.get(6)?,
-                currency: r.get(7)?,
-                current_balance_cents: r.get(8)?,
+                owner_user_id: r.get(2)?,
+                visibility: r.get(3)?,
+                name: r.get(4)?,
+                provider_name: r.get(5)?,
+                mask: r.get(6)?,
+                institution_name: r.get(7)?,
+                account_type: r.get(8)?,
+                currency: r.get(9)?,
+                current_balance_cents: r.get(10)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1029,6 +1123,12 @@ fn find_cross_connection_duplicate(
             cand.provider_name.as_deref().unwrap_or(&cand.name),
         )
         .or_else(|| extract_last4_mask(None, &cand.name));
+        // Contradictory 4-digit masks NEVER auto-link under any tier.
+        if let (Some(a), Some(b)) = (&inc_mask, &cand_mask) {
+            if a != b {
+                continue;
+            }
+        }
         let cand_label = normalize_account_label(&cand.name);
         let cand_provider_label = cand
             .provider_name
@@ -1055,11 +1155,6 @@ fn find_cross_connection_duplicate(
             Some("mask+balance")
         } else if tx_overlap >= 2 {
             Some("transactions")
-        } else if name_matches
-            && acct.current_balance_cents != 0
-            && acct.current_balance_cents == cand.current_balance_cents
-        {
-            Some("name+balance")
         } else {
             None
         };
@@ -1081,6 +1176,7 @@ fn find_cross_connection_duplicate(
 async fn run_connection_sync(
     state: &AppState,
     record: &HearthConnection,
+    requesting_user_id: Option<&str>,
 ) -> ApiResult<SyncResult> {
     let connector = build_connector_for_record(state, record)?;
     state.emit_event(
@@ -1148,6 +1244,7 @@ async fn run_connection_sync(
         let conn = &batch_tx;
         let mut ext_to_local_acct: HashMap<String, String> = HashMap::new();
         let mut claimed_dedup_targets: HashSet<String> = HashSet::new();
+        let mut reset_cursor_for_backfill = false;
 
         // Pre-populate existing external_id -> local account ID mappings so incremental
         // provider syncs (e.g. Plaid pages with modified/removed-only rows and empty `accounts`)
@@ -1164,6 +1261,21 @@ async fn run_connection_sync(
                 ext_to_local_acct.insert(pair.0, pair.1);
             }
         }
+        // Preload existing linked targets for this connection so batch order can never let
+        // a newly discovered external account steal a target already claimed by a saved link.
+        {
+            let mut stmt = conn.prepare(
+                "SELECT account_id FROM connection_account_links
+                 WHERE connection_id = ?1 AND action = 'linked' AND account_id IS NOT NULL",
+            )?;
+            let ids = stmt.query_map([&record.id], |r| r.get::<_, String>(0))?;
+            for target_id in ids.flatten() {
+                claimed_dedup_targets.insert(target_id);
+            }
+        }
+        let requester_can_see = |vis: &str, owner: &str| -> bool {
+            vis == "shared" || requesting_user_id == Some(owner)
+        };
 
         for acct in &batch.accounts {
             let existing_id: Option<String> = conn
@@ -1234,14 +1346,43 @@ async fn run_connection_sync(
                     }
                     "linked" => {
                         if let Some(target_id) = linked_acct_id {
-                            let target_info: Option<(Option<String>, String)> = conn
-                                .query_row(
-                                    "SELECT connection_id, name FROM accounts WHERE id = ?1",
+                            let target_info: Option<(Option<String>, String, String, String, i64)> =
+                                conn.query_row(
+                                    "SELECT connection_id, name, visibility, owner_user_id, is_hidden
+                                     FROM accounts WHERE id = ?1",
                                     [&target_id],
-                                    |r| Ok((r.get(0)?, r.get(1)?)),
+                                    |r| {
+                                        Ok((
+                                            r.get(0)?,
+                                            r.get(1)?,
+                                            r.get(2)?,
+                                            r.get(3)?,
+                                            r.get(4)?,
+                                        ))
+                                    },
                                 )
                                 .optional()?;
-                            if let Some((target_conn_id, target_name)) = target_info {
+                            let eligible = target_info.as_ref().is_some_and(
+                                |(_, _, vis, owner, hidden)| {
+                                    *hidden == 0
+                                        && (vis == "shared" || owner == &record.owner_user_id)
+                                },
+                            );
+                            if !eligible {
+                                // Target became private to another user, hidden, or deleted:
+                                // invalidate stale link without disclosing anything and sync separately.
+                                conn.execute(
+                                    "DELETE FROM connection_account_links
+                                     WHERE connection_id = ?1 AND external_id = ?2",
+                                    rusqlite::params![record.id, acct.external_id],
+                                )?;
+                                claimed_dedup_targets.remove(&target_id);
+                                if record.cursor_json.is_some() {
+                                    reset_cursor_for_backfill = true;
+                                }
+                            } else if let Some((target_conn_id, target_name, target_vis, target_owner, _)) =
+                                target_info
+                            {
                                 if target_conn_id.is_some()
                                     && target_conn_id.as_deref() != Some(record.id.as_str())
                                 {
@@ -1263,14 +1404,16 @@ async fn run_connection_sync(
                                     )?;
                                     claimed_dedup_targets.insert(target_id.clone());
                                     result.deduplicated_accounts += 1;
-                                    result.deduplicated_details.push(DeduplicatedAccountInfo {
-                                        external_id: acct.external_id.clone(),
-                                        source_name: acct.name.clone(),
-                                        linked_account_id: target_id,
-                                        linked_account_name: target_name,
-                                        match_reason: existing_reason
-                                            .unwrap_or_else(|| "linked".to_string()),
-                                    });
+                                    if requester_can_see(&target_vis, &target_owner) {
+                                        result.deduplicated_details.push(DeduplicatedAccountInfo {
+                                            external_id: acct.external_id.clone(),
+                                            source_name: acct.name.clone(),
+                                            linked_account_id: target_id,
+                                            linked_account_name: target_name,
+                                            match_reason: existing_reason
+                                                .unwrap_or_else(|| "linked".to_string()),
+                                        });
+                                    }
                                     continue;
                                 } else {
                                     // Target account has no active primary connection — promote this feed!
@@ -1300,9 +1443,12 @@ async fn run_connection_sync(
                                     )?;
                                     conn.execute(
                                         "DELETE FROM connection_account_links
-                                         WHERE connection_id = ?1 AND external_id = ?2",
-                                        rusqlite::params![record.id, acct.external_id],
+                                         WHERE connection_id = ?1 AND (external_id = ?2 OR account_id = ?3)",
+                                        rusqlite::params![record.id, acct.external_id, &target_id],
                                     )?;
+                                    if record.cursor_json.is_some() {
+                                        reset_cursor_for_backfill = true;
+                                    }
                                     conn.execute(
                                         "INSERT INTO account_balances (id, account_id, as_of_date, balance_cents, source)
                                          VALUES (?1, ?2, ?3, ?4, 'sync')
@@ -1368,13 +1514,15 @@ async fn run_connection_sync(
                             ],
                         )?;
                         result.deduplicated_accounts += 1;
-                        result.deduplicated_details.push(DeduplicatedAccountInfo {
-                            external_id: acct.external_id.clone(),
-                            source_name: acct.name.clone(),
-                            linked_account_id: cand.id,
-                            linked_account_name: cand.name,
-                            match_reason: reason.to_string(),
-                        });
+                        if requester_can_see(&cand.visibility, &cand.owner_user_id) {
+                            result.deduplicated_details.push(DeduplicatedAccountInfo {
+                                external_id: acct.external_id.clone(),
+                                source_name: acct.name.clone(),
+                                linked_account_id: cand.id,
+                                linked_account_name: cand.name,
+                                match_reason: reason.to_string(),
+                            });
+                        }
                         continue;
                     } else {
                         // Disconnected bank account with no active feed: re-attach directly!
@@ -1413,6 +1561,9 @@ async fn run_connection_sync(
                                 acct.current_balance_cents,
                             ],
                         )?;
+                        if record.cursor_json.is_some() {
+                            reset_cursor_for_backfill = true;
+                        }
                         ext_to_local_acct.insert(acct.external_id.clone(), cand.id.clone());
                         newly_synced_account_ids.push(cand.id);
                         result.updated_accounts += 1;
@@ -1503,13 +1654,23 @@ async fn run_connection_sync(
         } else {
             Some(batch.warnings.join("; "))
         };
-        conn.execute(
-            "UPDATE connections
-             SET status = 'healthy', last_sync_at = ?1, last_error = ?2,
-                 cursor_json = COALESCE(?3, cursor_json), updated_at = ?1
-             WHERE id = ?4",
-            rusqlite::params![now_str, warning_summary, batch.next_cursor, record.id],
-        )?;
+        if reset_cursor_for_backfill {
+            conn.execute(
+                "UPDATE connections
+                 SET status = 'healthy', last_sync_at = ?1, last_error = ?2,
+                     cursor_json = NULL, updated_at = ?1
+                 WHERE id = ?3",
+                rusqlite::params![now_str, warning_summary, record.id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE connections
+                 SET status = 'healthy', last_sync_at = ?1, last_error = ?2,
+                     cursor_json = COALESCE(?3, cursor_json), updated_at = ?1
+                 WHERE id = ?4",
+                rusqlite::params![now_str, warning_summary, batch.next_cursor, record.id],
+            )?;
+        }
         batch_tx.commit()?;
     }
 
@@ -1553,7 +1714,7 @@ async fn sync_single_connection(
     let record = load_connection_by_id(&state, &id)?;
     ensure_connection_access(&record, &user)?;
 
-    let res = run_connection_sync(&state, &record).await?;
+    let res = run_connection_sync(&state, &record, Some(&user.id)).await?;
     Ok(Json(res))
 }
 
@@ -1591,7 +1752,7 @@ async fn sync_all_connections(
         total.skipped_local_only = true;
     }
     for conn_rec in &connections {
-        match run_connection_sync(&state, conn_rec).await {
+        match run_connection_sync(&state, conn_rec, Some(&user.id)).await {
             Ok(res) => {
                 total.added += res.added;
                 total.promoted_pending += res.promoted_pending;
@@ -1674,12 +1835,6 @@ async fn claim_simplefin(
         .map(|c| c.id.clone())
         .unwrap_or_else(|| format!("conn-{}", Uuid::new_v4()));
     let access_url_key = format!("connector.{conn_id}.access_url");
-    // Preserve previous secret when replacing so a failed DB update never destroys working credentials.
-    let previous_secret = if replacing_existing.is_some() {
-        state.vault.get(&access_url_key)?
-    } else {
-        None
-    };
 
     // Accept either a raw base64 SimpleFIN setup token or an already-claimed access URL.
     // Stage into an ephemeral store and validate before touching the live vault so a failed
@@ -1756,33 +1911,6 @@ async fn claim_simplefin(
         (host, claimed)
     };
 
-    state.vault.set(&access_url_key, &staged_access_url)?;
-
-    let rollback_vault = |vault: &dyn hearth_core::vault::SecretStore,
-                          key: &str,
-                          prev: Option<&str>| {
-        match prev {
-            Some(secret) => {
-                if let Err(restore_err) = vault.set(key, secret) {
-                    tracing::error!(
-                        secret_key = key,
-                        error = %restore_err,
-                        "failed to restore previous SimpleFIN vault secret after DB rollback"
-                    );
-                }
-            }
-            None => {
-                if let Err(delete_err) = vault.delete(key) {
-                    tracing::error!(
-                        secret_key = key,
-                        error = %delete_err,
-                        "failed to remove staged SimpleFIN vault secret after DB rollback"
-                    );
-                }
-            }
-        }
-    };
-
     let config_json = serde_json::json!({
         "bridge_host": claimed_host,
         "vault_keys": { "access_url_key": access_url_key },
@@ -1798,9 +1926,12 @@ async fn claim_simplefin(
         existing.cursor_json = None;
         existing.config_json = config_json;
         existing.updated_at = now.clone();
-        let db_res = (|| -> ApiResult<()> {
-            let db = state.lock_db()?;
-            let updated = db.conn().execute(
+        // Update the connection row and write the new encrypted secret inside ONE atomic
+        // SQLite transaction so a concurrent vault reset or delete can never race with it.
+        let updated = {
+            let mut db = state.lock_db()?;
+            let tx = db.conn_mut().transaction()?;
+            let n = tx.execute(
                 "UPDATE connections
                  SET display_name = ?1, status = 'healthy', last_sync_at = NULL,
                      last_error = NULL, cursor_json = NULL, config_json = ?2, updated_at = ?3
@@ -1812,21 +1943,17 @@ async fn claim_simplefin(
                     existing.id,
                 ],
             )?;
-            if updated != 1 {
-                return Err(ApiError::not_found(format!(
-                    "connection '{}' no longer exists",
-                    existing.id
-                )));
+            if n == 1 {
+                state.vault.set_in_tx(&tx, &access_url_key, &staged_access_url)?;
             }
-            Ok(())
-        })();
-        if let Err(err) = db_res {
-            rollback_vault(
-                state.vault.as_ref(),
-                &access_url_key,
-                previous_secret.as_deref().map(String::as_str),
-            );
-            return Err(err);
+            tx.commit()?;
+            n
+        };
+        if updated != 1 {
+            return Err(ApiError::not_found(format!(
+                "connection '{}' no longer exists",
+                existing.id
+            )));
         }
         existing
     } else {
@@ -1843,9 +1970,10 @@ async fn claim_simplefin(
             created_at: now.clone(),
             updated_at: now,
         };
-        let db_res = (|| -> ApiResult<()> {
-            let db = state.lock_db()?;
-            db.conn().execute(
+        {
+            let mut db = state.lock_db()?;
+            let tx = db.conn_mut().transaction()?;
+            tx.execute(
                 "INSERT INTO connections (
                     id, owner_user_id, connector_kind, display_name, status,
                     last_sync_at, last_error, cursor_json, config_json, created_at, updated_at
@@ -1861,11 +1989,8 @@ async fn claim_simplefin(
                     created.updated_at,
                 ],
             )?;
-            Ok(())
-        })();
-        if let Err(err) = db_res {
-            rollback_vault(state.vault.as_ref(), &access_url_key, None);
-            return Err(err);
+            state.vault.set_in_tx(&tx, &access_url_key, &staged_access_url)?;
+            tx.commit()?;
         }
         created
     };
@@ -1873,7 +1998,7 @@ async fn claim_simplefin(
     // SimpleFIN setup tokens are single-use: keep the persisted connection even if the
     // initial sync hits a transient error.
     let (sync, sync_error) = if req.sync_now.unwrap_or(false) {
-        match run_connection_sync(&state, &record).await {
+        match run_connection_sync(&state, &record, Some(&user.id)).await {
             Ok(res) => {
                 if let Ok(reloaded) = load_connection_by_id(&state, &record.id) {
                     record = reloaded;
@@ -2188,7 +2313,7 @@ async fn exchange_plaid_token(
     }
 
     let (sync, sync_error) = if req.sync_now.unwrap_or(false) {
-        match run_connection_sync(&state, &record).await {
+        match run_connection_sync(&state, &record, Some(&user.id)).await {
             Ok(res) => {
                 if let Ok(reloaded) = load_connection_by_id(&state, &record.id) {
                     record = reloaded;
@@ -2364,7 +2489,7 @@ pub fn spawn_background_sync(state: AppState) -> tokio::task::JoinHandle<()> {
                     display_name = %conn_rec.display_name,
                     "running scheduled background bank sync"
                 );
-                if let Err(err) = run_connection_sync(&state, &conn_rec).await {
+                if let Err(err) = run_connection_sync(&state, &conn_rec, None).await {
                     tracing::warn!(
                         connection_id = %conn_rec.id,
                         error = %err.message(),

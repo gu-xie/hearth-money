@@ -778,3 +778,293 @@ async fn reset_vault_requires_admin_and_exact_confirmation_then_wipes_cleanly() 
     assert_eq!(res2["cleared_ai_keys"], true);
     assert!(state.vault.get("ai.insights.api_key").unwrap().is_none());
 }
+
+#[tokio::test]
+async fn astra_h1_h2_h3_h4_h5_h7_m8_m13_security_privacy_dedup_and_reset_guards() {
+    let (state, app, cookie_a, cookie_b) = setup_household_with_two_users().await;
+
+    let feeds = Arc::new(Mutex::new(HashMap::new()));
+    feeds.lock().unwrap().insert(
+        "alex".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [
+                {
+                    "org": { "name": "Chase Bank" },
+                    "id": "a-chk-1",
+                    "name": "Chase Checking (...4321)",
+                    "currency": "USD",
+                    "balance": "2000.00",
+                    "balance-date": 1765929600,
+                    "transactions": []
+                },
+                {
+                    "org": { "name": "Chase Bank" },
+                    "id": "a-sav-1111",
+                    "name": "Savings (...1111)",
+                    "currency": "USD",
+                    "balance": "1000.00",
+                    "balance-date": 1765929600,
+                    "transactions": [
+                        {
+                            "id": "a-sav-tx-1",
+                            "posted": 1765843200,
+                            "amount": "50.00",
+                            "description": "MONTHLY TRANSFER",
+                            "payee": "Monthly Transfer",
+                            "pending": false
+                        },
+                        {
+                            "id": "a-sav-tx-2",
+                            "posted": 1765756800,
+                            "amount": "25.00",
+                            "description": "INTEREST PAID",
+                            "payee": "Interest Paid",
+                            "pending": false
+                        }
+                    ]
+                }
+            ]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "sam".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [
+                {
+                    "org": { "name": "Chase" },
+                    "id": "s-chk-1",
+                    "name": "Chase Checking (...4321)",
+                    "currency": "USD",
+                    "balance": "2000.00",
+                    "balance-date": 1765929600,
+                    "transactions": []
+                },
+                // Astra H4: contradictory mask 2222 with identical name, balance, and 2 matching txs
+                // MUST NOT auto-merge into Savings (...1111).
+                {
+                    "org": { "name": "Chase" },
+                    "id": "s-sav-2222",
+                    "name": "Savings (...2222)",
+                    "currency": "USD",
+                    "balance": "1000.00",
+                    "balance-date": 1765929600,
+                    "transactions": [
+                        {
+                            "id": "s-sav-tx-1",
+                            "posted": 1765843200,
+                            "amount": "50.00",
+                            "description": "MONTHLY TRANSFER",
+                            "payee": "Monthly Transfer",
+                            "pending": false
+                        },
+                        {
+                            "id": "s-sav-tx-2",
+                            "posted": 1765756800,
+                            "amount": "25.00",
+                            "description": "INTEREST PAID",
+                            "payee": "Interest Paid",
+                            "pending": false
+                        }
+                    ]
+                }
+            ]
+        }),
+    );
+
+    let (base_url, server_handle) = start_fake_simplefin(Arc::clone(&feeds)).await;
+
+    let (_, _, claim_a) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections/simplefin/claim",
+        Some(&cookie_a),
+        Some(json!({ "setup_token": format!("{base_url}/feed/alex"), "display_name": "Alex Feed", "sync_now": true })),
+    )
+    .await;
+    let conn_a_id = claim_a["connection"]["id"].as_str().unwrap().to_string();
+
+    let (_, _, claim_b) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections/simplefin/claim",
+        Some(&cookie_b),
+        Some(json!({ "setup_token": format!("{base_url}/feed/sam"), "display_name": "Sam Feed", "sync_now": true })),
+    )
+    .await;
+    let conn_b_id = claim_b["connection"]["id"].as_str().unwrap().to_string();
+
+    // H4: only Checking (...4321) deduplicates; Savings (...2222) stays separate despite matching name+balance+txs.
+    assert_eq!(claim_b["sync"]["deduplicated_accounts"], 1, "{claim_b}");
+    assert_eq!(claim_b["sync"]["updated_accounts"], 1, "{claim_b}");
+
+    // H1 + H2: Alex flips the previously linked shared Checking to private and renames it.
+    let (_, _, accts_a) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_a), None).await;
+    let alex_chk_id = accts_a
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["external_id"] == "a-chk-1")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{alex_chk_id}"),
+        Some(&cookie_a),
+        Some(json!({ "visibility": "private", "name": "Secret Alex Checking" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Sam syncs again: must NOT receive Alex's private account name/ID in deduplicated_details.
+    let (st, _, sync_b) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{conn_b_id}/sync"),
+        Some(&cookie_b),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sync_b}");
+    assert_eq!(sync_b["deduplicated_accounts"], 0, "{sync_b}");
+    assert!(!sync_b.to_string().contains("Secret Alex Checking"));
+
+    // H2: Sam makes Sam's Savings (...2222) private; admin (Alex) must NOT see its name in
+    // purge-preview and must receive 403 Forbidden if attempting ?purge=true on Sam's connection.
+    let (_, _, accts_b) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_b), None).await;
+    let sam_sav_id = accts_b
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["external_id"] == "s-sav-2222")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{sam_sav_id}"),
+        Some(&cookie_b),
+        Some(json!({ "visibility": "private", "name": "Sam Private Vault" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Seed a private recurring series tied to Sam's private savings account (for H3)
+    {
+        let db = state.lock_db().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO recurring_series (id, merchant_name, account_id, cadence, expected_amount_cents, last_amount_cents, next_expected_date, status, created_at, updated_at)
+                 VALUES ('rec-sam-priv', 'Private Therapy Co', ?1, 'monthly', -20000, -20000, '2026-07-01', 'active', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z')",
+                [&sam_sav_id],
+            )
+            .unwrap();
+    }
+
+    // Admin purge-preview on Sam's connection must NOT leak "Sam Private Vault" and must report purge_blocked_reason
+    let (st, _, admin_preview) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/connections/{conn_b_id}/purge-preview"),
+        Some(&cookie_a),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{admin_preview}");
+    assert!(!admin_preview.to_string().contains("Sam Private Vault"));
+    assert!(admin_preview["purge_blocked_reason"].as_str().is_some());
+
+    // Admin attempting ?purge=true on Sam's connection with private account gets 403
+    let (st, _, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/connections/{conn_b_id}?purge=true"),
+        Some(&cookie_a),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // H3 + M13: Sam purges Sam's own feed -> private recurring_series is deleted (not exposed to Alex),
+    // and calling POST /api/v1/undo does NOT claim to undo the purge.
+    let (st, _, del_b) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/connections/{conn_b_id}?purge=true"),
+        Some(&cookie_b),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_b}");
+
+    let (st, _, alex_recurring) =
+        send_json(&app, Method::GET, "/api/v1/recurring", Some(&cookie_a), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!alex_recurring.to_string().contains("Private Therapy Co"));
+
+    let (st, _, undo_res) =
+        send_json(&app, Method::POST, "/api/v1/undo", Some(&cookie_b), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(undo_res["undone"], false, "purge must not produce an undoable op_log entry");
+
+    // H7 + L1: Reset vault rejects whitespace-padded phrase and wipes plaid.byo.* secrets + cached state!
+    state.vault.set("plaid.byo.client_id", "cid-123").unwrap();
+    state.vault.set("plaid.byo.secret", "sec-456").unwrap();
+    state.vault.set("plaid.byo.environment", "sandbox").unwrap();
+    state.set_plaid_byo_configured(true);
+    assert!(state.is_plaid_byo_configured());
+
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/privacy/reset-vault",
+        Some(&cookie_a),
+        Some(json!({ "confirm_phrase": " RESET VAULT ", "acknowledge_permanent": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/privacy/reset-vault",
+        Some(&cookie_a),
+        Some(json!({ "confirm_phrase": "RESET VAULT", "acknowledge_permanent": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!state.is_plaid_byo_configured());
+    assert!(state.vault.get("plaid.byo.client_id").unwrap().is_none());
+    assert!(state.vault.get("plaid.byo.secret").unwrap().is_none());
+    assert!(state.vault.get("plaid.byo.environment").unwrap().is_none());
+
+    // Replacing the now-deleted connection must return 404 and leave zero connector secrets behind.
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections/simplefin/claim",
+        Some(&cookie_a),
+        Some(json!({
+            "setup_token": format!("{base_url}/feed/alex"),
+            "display_name": "Alex Feed",
+            "replace_connection_id": conn_a_id,
+            "sync_now": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert!(state
+        .vault
+        .get(&format!("connector.{conn_a_id}.access_url"))
+        .unwrap()
+        .is_none());
+
+    server_handle.abort();
+}

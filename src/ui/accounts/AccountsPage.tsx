@@ -144,6 +144,8 @@ export const AccountsPage: React.FC = () => {
   const [removeConnTarget, setRemoveConnTarget] = useState<Connection | null>(null);
   const [purgePreview, setPurgePreview] = useState<ConnectionPurgePreview | null>(null);
   const [loadingPurgePreview, setLoadingPurgePreview] = useState(false);
+  const [purgePreviewError, setPurgePreviewError] = useState<string | null>(null);
+  const purgePreviewSeqRef = useRef(0);
   const [removeMode, setRemoveMode] = useState<"disconnect" | "purge">("disconnect");
   const [purgeAck, setPurgeAck] = useState(false);
   const [removingConn, setRemovingConn] = useState(false);
@@ -537,38 +539,75 @@ export const AccountsPage: React.FC = () => {
     if (!removeConnTarget) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !removingConn) {
-        setRemoveConnTarget(null);
+        closeRemoveConnectionModal();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [removeConnTarget, removingConn]);
 
+  const loadPurgePreviewFor = (conn: Connection) => {
+    const seq = ++purgePreviewSeqRef.current;
+    setPurgePreview(null);
+    setPurgePreviewError(null);
+    setLoadingPurgePreview(true);
+    api
+      .getConnectionPurgePreview(conn.id)
+      .then((preview) => {
+        if (purgePreviewSeqRef.current !== seq) return;
+        if (preview.connection_id !== conn.id) {
+          setPurgePreviewError("Preview did not match the selected feed. Retry before purging.");
+          return;
+        }
+        setPurgePreview(preview);
+      })
+      .catch((err) => {
+        if (purgePreviewSeqRef.current !== seq) return;
+        setPurgePreview(null);
+        setPurgePreviewError(err instanceof Error ? err.message : "Could not calculate purge counts.");
+      })
+      .finally(() => {
+        if (purgePreviewSeqRef.current === seq) {
+          setLoadingPurgePreview(false);
+        }
+      });
+  };
+
   const openRemoveConnectionModal = (conn: Connection) => {
     setRemoveConnTarget(conn);
     setRemoveMode("disconnect");
     setPurgeAck(false);
+    loadPurgePreviewFor(conn);
+  };
+
+  const closeRemoveConnectionModal = () => {
+    if (removingConn) return;
+    purgePreviewSeqRef.current += 1;
+    setRemoveConnTarget(null);
     setPurgePreview(null);
-    setLoadingPurgePreview(true);
-    api
-      .getConnectionPurgePreview(conn.id)
-      .then((preview) => setPurgePreview(preview))
-      .catch(() => setPurgePreview(null))
-      .finally(() => setLoadingPurgePreview(false));
+    setPurgePreviewError(null);
+    setLoadingPurgePreview(false);
   };
 
   const confirmRemoveConnection = async () => {
     if (!removeConnTarget || removingConn) return;
     const purge = removeMode === "purge";
-    if (purge && !purgeAck) return;
+    const previewReady =
+      Boolean(purgePreview) &&
+      purgePreview!.connection_id === removeConnTarget.id &&
+      !loadingPurgePreview &&
+      !purgePreview!.purge_blocked_reason;
+    if (purge && (!purgeAck || !previewReady)) return;
     setRemovingConn(true);
     setBusyConnId(removeConnTarget.id);
     try {
       const res = await api.deleteConnection(removeConnTarget.id, { purge });
       invalidateCache(["net-worth:", "accounts", "connections", "cash-flow:", "spend-pulse:", "transactions"]);
       const name = removeConnTarget.display_name;
+      purgePreviewSeqRef.current += 1;
       setRemoveConnTarget(null);
       setPurgePreview(null);
+      setPurgePreviewError(null);
       triggerRefresh();
       if (res.purged) {
         pushToast(
@@ -1654,13 +1693,16 @@ export const AccountsPage: React.FC = () => {
         </div>
       )}
 
-      {removeConnTarget && (
+      {removeConnTarget && (() => {
+        const currentPreview =
+          purgePreview && purgePreview.connection_id === removeConnTarget.id ? purgePreview : null;
+        const purgeBlocked = Boolean(currentPreview?.purge_blocked_reason);
+        const purgeReady = Boolean(currentPreview) && !loadingPurgePreview && !purgeBlocked;
+        return (
         <div
           className="modal-backdrop"
           role="presentation"
-          onClick={() => {
-            if (!removingConn) setRemoveConnTarget(null);
-          }}
+          onClick={closeRemoveConnectionModal}
           style={{
             position: "fixed",
             inset: 0,
@@ -1692,7 +1734,7 @@ export const AccountsPage: React.FC = () => {
               <button
                 type="button"
                 className="btn btn-ghost btn-icon"
-                onClick={() => setRemoveConnTarget(null)}
+                onClick={closeRemoveConnectionModal}
                 disabled={removingConn}
                 aria-label="Close remove feed dialog"
               >
@@ -1728,7 +1770,7 @@ export const AccountsPage: React.FC = () => {
                 <div style={{ fontSize: 13 }}>
                   <strong>Disconnect feed only</strong>
                   <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
-                    Stops syncing and deletes feed credentials. Keeps all accounts and historical transactions as manual accounts.
+                    Stops syncing and deletes feed credentials. Keeps all accounts and historical transactions (if another household feed tracks a joint account, it automatically takes over syncing).
                   </div>
                 </div>
               </label>
@@ -1742,7 +1784,8 @@ export const AccountsPage: React.FC = () => {
                   borderRadius: "var(--radius-md)",
                   border: `1px solid ${removeMode === "purge" ? "var(--red)" : "var(--border-subtle)"}`,
                   background: removeMode === "purge" ? "var(--red-subtle, rgba(239,68,68,0.08))" : "transparent",
-                  cursor: "pointer",
+                  opacity: purgeBlocked ? 0.6 : 1,
+                  cursor: purgeBlocked ? "not-allowed" : "pointer",
                 }}
               >
                 <input
@@ -1751,7 +1794,7 @@ export const AccountsPage: React.FC = () => {
                   value="purge"
                   checked={removeMode === "purge"}
                   onChange={() => setRemoveMode("purge")}
-                  disabled={removingConn}
+                  disabled={removingConn || purgeBlocked}
                   style={{ marginTop: 3 }}
                 />
                 <div style={{ fontSize: 13 }}>
@@ -1759,24 +1802,38 @@ export const AccountsPage: React.FC = () => {
                   <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
                     {loadingPurgePreview ? (
                       "Calculating affected accounts and transactions…"
-                    ) : purgePreview ? (
+                    ) : purgeBlocked ? (
+                      currentPreview!.purge_blocked_reason
+                    ) : currentPreview ? (
                       <>
                         Permanently deletes{" "}
-                        <strong>{purgePreview.account_count}</strong>{" "}
-                        {purgePreview.account_count === 1 ? "account" : "accounts"},{" "}
-                        <strong>{purgePreview.transaction_count}</strong>{" "}
-                        {purgePreview.transaction_count === 1 ? "transaction" : "transactions"}, and{" "}
-                        <strong>{purgePreview.balance_count}</strong> balance{" "}
-                        {purgePreview.balance_count === 1 ? "snapshot" : "snapshots"} synced by this feed.
+                        <strong>{currentPreview.account_count}</strong>{" "}
+                        {currentPreview.account_count === 1 ? "account" : "accounts"},{" "}
+                        <strong>{currentPreview.transaction_count}</strong>{" "}
+                        {currentPreview.transaction_count === 1 ? "transaction" : "transactions"}, and{" "}
+                        <strong>{currentPreview.balance_count}</strong> balance{" "}
+                        {currentPreview.balance_count === 1 ? "snapshot" : "snapshots"} synced by this feed.
                       </>
                     ) : (
-                      "Permanently deletes all accounts, balance snapshots, and historical transactions belonging to this feed."
+                      <span>
+                        {purgePreviewError ?? "Could not verify affected counts."}{" "}
+                        <button
+                          type="button"
+                          className="migration-link"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            loadPurgePreviewFor(removeConnTarget);
+                          }}
+                        >
+                          Retry
+                        </button>
+                      </span>
                     )}
                   </div>
                 </div>
               </label>
 
-              {purgePreview && purgePreview.linked_joint_account_count > 0 && (
+              {currentPreview && currentPreview.linked_joint_account_count > 0 && (
                 <div
                   style={{
                     fontSize: 12,
@@ -1787,12 +1844,12 @@ export const AccountsPage: React.FC = () => {
                     border: "1px solid var(--border-hairline)",
                   }}
                 >
-                  {purgePreview.linked_joint_account_count} deduplicated joint{" "}
-                  {purgePreview.linked_joint_account_count === 1 ? "account" : "accounts"} synced by another household feed will remain untouched.
+                  {currentPreview.linked_joint_account_count} deduplicated joint{" "}
+                  {currentPreview.linked_joint_account_count === 1 ? "account" : "accounts"} synced by another household feed will remain untouched.
                 </div>
               )}
 
-              {removeMode === "purge" && (
+              {removeMode === "purge" && purgeReady && (
                 <label
                   style={{
                     display: "flex",
@@ -1823,7 +1880,7 @@ export const AccountsPage: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-ghost"
-                  onClick={() => setRemoveConnTarget(null)}
+                  onClick={closeRemoveConnectionModal}
                   disabled={removingConn}
                 >
                   Cancel
@@ -1832,7 +1889,7 @@ export const AccountsPage: React.FC = () => {
                   type="button"
                   className="btn btn-danger"
                   onClick={() => void confirmRemoveConnection()}
-                  disabled={removingConn || (removeMode === "purge" && !purgeAck)}
+                  disabled={removingConn || (removeMode === "purge" && (!purgeAck || !purgeReady))}
                   data-testid="confirm-remove-connection-btn"
                 >
                   {removingConn
@@ -1847,7 +1904,8 @@ export const AccountsPage: React.FC = () => {
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       <ConnectAccountModal
         open={connectionModalOpen}

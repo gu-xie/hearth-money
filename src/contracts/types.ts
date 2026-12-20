@@ -641,6 +641,7 @@ export interface ConnectionPurgePreview {
   transaction_count: number;
   balance_count: number;
   linked_joint_account_count: number;
+  purge_blocked_reason?: string | null;
   accounts: { id: string; name: string; transaction_count: number }[];
 }
 

@@ -487,7 +487,8 @@ pub fn compute_spend_pulse_from_db(
                 t.provider_category, t.payment_channel
          FROM transactions t
          JOIN accounts a ON a.id = t.account_id
-         WHERE (a.visibility = 'shared' OR a.owner_user_id = ?1)
+         WHERE a.is_hidden = 0
+           AND (a.visibility = 'shared' OR a.owner_user_id = ?1)
            AND t.posted_date >= ?2
            AND t.posted_date <= ?3",
     )?;

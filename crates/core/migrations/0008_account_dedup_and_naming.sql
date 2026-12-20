@@ -16,3 +16,6 @@ CREATE TABLE IF NOT EXISTS connection_account_links (
 );
 
 CREATE INDEX IF NOT EXISTS idx_conn_acct_links_account ON connection_account_links(account_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_conn_acct_links_conn_acct
+    ON connection_account_links(connection_id, account_id)
+    WHERE account_id IS NOT NULL AND action = 'linked';

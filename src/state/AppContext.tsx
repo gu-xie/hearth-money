@@ -873,6 +873,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
       "sandbox_updated",
       "connection_health",
       "privacy_updated",
+      "vault_reset",
     ]);
     let coalesceTimer: number | null = null;
     const unsubscribe = api.subscribeEvents((eventName) => {

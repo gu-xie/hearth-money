@@ -1342,16 +1342,20 @@ function buildInitialState(): DemoState {
 
 let state: DemoState = buildInitialState();
 
-function visibleAccountIds(): Set<string> {
+function visibleAccountIds(includeHidden = false): Set<string> {
   return new Set(
     state.accounts
-      .filter((a) => a.visibility === "shared" || a.owner_user_id === state.currentUserId)
+      .filter(
+        (a) =>
+          (includeHidden || !a.is_hidden) &&
+          (a.visibility === "shared" || a.owner_user_id === state.currentUserId),
+      )
       .map((a) => a.id),
   );
 }
 
-function visibleTransactions(): Transaction[] {
-  const acctIds = visibleAccountIds();
+function visibleTransactions(includeHiddenAccounts = false): Transaction[] {
+  const acctIds = visibleAccountIds(includeHiddenAccounts);
   return state.transactions
     .filter((t) => acctIds.has(t.account_id) && !t.is_hidden)
     .sort((a, b) => b.posted_date.localeCompare(a.posted_date) || b.id.localeCompare(a.id));
@@ -2007,12 +2011,15 @@ export const demoApi = {
 
   async getTransactions(params?: { q?: string; unreviewed_only?: boolean; account_id?: string }): Promise<Transaction[]> {
     const wantsHidden = Boolean(params?.q && /\bis:hidden\b/i.test(params.q));
-    const acctIds = visibleAccountIds();
+    const explicitAccountScope = Boolean(
+      params?.account_id || (params?.q && /\baccount:/i.test(params.q)),
+    );
+    const acctIds = visibleAccountIds(wantsHidden || explicitAccountScope);
     let txs = wantsHidden
       ? state.transactions
           .filter((t) => acctIds.has(t.account_id))
           .sort((a, b) => b.posted_date.localeCompare(a.posted_date) || b.id.localeCompare(a.id))
-      : visibleTransactions();
+      : visibleTransactions(explicitAccountScope);
     if (params?.unreviewed_only) {
       txs = txs.filter((t) => !t.is_reviewed);
     }
@@ -3355,12 +3362,17 @@ export const demoApi = {
     acknowledge_permanent: boolean;
     clear_ai_keys?: boolean;
   }): Promise<ResetVaultResult> {
-    if (!payload.acknowledge_permanent || payload.confirm_phrase.trim() !== "RESET VAULT") {
-      throw new Error('Explicit confirmation required: set acknowledge_permanent=true and confirm_phrase="RESET VAULT".');
+    const caller = state.users.find((u) => u.id === state.currentUserId);
+    if (!caller || caller.role !== "admin") {
+      throw new Error("admin privileges required");
+    }
+    if (!payload.acknowledge_permanent || payload.confirm_phrase !== "RESET VAULT") {
+      throw new Error('Explicit confirmation required: set acknowledge_permanent=true and exact confirm_phrase="RESET VAULT".');
     }
     const wiped_accounts = state.accounts.length;
     const wiped_transactions = state.transactions.length;
     const wiped_connections = state.connections.length;
+    const defaults = buildInitialState();
     state.accounts = [];
     state.transactions = [];
     state.connections = [];
@@ -3369,7 +3381,20 @@ export const demoApi = {
     state.savedReports = [];
     state.tags = [];
     state.networkLog = [];
+    state.undoStack = [];
+    state.categories = defaults.categories;
+    state.plaidByoConfigured = false;
     state.migration = emptyMigration();
+    if (payload.clear_ai_keys) {
+      state.aiStatus = {
+        ...state.aiStatus,
+        decision_profile: { ...state.aiStatus.decision_profile, enabled: false },
+        insights_profile: { ...state.aiStatus.insights_profile, enabled: false },
+        shadow_profile: state.aiStatus.shadow_profile
+          ? { ...state.aiStatus.shadow_profile, enabled: false }
+          : null,
+      };
+    }
     return {
       reset: true,
       wiped_accounts,

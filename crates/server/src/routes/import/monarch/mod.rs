@@ -11,7 +11,9 @@ mod suggestions;
 
 use crate::auth::AuthUser;
 use crate::categorize::load_accounts_in_scope;
-use crate::db_helpers::{load_all_categories, load_visible_transactions};
+use crate::db_helpers::{
+    load_all_categories, load_visible_transactions_including_hidden_accounts,
+};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use axum::{
@@ -473,7 +475,7 @@ struct Ledger {
 impl Ledger {
     fn load(conn: &Connection, user_id: &str) -> ApiResult<Self> {
         let options = load_options(conn, user_id)?;
-        let mut existing = load_visible_transactions(conn, user_id)?;
+        let mut existing = load_visible_transactions_including_hidden_accounts(conn, user_id)?;
         existing.sort_by(|a, b| a.id.cmp(&b.id));
         let mut split_totals = HashMap::new();
         for row in &existing {

@@ -3626,3 +3626,177 @@ async fn astra_r15_overlapping_debt_exports_with_conflicting_signs_block_bulk() 
     assert_eq!(card["metadata"]["has_negative_balance"], true, "{card}");
     assert_eq!(card["bulk_ready"], false, "{card}");
 }
+
+#[tokio::test]
+async fn astra_h6_v7_completed_monarch_import_remains_reversible_after_v8_upgrade() {
+    use hearth_core::db::{Database, MasterKey};
+    use sha2::{Digest, Sha256};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("legacy-v7.db");
+    let key = MasterKey::from_bytes([0x5au8; 32]);
+
+    // Build a genuine v7 database with a completed Monarch import whose digest was hashed
+    // over the 17 pre-v8 columns of `accounts`.
+    let import_id = "imp-v7-legacy";
+    let acct_id = "acct-v7-manual";
+    let tx_id = "tx-v7-1";
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let key_pragma = format!("PRAGMA key = \"x'{}'\";", hex::encode(key.as_bytes()));
+        conn.execute_batch(&key_pragma).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
+        )
+        .unwrap();
+        let migrations = [
+            (1, include_str!("../../../core/migrations/0001_initial.sql")),
+            (2, include_str!("../../../core/migrations/0002_ai_scores.sql")),
+            (3, include_str!("../../../core/migrations/0003_tx_enrichment.sql")),
+            (4, include_str!("../../../core/migrations/0004_monarch.sql")),
+            (5, include_str!("../../../core/migrations/0005_asset_links.sql")),
+            (6, include_str!("../../../core/migrations/0006_monarch_imports.sql")),
+            (7, include_str!("../../../core/migrations/0007_monarch_provenance.sql")),
+        ];
+        for &(ver, sql) in &migrations {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, '2025-02-01T00:00:00Z')",
+                [ver],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(&format!(
+            "INSERT INTO users (id,email,display_name,role,password_hash,created_at,updated_at)
+             VALUES ('user-alex','alex@test','Alex','admin','h','2025-02-01T00:00:00Z','2025-02-01T00:00:00Z');
+             INSERT INTO accounts (id,owner_user_id,visibility,name,institution_name,account_type,currency,current_balance_cents,is_manual,is_hidden,created_at,updated_at)
+             VALUES ('{acct_id}','user-alex','shared','Legacy Manual','Monarch Import','checking','USD',10000,1,0,'2025-02-01T00:00:00Z','2025-02-01T00:00:00Z');
+             INSERT INTO transactions (id,account_id,fingerprint,posted_date,amount_cents,currency,raw_name,merchant_name,created_at,updated_at)
+             VALUES ('{tx_id}','{acct_id}','fp-v7','2025-01-15',-2500,'USD','COFFEE','Coffee','2025-02-01T00:00:00Z','2025-02-01T00:00:00Z');
+             INSERT INTO monarch_imports (id,user_id,version,updated_at,name,file_count,choices_json,progress_json,summary_json,digest)
+             VALUES ('{import_id}','user-alex',1,'2025-02-01T00:00:00Z','Legacy export',1,NULL,NULL,'{{}}','{{}}');
+             INSERT INTO monarch_import_changes (import_id,entity,key1,key2,before_json)
+             VALUES ('{import_id}','accounts','{acct_id}','',NULL),
+                    ('{import_id}','transactions','{tx_id}','',NULL);"
+        ))
+        .unwrap();
+
+        // Compute exact v7 digests (17-column accounts + transactions) before upgrading to v8.
+        let hash_table = |entity: &str| -> String {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT c.key1,c.key2,t.* FROM monarch_import_changes c LEFT JOIN {entity} t ON t.id=c.key1
+                     WHERE c.import_id=?1 AND c.entity=?2 ORDER BY c.key1,c.key2"
+                ))
+                .unwrap();
+            let cols = stmt.column_count();
+            let mut rows = stmt.query(rusqlite::params![import_id, entity]).unwrap();
+            let mut h = Sha256::new();
+            while let Some(row) = rows.next().unwrap() {
+                for i in 0..cols {
+                    match row.get_ref(i).unwrap() {
+                        rusqlite::types::ValueRef::Null => h.update([0]),
+                        rusqlite::types::ValueRef::Integer(n) => {
+                            h.update([1]);
+                            h.update(n.to_le_bytes());
+                        }
+                        rusqlite::types::ValueRef::Real(n) => {
+                            h.update([2]);
+                            h.update(n.to_le_bytes());
+                        }
+                        rusqlite::types::ValueRef::Text(s) | rusqlite::types::ValueRef::Blob(s) => {
+                            h.update([3]);
+                            h.update((s.len() as u64).to_le_bytes());
+                            h.update(s);
+                        }
+                    }
+                }
+            }
+            hex::encode(h.finalize())
+        };
+        let digest = json!({
+            "accounts": hash_table("accounts"),
+            "transactions": hash_table("transactions"),
+        })
+        .to_string();
+        conn.execute(
+            "UPDATE monarch_imports SET digest = ?1 WHERE id = ?2",
+            rusqlite::params![digest, import_id],
+        )
+        .unwrap();
+    }
+
+    // Upgrade to v8 via Database::open_file and mount the real router
+    let db = Database::open_file(&db_path, &key).unwrap();
+    let mut cfg = hearth_core::config::HearthConfig::default();
+    cfg.server.demo_mode = true;
+    let state = AppState::new(db, &key, cfg, std::path::PathBuf::new()).unwrap();
+    let app = build_router(state.clone());
+
+    let batch = json!({ "id": import_id, "version": 1 });
+    let preview_res = purge(&app, &batch, None, StatusCode::OK).await;
+    assert_eq!(
+        preview_res["blockers"],
+        json!([]),
+        "unchanged v7 import must remain reversible after v8 upgrade: {preview_res}"
+    );
+    let rev = preview_res["revision"].clone();
+
+    // If a v8 customization (is_name_custom = 1) is made later, rollback MUST be blocked.
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute(
+            "UPDATE accounts SET is_name_custom = 1 WHERE id = ?1",
+            [acct_id],
+        )
+        .unwrap();
+    let blocked_res = purge(&app, &batch, None, StatusCode::OK).await;
+    assert!(
+        !blocked_res["blockers"].as_array().unwrap().is_empty(),
+        "custom-renamed v7 account must block rollback: {blocked_res}"
+    );
+
+    // Restore untouched default and confirm actual purge executes cleanly.
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute(
+            "UPDATE accounts SET is_name_custom = 0 WHERE id = ?1",
+            [acct_id],
+        )
+        .unwrap();
+    let done = purge(&app, &batch, Some(&rev), StatusCode::OK).await;
+    assert_eq!(done["redo"], false, "{done}");
+    assert_eq!(count(&state, "SELECT COUNT(*) FROM accounts"), 0);
+}
+
+#[tokio::test]
+async fn astra_m9_monarch_import_detects_duplicates_in_hidden_accounts() {
+    let (state, app) = fixture();
+    // Hide acct-checking; it already holds 'original' (-2.25 on 2025-03-01 SQ *BEANS).
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute("UPDATE accounts SET is_hidden = 1 WHERE id = 'acct-checking'", [])
+        .unwrap();
+
+    let transactions = csv(
+        "Id,Date,Merchant,Category,Account,Amount,Original Statement,Notes,Tags\n\
+         a,2025-03-01,Beans,Shopping,Spending,-2.25,SQ *BEANS,Note,",
+    );
+    let input = json!({
+        "files": [transactions],
+        "mappings": { "Spending": { "target": "acct-checking" } }
+    });
+    let plan = preview(&app, &input).await;
+    assert_eq!(
+        plan["summary"]["matched_rows"], 1,
+        "hidden account transactions must still participate in Monarch duplicate matching: {plan}"
+    );
+    assert_eq!(plan["summary"]["new_rows"], 0, "{plan}");
+}

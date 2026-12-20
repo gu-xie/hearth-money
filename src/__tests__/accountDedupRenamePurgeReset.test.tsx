@@ -183,7 +183,8 @@ describe("Account rename, joint-account dedup links, connection purge, and Reset
     fireEvent.click(openBtn);
 
     await waitFor(() => expect(screen.getByText(/412/)).toBeInTheDocument());
-    expect(screen.getByRole("link", { name: /Export JSON/i })).toHaveAttribute("href", "/api/v1/export/json");
+    expect(screen.getByRole("button", { name: /Export JSON/i })).toBeInTheDocument();
+    expect(screen.getByText(/partial JSON backup/i)).toBeInTheDocument();
 
     const confirmBtn = screen.getByTestId("confirm-reset-vault-btn");
     expect(confirmBtn).toBeDisabled();
@@ -195,8 +196,14 @@ describe("Account rename, joint-account dedup links, connection purge, and Reset
     });
     expect(confirmBtn).toBeDisabled();
 
-    // Check second box + optional AI keys + exact phrase -> enabled!
+    // Check second box + padded whitespace phrase -> still disabled (exact match required)
     fireEvent.click(screen.getByLabelText(/I have exported a backup/i));
+    fireEvent.change(screen.getByLabelText(/Type RESET VAULT to confirm/i), {
+      target: { value: " RESET VAULT " },
+    });
+    expect(confirmBtn).toBeDisabled();
+
+    // Optional AI keys + exact phrase -> enabled!
     fireEvent.click(screen.getByLabelText(/Also remove saved AI provider API keys/i));
     fireEvent.change(screen.getByLabelText(/Type RESET VAULT to confirm/i), {
       target: { value: "RESET VAULT" },
@@ -211,5 +218,58 @@ describe("Account rename, joint-account dedup links, connection purge, and Reset
         clear_ai_keys: true,
       }),
     );
+  });
+
+  it("Astra M11: discards stale purge preview from a previously opened feed and blocks purge until current preview resolves", async () => {
+    const connA: Connection = { ...sampleConn, id: "conn-a", display_name: "Feed A" };
+    const connB: Connection = { ...sampleConn, id: "conn-b", display_name: "Feed B" };
+    vi.spyOn(api, "getAccounts").mockResolvedValue([sampleAccount]);
+    vi.spyOn(api, "getConnections").mockResolvedValue([connA, connB]);
+    vi.spyOn(api, "getSyncSettings").mockResolvedValue({ enabled: true, interval_minutes: 360, lookback_days: 90 });
+    vi.spyOn(api, "getConnectionLinks").mockResolvedValue([]);
+
+    let resolveA!: (val: Awaited<ReturnType<typeof api.getConnectionPurgePreview>>) => void;
+    let resolveB!: (val: Awaited<ReturnType<typeof api.getConnectionPurgePreview>>) => void;
+    vi.spyOn(api, "getConnectionPurgePreview").mockImplementation((id) => {
+      if (id === "conn-a") {
+        return new Promise((res) => { resolveA = res; });
+      }
+      return new Promise((res) => { resolveB = res; });
+    });
+
+    render(<AppProvider><AccountsPage /></AppProvider>);
+    fireEvent.click(await screen.findByLabelText("Remove Feed A"));
+    fireEvent.click(screen.getByLabelText("Close remove feed dialog"));
+    fireEvent.click(screen.getByLabelText("Remove Feed B"));
+
+    // Select purge while Feed B preview is still loading -> confirm button stays disabled
+    fireEvent.click(screen.getByLabelText(/Disconnect & purge accounts and historical transactions/i));
+    expect(screen.getByTestId("confirm-remove-connection-btn")).toBeDisabled();
+
+    // Feed A's stale response arrives late -> must be discarded!
+    resolveA({
+      connection_id: "conn-a",
+      display_name: "Feed A",
+      account_count: 9,
+      transaction_count: 999,
+      balance_count: 99,
+      linked_joint_account_count: 0,
+      accounts: [],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByText(/999/)).toBeNull();
+    expect(screen.getByTestId("confirm-remove-connection-btn")).toBeDisabled();
+
+    // Feed B's real response arrives -> displays Feed B's exact counts
+    resolveB({
+      connection_id: "conn-b",
+      display_name: "Feed B",
+      account_count: 1,
+      transaction_count: 42,
+      balance_count: 5,
+      linked_joint_account_count: 0,
+      accounts: [],
+    });
+    await waitFor(() => expect(screen.getByText(/42/)).toBeInTheDocument());
   });
 });

@@ -148,9 +148,9 @@ async fn reset_vault(
     Json(req): Json<ResetVaultRequest>,
 ) -> ApiResult<Json<ResetVaultResponse>> {
     require_admin(&user)?;
-    if !req.acknowledge_permanent || req.confirm_phrase.trim() != "RESET VAULT" {
+    if !req.acknowledge_permanent || req.confirm_phrase != "RESET VAULT" {
         return Err(ApiError::bad_request(
-            "Explicit confirmation required: set acknowledge_permanent=true and confirm_phrase=\"RESET VAULT\".",
+            "Explicit confirmation required: set acknowledge_permanent=true and exact confirm_phrase=\"RESET VAULT\".",
         ));
     }
 
@@ -191,24 +191,33 @@ async fn reset_vault(
              DELETE FROM op_log;
              DELETE FROM network_log;
              DELETE FROM categories;
+             DELETE FROM secrets WHERE key LIKE 'connector.%' OR key LIKE 'plaid.byo.%';
              INSERT INTO transactions_fts(transactions_fts) VALUES('rebuild');",
         )?;
+        if req.clear_ai_keys {
+            tx.execute("DELETE FROM secrets WHERE key LIKE 'ai.%'", [])?;
+        }
         seed_default_categories_if_empty(&tx)?;
         tx.commit()?;
         (accts, txs, conns, imports)
     };
 
-    // Purge all bank connector secrets (and optionally AI provider keys).
+    // Also purge matching keys from non-SQL secret stores (e.g. in-memory test stores).
     for key in state.vault.list_keys()? {
-        if key.starts_with("connector.") || (req.clear_ai_keys && key.starts_with("ai.")) {
-            let _ = state.vault.delete(&key);
+        if key.starts_with("connector.")
+            || key.starts_with("plaid.byo.")
+            || (req.clear_ai_keys && key.starts_with("ai."))
+        {
+            state.vault.delete(&key)?;
         }
     }
+    // Clear cached Plaid BYO flag so CSP and Plaid endpoints immediately reflect the wiped state.
+    state.set_plaid_byo_configured(false);
     if req.clear_ai_keys {
         if let Ok(mut cfg) = state.config.write() {
             cfg.ai = hearth_core::config::AiConfig::default();
         }
-        let _ = state.rebuild_ai_providers();
+        state.rebuild_ai_providers()?;
     }
 
     state.emit_event(

@@ -16,13 +16,14 @@ export const ResetVaultCard: React.FC<ResetVaultCardProps> = ({
   disabled = false,
   disabledReason,
 }) => {
-  const { currentUser, pushToast, triggerRefresh } = useApp();
+  const { currentUser, demoMode, pushToast, triggerRefresh } = useApp();
   const isAdmin = currentUser?.role === "admin";
 
   const [modalOpen, setModalOpen] = useState(false);
   const [loadingSummary, setLoadingSummary] = useState(false);
   const [summary, setSummary] = useState<VaultResetSummary | null>(null);
   const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [exportingBackup, setExportingBackup] = useState(false);
 
   const [ackPermanent, setAckPermanent] = useState(false);
   const [ackBackup, setAckBackup] = useState(false);
@@ -85,8 +86,61 @@ export const ResetVaultCard: React.FC<ResetVaultCardProps> = ({
   const canSubmit =
     ackPermanent &&
     ackBackup &&
-    confirmPhrase.trim() === REQUIRED_PHRASE &&
+    confirmPhrase === REQUIRED_PHRASE &&
     !resetting;
+
+  const handleDownloadBackup = async () => {
+    if (exportingBackup) return;
+    setExportingBackup(true);
+    try {
+      let blob: Blob;
+      if (demoMode) {
+        const [accounts, transactions, categories, rules] = await Promise.all([
+          api.getAccounts(),
+          api.getTransactions(),
+          api.getCategories(),
+          api.getRules(),
+        ]);
+        blob = new Blob(
+          [
+            JSON.stringify(
+              { exported_at: new Date().toISOString(), demo: true, accounts, transactions, categories, rules },
+              null,
+              2,
+            ),
+          ],
+          { type: "application/json" },
+        );
+      } else {
+        const res = await fetch(api.getExportJsonUrl(), { credentials: "include" });
+        if (!res.ok) {
+          let msg = `Export failed (HTTP ${res.status})`;
+          try {
+            const errJson = (await res.json()) as { error?: string; message?: string };
+            if (errJson?.error || errJson?.message) msg = errJson.error ?? errJson.message ?? msg;
+          } catch {
+            // ignore parse error
+          }
+          pushToast(msg);
+          return;
+        }
+        blob = await res.blob();
+      }
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = "hearth-export.json";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      pushToast("Downloaded hearth-export.json");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Failed to export JSON backup");
+    } finally {
+      setExportingBackup(false);
+    }
+  };
 
   const handleReset = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -95,7 +149,7 @@ export const ResetVaultCard: React.FC<ResetVaultCardProps> = ({
     setResetError(null);
     try {
       const res = await api.resetVault({
-        confirm_phrase: confirmPhrase.trim(),
+        confirm_phrase: confirmPhrase,
         acknowledge_permanent: true,
         clear_ai_keys: clearAiKeys,
       });
@@ -246,19 +300,20 @@ export const ResetVaultCard: React.FC<ResetVaultCardProps> = ({
               >
                 <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
                   <strong style={{ color: "var(--text-primary)", display: "block" }}>
-                    Recommended: Download a backup first
+                    Recommended: Download a partial JSON backup first
                   </strong>
-                  Save a full JSON snapshot of your ledger before wiping.
+                  Exports your visible accounts, transactions, categories, tags, rules, and recurring series (excludes other members&apos; private accounts, balance history, saved reports, and Monarch import history).
                 </div>
-                <a
-                  href="/api/v1/export/json"
-                  download="hearth-export.json"
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadBackup()}
+                  disabled={exportingBackup || resetting}
                   className="btn btn-sm"
-                  style={{ flexShrink: 0, textDecoration: "none" }}
+                  style={{ flexShrink: 0 }}
                 >
                   <Icon name="arrow-up-right" size={12} />
-                  <span>Export JSON</span>
-                </a>
+                  <span>{exportingBackup ? "Exporting…" : "Export JSON"}</span>
+                </button>
               </div>
 
               <div style={{ display: "flex", flexDirection: "column", gap: 9, fontSize: 13 }}>
