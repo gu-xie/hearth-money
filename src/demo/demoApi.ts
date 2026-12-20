@@ -3244,8 +3244,8 @@ export const demoApi = {
   },
 
   async commitMonarch(input: MonarchInput, revision: string) {
-    const { summary, created_categories } = demoMigration(state, input, matchesRule, revision);
-    return { summary, created_categories };
+    const { summary, created_categories, session_tag } = demoMigration(state, input, matchesRule, revision);
+    return { summary, created_categories, ...(session_tag ? { session_tag } : {}) };
   },
 
   async previewImport(content: string, format: ImportPreviewResponse["format"] = "monarch_csv"): Promise<ImportPreviewResponse> {

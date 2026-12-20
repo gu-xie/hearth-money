@@ -229,9 +229,11 @@ export function demoBankMatch(state: Ledger, id: string): AccountCandidate | nul
 
 export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (t: Transaction, r: Rule) => boolean, revision?: string) {
   const options = demoOptions(state);
+  const sessionTag = input.session_tag?.trim() || null;
   const plan: MonarchPreview = {
     revision: "", files: [], accounts: [], categories: Object.create(null), rows: [], balance_conflicts: [],
     warnings: [], blockers: [], created_categories: [], created_tags: [],
+    ...(sessionTag ? { session_tag: sessionTag } : {}),
     summary: {
       new_rows: 0, matched_rows: 0, repeated_rows: 0, pending_rows: 0, excluded_rows: 0, needs_review: 0,
       updated_rows: 0, linked_rows: 0, balance_new: 0, balance_duplicates: 0, balance_conflicts: 0, balance_replaced: 0,
@@ -613,6 +615,12 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
     for (const name of (input.skip_tags && !e.previous) || tx.is_hidden ? [] : e.tags) {
       let tag = tags.find((tag) => key(tag.name) === key(name));
       if (!tag) { tag = { id: id(), name, color: "#6cc0f5" }; tags.push(tag); plan.created_tags.push(name); }
+      if (!tx.tag_ids.includes(tag.id)) { tx.tag_ids.push(tag.id); summary.tags_added++; }
+      if (account.visibility === "private" && plan.created_tags.includes(tag.name)) sharedNames = true;
+    }
+    if (sessionTag && !tx.is_hidden) {
+      let tag = tags.find((tag) => key(tag.name) === key(sessionTag));
+      if (!tag) { tag = { id: id(), name: sessionTag, color: "#6cc0f5" }; tags.push(tag); plan.created_tags.push(sessionTag); }
       if (!tx.tag_ids.includes(tag.id)) { tx.tag_ids.push(tag.id); summary.tags_added++; }
       if (account.visibility === "private" && plan.created_tags.includes(tag.name)) sharedNames = true;
     }

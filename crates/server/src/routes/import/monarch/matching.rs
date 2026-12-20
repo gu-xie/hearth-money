@@ -1147,6 +1147,24 @@ impl Plan {
                     }
                 }
             }
+            if !tx.is_hidden {
+                if let Some(batch_tag) = self.session_tag.as_deref() {
+                    let batch_key = key(batch_tag);
+                    let id = known_tags.entry(batch_key.clone()).or_insert_with(|| {
+                        let id = format!("tag-{}", Uuid::new_v4());
+                        self.create_tags.insert(id.clone(), batch_tag.to_string());
+                        id
+                    });
+                    if !tx.tag_ids.contains(id) {
+                        new_tags.push(id.clone());
+                        tx.tag_ids.push(id.clone());
+                        self.preview.summary.tags_added += 1;
+                    }
+                    if !row.tags.iter().any(|t| key(t) == batch_key) {
+                        row.tags.push(batch_tag.to_string());
+                    }
+                }
+            }
             if confirmed_merge == Some(HistoryMerge::Split) {
                 tx.is_hidden = true;
                 tx.is_reviewed = true;

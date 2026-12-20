@@ -2071,3 +2071,301 @@ async fn dense_all_ineligible_nearby_scan_stays_bounded() {
         "dense all-ineligible nearby preview too slow: {elapsed_ms}ms"
     );
 }
+
+#[tokio::test]
+async fn decision_account_structural_clues_send_booleans_without_digits_or_pii() {
+    use axum::{routing::post, Json};
+    use hearth_core::config::{DecisionEndpointConfig, DecisionRouterMode};
+    use std::sync::{Arc, Mutex};
+
+    let (state, app) = fixture();
+    let wire = Arc::new(Mutex::new(Vec::new()));
+    let requests = wire.clone();
+    let service = Router::new().route(
+        "/decide",
+        post(move |Json(body): Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                let label = if body["context"]["starts_with_year"] == true {
+                    "vehicle"
+                } else if body["context"]["starts_with_street_number"] == true
+                    && body["context"]["has_balances"] == true
+                    && body["context"]["has_transactions"] == false
+                {
+                    "real_estate"
+                } else {
+                    "unsure"
+                };
+                requests.lock().unwrap().push(body);
+                Json(json!({"label":label,"confidence":0.95}))
+            }
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/decide", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(socket, service).await.unwrap();
+    });
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.privacy.local_only_mode = true;
+        cfg.ai.decision.mode = DecisionRouterMode::JevCompatible;
+        cfg.ai.decision.primary = Some(DecisionEndpointConfig {
+            provider_id: "local".into(),
+            kind: DecisionRouterMode::JevCompatible,
+            endpoint,
+            model: "fixture".into(),
+            secret_key_name: None,
+        });
+    }
+    let disclosure =
+        call(&app, "import/monarch", None, StatusCode::OK).await["decision_review"].clone();
+    let result = call(
+        &app,
+        "import/monarch/decisions",
+        Some(json!({
+            "consent": disclosure["revision"],
+            "questions": [
+                {
+                    "kind": "account",
+                    "name": "2024 Lexus GX Luxury",
+                    "institution": "",
+                    "declared_type": "",
+                    "subtype": "",
+                    "balance": "positive",
+                    "has_transactions": false,
+                    "has_balances": true,
+                    "starts_with_year": true,
+                    "starts_with_number": true
+                },
+                {
+                    "kind": "account",
+                    "name": "10206 Hunters Run Dr",
+                    "institution": "Private #8811",
+                    "declared_type": "",
+                    "subtype": "",
+                    "balance": "positive",
+                    "has_transactions": false,
+                    "has_balances": true,
+                    "starts_with_year": false,
+                    "starts_with_number": true
+                }
+            ]
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    server.abort();
+    assert_eq!(result[0]["label"], "vehicle", "{result}");
+    assert_eq!(result[1]["label"], "real_estate", "{result}");
+
+    let bodies = wire.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    for body in bodies.iter() {
+        let ctx = &body["context"];
+        assert!(ctx["has_transactions"].is_boolean(), "{ctx}");
+        assert!(ctx["has_balances"].is_boolean(), "{ctx}");
+        assert!(ctx["starts_with_year"].is_boolean(), "{ctx}");
+        assert!(ctx["starts_with_street_number"].is_boolean(), "{ctx}");
+        let prompt = body["prompt"].as_str().unwrap();
+        assert!(!prompt.chars().any(char::is_numeric), "digit leaked: {prompt}");
+        let serialized = ctx.to_string();
+        for forbidden in ["2024", "10206", "8811"] {
+            assert!(!serialized.contains(forbidden), "PII leaked: {serialized}");
+        }
+    }
+    assert_eq!(bodies[0]["context"]["has_transactions"], false);
+    assert_eq!(bodies[0]["context"]["has_balances"], true);
+    assert_eq!(bodies[0]["context"]["starts_with_year"], true);
+    assert_eq!(bodies[0]["context"]["starts_with_street_number"], true);
+    assert_eq!(bodies[1]["context"]["starts_with_year"], false);
+    assert_eq!(bodies[1]["context"]["starts_with_street_number"], true);
+}
+
+#[tokio::test]
+async fn session_tag_applies_to_new_and_linked_rows_survives_skip_tags_and_reverses_on_purge() {
+    let (_, app) = fixture();
+
+    // Validation: reject >64 chars, control chars, commas, semicolons.
+    let base_csv = csv("Date,Account,Merchant,Category,Amount,Tags,ID\n2025-03-01,Spending,Beans,Coffee,-2.25,CsvTag,one");
+    for bad in [
+        "a".repeat(65),
+        "bad\ntag".to_string(),
+        "bad,tag".to_string(),
+        "bad;tag".to_string(),
+    ] {
+        call(
+            &app,
+            "import/monarch/preview",
+            Some(json!({
+                "files": [base_csv],
+                "mappings": {"Spending": {"target": "acct-checking"}},
+                "session_tag": bad
+            })),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+
+    // Whitespace-only session_tag normalizes to None.
+    let blank_input = json!({
+        "files": [base_csv],
+        "mappings": {"Spending": {"target": "acct-checking"}},
+        "skip_tags": true,
+        "session_tag": "   "
+    });
+    let blank_plan = preview(&app, &blank_input).await;
+    assert_eq!(blank_plan["created_tags"], json!([]));
+    let blank_receipt = commit(&app, &blank_input, &blank_plan, StatusCode::OK).await;
+    assert!(blank_receipt.get("session_tag").is_none(), "{blank_receipt}");
+
+    // Fresh fixture for full new + linked + private warning + search + replay + purge flow.
+    let (state, app) = fixture();
+    let input = json!({
+        "files": [
+            csv("Date,Account,Merchant,Category,Amount,Tags,ID\n\
+                2025-03-01,Spending,Beans,Coffee,-2.25,CsvIgnored,link-1\n\
+                2025-03-05,Private Card,Roaster,Coffee,-12.50,CsvIgnored,new-1\n\
+                2025-03-06,Excluded Acct,Nope,Coffee,-5.00,CsvIgnored,excl-1")
+        ],
+        "mappings": {
+            "Spending": {"target": "acct-checking"},
+            "Private Card": {"target": "new", "visibility": "private"},
+            "Excluded Acct": {"target": "skip"}
+        },
+        "skip_tags": true,
+        "session_tag": "  monarch-2026-12  "
+    });
+    let plan = preview(&app, &input).await;
+    assert_eq!(plan["created_tags"], json!(["monarch-2026-12"]), "{plan}");
+    assert_eq!(plan["summary"]["tags_added"], 2, "{plan}");
+    assert_eq!(plan["rows"][0]["tags"], json!(["CsvIgnored", "monarch-2026-12"]));
+    assert_eq!(plan["rows"][1]["tags"], json!(["CsvIgnored", "monarch-2026-12"]));
+    assert_eq!(plan["rows"][2]["tags"], json!(["CsvIgnored"]));
+    assert!(
+        plan["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("visible to your household"))),
+        "expected private-account household visibility warning: {}",
+        plan["warnings"]
+    );
+
+    let receipt = commit(&app, &input, &plan, StatusCode::OK).await;
+    assert_eq!(receipt["session_tag"], "monarch-2026-12", "{receipt}");
+    assert_eq!(
+        count(&state, "SELECT count(*) FROM tags WHERE name='monarch-2026-12'"),
+        1
+    );
+    assert_eq!(
+        count(&state, "SELECT count(*) FROM tags WHERE name='CsvIgnored'"),
+        0
+    );
+    assert_eq!(
+        count(
+            &state,
+            "SELECT count(*) FROM transaction_tags tt JOIN tags t ON t.id=tt.tag_id WHERE t.name='monarch-2026-12'"
+        ),
+        2
+    );
+
+    // Searchable via transactions?q=tag:monarch-2026-12
+    let searched = call(
+        &app,
+        "transactions?q=tag:monarch-2026-12",
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let items = searched["transactions"]
+        .as_array()
+        .or_else(|| searched["items"].as_array())
+        .or_else(|| searched.as_array())
+        .expect("transactions list");
+    assert_eq!(items.len(), 2, "{searched}");
+
+    // Replay with same session_tag adds 0 duplicate tags.
+    let replay_same = preview(&app, &input).await;
+    assert_eq!(replay_same["created_tags"], json!([]));
+    assert_eq!(replay_same["summary"]["tags_added"], 0);
+    commit(&app, &input, &replay_same, StatusCode::OK).await;
+    assert_eq!(
+        count(
+            &state,
+            "SELECT count(*) FROM transaction_tags tt JOIN tags t ON t.id=tt.tag_id WHERE t.name='monarch-2026-12'"
+        ),
+        2
+    );
+
+    // Replay with no session_tag adds 0 duplicate tags.
+    let mut input_no_tag = input.clone();
+    input_no_tag.as_object_mut().unwrap().remove("session_tag");
+    let replay_none = preview(&app, &input_no_tag).await;
+    assert_eq!(replay_none["summary"]["tags_added"], 0);
+    let replay_receipt = commit(&app, &input_no_tag, &replay_none, StatusCode::OK).await;
+    assert!(replay_receipt.get("session_tag").is_none());
+
+    // Purge removes both transaction_tags rows AND the newly created tag row cleanly.
+    let batch = list(&app).await[0].clone();
+    let p = purge(&app, &batch, None, StatusCode::OK).await;
+    assert_eq!(p["blockers"], json!([]), "{p}");
+    purge(&app, &batch, Some(&p["revision"]), StatusCode::OK).await;
+    assert_eq!(
+        count(&state, "SELECT count(*) FROM tags WHERE name='monarch-2026-12'"),
+        0
+    );
+    assert_eq!(
+        count(
+            &state,
+            "SELECT count(*) FROM transaction_tags tt JOIN tags t ON t.id=tt.tag_id WHERE t.name='monarch-2026-12'"
+        ),
+        0
+    );
+    assert_eq!(count(&state, "SELECT count(*) FROM transaction_tags"), 1);
+    assert_eq!(count(&state, "SELECT count(*) FROM transactions"), 1);
+    assert_eq!(
+        count(&state, "SELECT count(*) FROM pragma_foreign_key_check"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn import_history_item_round_trips_accounts_progress() {
+    let (_, app) = fixture();
+    let input = mixed();
+
+    // Draft without accounts_reviewed / accounts_total omits both fields.
+    let without = call(
+        &app,
+        HISTORY,
+        Some(json!({"input": input, "progress": {"step": "accounts"}})),
+        StatusCode::OK,
+    )
+    .await;
+    let items = list(&app).await;
+    assert!(items[0].get("accounts_reviewed").is_none(), "{}", items[0]);
+    assert!(items[0].get("accounts_total").is_none(), "{}", items[0]);
+
+    // Update draft with accounts_reviewed and accounts_total and verify round-trip.
+    call(
+        &app,
+        HISTORY,
+        Some(json!({
+            "draft": without,
+            "input": {"mappings": input["mappings"]},
+            "progress": {
+                "step": "accounts",
+                "remaining": 1,
+                "accounts_reviewed": 2,
+                "accounts_total": 5
+            }
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    let updated = list(&app).await;
+    assert_eq!(updated[0]["accounts_reviewed"], 2, "{}", updated[0]);
+    assert_eq!(updated[0]["accounts_total"], 5, "{}", updated[0]);
+    assert_eq!(updated[0]["remaining"], 1, "{}", updated[0]);
+}

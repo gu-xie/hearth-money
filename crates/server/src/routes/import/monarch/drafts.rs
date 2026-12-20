@@ -55,6 +55,10 @@ struct Progress {
     automatic: Vec<String>,
     #[serde(default)]
     remaining: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accounts_reviewed: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accounts_total: Option<usize>,
     #[serde(default)]
     revision: String,
     account: Option<String>,
@@ -80,27 +84,57 @@ fn changed() -> ApiError {
     ApiError::conflict("This saved import changed in another session. Reopen the latest version or save your work as a copy.")
 }
 
+#[derive(Serialize)]
+struct ImportHistoryItem {
+    id: String,
+    version: i64,
+    name: String,
+    file_count: i64,
+    updated_at: String,
+    saved: bool,
+    step: Option<String>,
+    remaining: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accounts_reviewed: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accounts_total: Option<usize>,
+    summary: Option<Value>,
+}
+
 async fn list(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
-) -> ApiResult<Json<Vec<Value>>> {
+) -> ApiResult<Json<Vec<ImportHistoryItem>>> {
     let db = state.lock_db()?;
     // Never fetch CSV content or row-level choices just to render the list.
     let mut stmt = db.conn().prepare(
         "SELECT id, version, name, file_count, updated_at, choices_json IS NOT NULL,
-                json_extract(progress_json, '$.step'), json_extract(progress_json, '$.remaining'), summary_json
+                json_extract(progress_json, '$.step'), json_extract(progress_json, '$.remaining'),
+                json_extract(progress_json, '$.accounts_reviewed'),
+                json_extract(progress_json, '$.accounts_total'),
+                summary_json
          FROM monarch_imports WHERE user_id=?1 ORDER BY updated_at DESC, id"
     )?;
     let rows = stmt
         .query_map([user.id], |row| {
-            let summary = row.get::<_, Option<String>>(8)?;
-            Ok(json!({
-                "id":row.get::<_,String>(0)?, "version":row.get::<_,i64>(1)?,
-                "name":row.get::<_,String>(2)?, "file_count":row.get::<_,i64>(3)?,
-                "updated_at":row.get::<_,String>(4)?, "saved":row.get::<_,bool>(5)?,
-                "step":row.get::<_,Option<String>>(6)?, "remaining":row.get::<_,Option<i64>>(7)?,
-                "summary":summary.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
-            }))
+            let summary = row.get::<_, Option<String>>(10)?;
+            Ok(ImportHistoryItem {
+                id: row.get(0)?,
+                version: row.get(1)?,
+                name: row.get(2)?,
+                file_count: row.get(3)?,
+                updated_at: row.get(4)?,
+                saved: row.get(5)?,
+                step: row.get(6)?,
+                remaining: row.get(7)?,
+                accounts_reviewed: row
+                    .get::<_, Option<i64>>(8)?
+                    .and_then(|v| usize::try_from(v).ok()),
+                accounts_total: row
+                    .get::<_, Option<i64>>(9)?
+                    .and_then(|v| usize::try_from(v).ok()),
+                summary: summary.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+            })
         })?
         .collect::<Result<_, _>>()?;
     Ok(Json(rows))

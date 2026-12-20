@@ -1,5 +1,49 @@
-import type { Account } from "../../contracts/types";
-import type { AccountMapping, MonarchAccount, MonarchInput, MonarchPreview } from "../../contracts/monarch";
+import type { Account, AccountType } from "../../contracts/types";
+import { assetLabels, isAssetKind } from "../../contracts/assets";
+import type { AccountMapping, MonarchAccount, MonarchInput, MonarchOptions, MonarchPreview } from "../../contracts/monarch";
+
+export const accountTypes: Record<AccountType, string> = {
+  checking: "Checking", savings: "Savings", credit: "Credit card", cash: "Cash",
+  investment: "Investment", loan: "Loan", mortgage: "Mortgage", other: "Other",
+};
+
+export function typeChoice(value: string): Partial<AccountMapping> {
+  return isAssetKind(value) ? { account_type: "other", asset_kind: value }
+    : { account_type: value as AccountType, asset_kind: null };
+}
+
+export const typeLabel = (value: string) =>
+  isAssetKind(value) ? assetLabels[value] : Object.hasOwn(accountTypes, value) ? accountTypes[value as AccountType] : null;
+
+export interface AutoFillBadge {
+  confidence: number;
+  typeLabel?: string;
+  inverted?: boolean;
+  closedOn?: string;
+}
+
+export function autoFillBadgeText(badge: AutoFillBadge): string {
+  return badge.confidence > 0
+    ? "Auto-filled · Decision API " + Math.round(badge.confidence * 100) + "%"
+    : "Auto-filled · Export metadata";
+}
+
+export function accountBulkStatus(a: MonarchAccount, options: Pick<MonarchOptions, "accounts" | "manual_ids">): {
+  ready: boolean;
+  reason?: string;
+} {
+  if (!a.target) return { ready: false, reason: "Needs a destination" };
+  if (a.issues?.length) return { ready: false, reason: a.issues[0] };
+  if (a.metadata?.status === "conflict") return { ready: false, reason: "Conflicting status or closing date" };
+  const selectedCandidate = (a.candidates ?? []).find((c) => c.id === a.target);
+  if (selectedCandidate?.signals.includes("conflict")) return { ready: false, reason: "Conflicting match signals" };
+  const selected = options.accounts.find((item) => item.id === a.target);
+  const prior = options.accounts.find((item) => item.id === a.remembered_id);
+  if (prior && options.manual_ids.includes(prior.id) && selected && selected.id !== prior.id) {
+    return { ready: false, reason: "Link existing history first" };
+  }
+  return { ready: true };
+}
 
 // Some single-account exports omit the account column. A filename can
 // prefill the assignment, but it still needs an explicit Assign action.

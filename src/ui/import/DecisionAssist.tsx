@@ -9,9 +9,20 @@ export function accountQuestions(a: MonarchAccount): ReviewQuestion[] {
   const m = a.metadata;
   const questions: ReviewQuestion[] = [];
   if (a.target === "new" || !a.target) {
+    const trimmed = a.name.trim();
+    const starts_with_year = /^(19[89]\d|20[0-3]\d)\b/.test(trimmed);
+    const starts_with_number = /^\d{1,6}\s+[A-Za-z]/.test(trimmed) && !starts_with_year;
     questions.push({
-      kind: "account", name: a.name, institution: m.institution ?? "", declared_type: m.kind ?? "", subtype: m.subtype ?? "",
+      kind: "account",
+      name: a.name,
+      institution: m.institution ?? "",
+      declared_type: m.kind ?? "",
+      subtype: m.subtype ?? "",
       balance: a.latest_balance === null ? "unknown" : a.latest_balance === 0 ? "zero" : a.latest_balance < 0 ? "negative" : "positive",
+      has_transactions: a.transactions > 0,
+      has_balances: a.balances > 0,
+      starts_with_year,
+      starts_with_number,
     });
   }
   if (m.status === "unknown" && (m.closed_label || (m.ended_early && a.latest_balance === 0))) {
@@ -36,7 +47,8 @@ export function pairQuestion(row: MonarchRow): ReviewQuestion | undefined {
 }
 
 export const confidence = (answer: ReviewAnswer) => Math.round(answer.confidence * 100) + "%";
-const key = (q: ReviewQuestion) => JSON.stringify(q);
+export const questionKey = (q: ReviewQuestion) => JSON.stringify(q);
+const key = questionKey;
 
 function redactText(value: string): string {
   return value.replace(/\d{2,}/g, "••").trim();
@@ -79,8 +91,9 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
     return () => { active.current?.abort(); active.current = null; };
   }, [provider?.revision]);
   const answer = (question?: ReviewQuestion) => question ? answers.get(key(question)) : undefined;
-  const run = async (questions: ReviewQuestion[]) => {
-    if (!provider || active.current || !questions.length) return;
+  const run = async (questions: ReviewQuestion[]): Promise<Map<string, ReviewAnswer>> => {
+    const collected = new Map<string, ReviewAnswer>();
+    if (!provider || active.current || !questions.length) return collected;
     const request = new AbortController();
     active.current = request;
     setError("");
@@ -90,20 +103,26 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
     setRunning({ total: questions.length, completed: 0 });
     try {
       for (let at = 0; at < questions.length; at += 8) {
+        if (request.signal.aborted) break;
         const batch = questions.slice(at, at + 8);
         const results = await api.reviewMonarch(provider.revision, batch, request.signal);
-        if (request.signal.aborted) return;
+        if (request.signal.aborted) break;
         const updates = new Map<string, ReviewAnswer>();
         batch.forEach((q, i) => {
           const result = results[i];
-          if (result) { updates.set(key(q), result); successes++; }
-          else failures++;
+          if (result) {
+            const k = key(q);
+            updates.set(k, result);
+            collected.set(k, result);
+            successes++;
+          } else failures++;
         });
-        setAnswers((prior) => new Map([...prior, ...updates]));
+        if (updates.size) {
+          setAnswers((prior) => new Map([...prior, ...updates]));
+        }
         setRunning({ total: questions.length, completed: at + batch.length });
-        if (!updates.size) break;
       }
-      if (failures) {
+      if (failures && !request.signal.aborted) {
         setError(successes === 0
           ? "Suggestions were unavailable. You can retry or continue manually."
           : "Some suggestions were unavailable. You can retry the remaining questions or continue manually.");
@@ -116,19 +135,21 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
     } finally {
       if (active.current === request) { active.current = null; setRunning(undefined); }
     }
+    return collected;
   };
   return { provider, answer, run, running, error, conflict, stop: () => active.current?.abort() };
 }
 
 export type Advisor = ReturnType<typeof useDecisionAssist>;
 
-export function DecisionAssist({ advisor, questions, accounts = false, disabled, skippedStatementCount = 0, onRefresh }: {
+export function DecisionAssist({ advisor, questions, accounts = false, disabled, skippedStatementCount = 0, onRefresh, onRunComplete }: {
   advisor: Advisor;
   questions: ReviewQuestion[];
   accounts?: boolean;
   disabled: boolean;
   skippedStatementCount?: number;
   onRefresh?: () => void;
+  onRunComplete?: (collected: Map<string, ReviewAnswer>) => void;
 }) {
   const [confirm, setConfirm] = useState(false);
   const disclosureId = useId();
@@ -160,7 +181,9 @@ export function DecisionAssist({ advisor, questions, accounts = false, disabled,
   return <div className="decision-assist">
     <div className="migration-inline">
       {running ? <>
-        <span role="status">{running.completed} of {running.total} questions checked</span>
+        <span role="status">{accounts
+          ? "Checking " + running.completed + " of " + running.total + "…"
+          : running.completed + " of " + running.total + " questions checked"}</span>
         <button className="btn btn-sm" onClick={advisor.stop}>Stop</button>
       </> : <button ref={triggerRef} type="button" className="btn btn-sm" aria-expanded={confirm}
         aria-controls={confirm ? disclosureId : undefined} disabled={disabled} onClick={() => setConfirm(!confirm)}>
@@ -172,14 +195,19 @@ export function DecisionAssist({ advisor, questions, accounts = false, disabled,
       <strong>{providerTitle(provider)}</strong>
       {reviewed > 0 && <p>{countLabel(suggested, "suggestion")} · {reviewed - suggested} unsure across {countLabel(reviewed, "unique question")}.</p>}
       <p>{accounts
-        ? "Use account labels, institution, type, subtype, balance sign and activity clues to suggest types and flag possible closures. You choose any closing date."
+        ? "Use account labels, institution, type, subtype, balance sign and activity clues to classify types, flip debt balance signs, and suggest closing dates on new manual accounts. You can undo auto-fill in one click."
         : "Compare merchant names and days apart for eligible pairs with equal signed amounts. The current filters limit which pairs are checked."}</p>
       {skippedStatementCount > 0 && <p>{countLabel(skippedStatementCount, "row")} using Original Statement text {skippedStatementCount === 1 ? "is" : "are"} excluded from this batch and kept for manual review.</p>}
       {samples.length > 0 && <p>Sample preview (digits redacted): {samples.join(" · ")}{ask.length > samples.length ? " · +" + (ask.length - samples.length) + " more" : ""}</p>}
-      <p>Numeric identifiers are stripped. No amounts, dates, notes or files are sent to the provider. {provider.demo ? "The demo stays on this device." : "The provider may charge for requests."} Suggestions never change your ledger.</p>
+      <p>Numeric identifiers are stripped. No amounts, dates, notes or files are sent to the provider. {provider.demo ? "The demo stays on this device." : "The provider may charge for requests."} {accounts ? "Existing accounts are never modified." : "Suggestions never change your ledger."}</p>
       <div className="migration-inline">
-        {!!ask.length && <button type="button" className="btn btn-sm" disabled={disabled} onClick={() => { setConfirm(false); void advisor.run(ask); }}>
-          Check {countLabel(ask.length, "question")}
+        {!!ask.length && <button type="button" className="btn btn-sm" disabled={disabled} onClick={() => {
+          setConfirm(false);
+          void advisor.run(ask).then((collected) => {
+            if (onRunComplete) onRunComplete(collected);
+          });
+        }}>
+          {accounts ? "Classify & prefill " : "Check "}{countLabel(ask.length, "question")}
         </button>}
         <button type="button" className="migration-link" onClick={closeDisclosure}>{ask.length ? "Cancel" : "Close"}</button>
       </div>

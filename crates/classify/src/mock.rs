@@ -46,12 +46,148 @@ impl MockDecisionProvider {
             }
             "monarch_account_status" => Some(if req.context["closure_in_label"] == true { "closed" } else { "unsure" }),
             "monarch_account_type" => {
-                let fields = ["type","subtype","product"].map(|k| req.context[k].as_str().unwrap_or_default());
+                let fields = ["type", "subtype", "product"]
+                    .map(|k| req.context[k].as_str().unwrap_or_default().to_ascii_lowercase());
                 let value = fields.join(" ");
-                Some(if value.contains("brokerage") || value.contains("retirement") || value.contains("pension") {
+                let words: Vec<&str> = value
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                let has = |list: &[&str]| list.iter().any(|kw| words.contains(kw));
+                let has_transactions = req.context["has_transactions"].as_bool().unwrap_or(false);
+                let has_balances = req.context["has_balances"].as_bool().unwrap_or(false);
+                let balance_only = has_balances && !has_transactions;
+                let starts_with_year = req.context["starts_with_year"].as_bool().unwrap_or(false);
+                let starts_with_street_number = req.context["starts_with_street_number"]
+                    .as_bool()
+                    .unwrap_or(false);
+                let balance_negative = req.context["balance_sign"].as_str() == Some("negative");
+
+                const VEHICLE_MAKES: &[&str] = &[
+                    "tesla", "lexus", "toyota", "honda", "ford", "chevrolet", "chevy", "bmw",
+                    "mercedes", "audi", "porsche", "rivian", "lucid", "subaru", "mazda", "nissan",
+                    "jeep", "volvo", "acura", "infiniti", "cadillac", "gmc", "dodge", "ram",
+                    "hyundai", "kia", "volkswagen", "vw", "rover", "genesis", "polestar", "buick",
+                    "chrysler", "lincoln",
+                ];
+                const STREET_SUFFIXES: &[&str] = &[
+                    "dr", "drive", "st", "street", "ave", "avenue", "rd", "road", "ln", "lane",
+                    "ct", "court", "way", "blvd", "boulevard", "pl", "place", "cir", "circle",
+                    "trl", "trail", "pkwy", "parkway", "ter", "terrace", "loop", "stream",
+                    "creek", "ridge", "run", "heights", "pass", "bend", "cove", "crossing", "xing",
+                ];
+                const DEBT_OR_EXPENSE: &[&str] = &[
+                    "loan", "lease", "mortgage", "heloc", "line", "debt", "insurance", "payment",
+                    "rent", "hoa", "utility", "utilities",
+                ];
+                let has_debt_or_expense = has(DEBT_OR_EXPENSE);
+                let has_vehicle_make = has(VEHICLE_MAKES);
+                let has_street_suffix = has(STREET_SUFFIXES);
+
+                Some(if has(&["mortgage"]) {
+                    "mortgage"
+                } else if has(&["loan", "heloc"]) || value.contains("line of credit") {
+                    "loan"
+                } else if has(&["checking", "debit"]) {
+                    "checking"
+                } else if value.contains("education savings")
+                    || value.contains("defined benefit")
+                    || has(&[
+                        "brokerage",
+                        "retirement",
+                        "pension",
+                        "invest",
+                        "investment",
+                        "ira",
+                        "roth",
+                        "hsa",
+                        "vanguard",
+                    ])
+                {
                     "investment"
-                } else if value.contains("card") { "credit" }
-                else { req.labels.iter().find(|label| value.contains(label.as_str())).map_or("unsure",String::as_str) })
+                } else if has(&["savings", "saving", "hysa"]) || value.contains("money market") {
+                    "savings"
+                } else if has(&[
+                    "card",
+                    "sapphire",
+                    "amex",
+                    "visa",
+                    "mastercard",
+                    "discover",
+                    "freedom",
+                    "venture",
+                    "platinum",
+                    "citi",
+                    "barclays",
+                ]) || value.contains("apple card")
+                    || value.contains("charge card")
+                    || value.contains("gold card")
+                    || value.contains("capital one")
+                    || (has(&["credit"]) && !value.contains("credit union"))
+                {
+                    if has(&["auto"]) && !has(&["card"]) {
+                        "unsure"
+                    } else {
+                        "credit"
+                    }
+                } else if has(&[
+                    "dividend",
+                    "reinvestment",
+                    "espp",
+                    "rsu",
+                    "stock",
+                    "stocks",
+                    "equity",
+                    "treasury",
+                    "annuity",
+                    "fidelity",
+                    "schwab",
+                    "etrade",
+                    "robinhood",
+                    "wealthfront",
+                    "betterment",
+                    "sep",
+                    "utma",
+                    "ugma",
+                    "trust",
+                ]) || value.contains("reinvest")
+                {
+                    "investment"
+                } else if has(&["cash", "wallet"]) {
+                    "cash"
+                } else if !balance_negative
+                    && !has_debt_or_expense
+                    && (balance_only || !has_transactions)
+                    && starts_with_year
+                    && has_vehicle_make
+                {
+                    "vehicle"
+                } else if !balance_negative
+                    && !has_debt_or_expense
+                    && ((balance_only && starts_with_street_number)
+                        || (!has_transactions && starts_with_street_number && has_street_suffix))
+                {
+                    "real_estate"
+                } else if !balance_negative
+                    && !has_debt_or_expense
+                    && balance_only
+                    && has_vehicle_make
+                {
+                    "vehicle"
+                } else if !has_debt_or_expense
+                    && (has(&["home", "house", "residence", "property", "condo"])
+                        || value.contains("real estate"))
+                {
+                    "real_estate"
+                } else if !has_debt_or_expense
+                    && has(&["vehicle", "vehicles", "car", "truck", "auto", "motorcycle"])
+                {
+                    "vehicle"
+                } else if has(&["valuable", "valuables", "collectibles", "jewelry"]) {
+                    "valuable"
+                } else {
+                    "unsure"
+                })
             }
             _ => None,
         };
@@ -329,5 +465,91 @@ mod tests {
         assert_eq!(resp.privacy_scope, PrivacyScope::OnThisHost);
         assert!(!resp.leaves_device);
         assert!((12..=18).contains(&resp.latency_ms));
+    }
+
+    #[tokio::test]
+    async fn mock_provider_uses_monarch_account_structural_clues() {
+        let provider = MockDecisionProvider::default();
+        let labels: Vec<String> = [
+            "checking",
+            "savings",
+            "credit",
+            "investment",
+            "loan",
+            "mortgage",
+            "cash",
+            "real_estate",
+            "vehicle",
+            "valuable",
+            "other_asset",
+            "other",
+            "unsure",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        for (ctx, expected) in [
+            (
+                serde_json::json!({
+                    "product": "lexus gx luxury", "institution": "", "type": "", "subtype": "",
+                    "balance_sign": "positive", "has_transactions": false, "has_balances": true,
+                    "starts_with_year": true, "starts_with_street_number": true
+                }),
+                "vehicle",
+            ),
+            (
+                serde_json::json!({
+                    "product": "hunters run dr", "institution": "", "type": "", "subtype": "",
+                    "balance_sign": "positive", "has_transactions": false, "has_balances": true,
+                    "starts_with_year": false, "starts_with_street_number": true
+                }),
+                "real_estate",
+            ),
+            (
+                serde_json::json!({
+                    "product": "alv dividend", "institution": "", "type": "", "subtype": "",
+                    "balance_sign": "positive", "has_transactions": true, "has_balances": true,
+                    "starts_with_year": false, "starts_with_street_number": false
+                }),
+                "investment",
+            ),
+            (
+                serde_json::json!({
+                    "product": "apple card", "institution": "", "type": "", "subtype": "",
+                    "balance_sign": "negative", "has_transactions": true, "has_balances": true,
+                    "starts_with_year": false, "starts_with_street_number": false
+                }),
+                "credit",
+            ),
+            (
+                serde_json::json!({
+                    "product": "mystery account", "institution": "", "type": "", "subtype": "",
+                    "balance_sign": "positive", "has_transactions": false, "has_balances": true,
+                    "starts_with_year": false, "starts_with_street_number": false
+                }),
+                "unsure",
+            ),
+            (
+                serde_json::json!({
+                    "product": "hunters run dr", "institution": "", "type": "", "subtype": "",
+                    "balance_sign": "negative", "has_transactions": false, "has_balances": true,
+                    "starts_with_year": false, "starts_with_street_number": true
+                }),
+                "unsure",
+            ),
+        ] {
+            let resp = provider
+                .decide(&DecisionRequest {
+                    task: "monarch_account_type".into(),
+                    kind: DecisionKind::Choice,
+                    prompt: "test".into(),
+                    labels: labels.clone(),
+                    context: ctx.clone(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(resp.label, expected, "{ctx}");
+        }
     }
 }

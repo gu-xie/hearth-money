@@ -94,6 +94,7 @@ function AccountTotals({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
 export function ReviewStep({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
   const s = plan.summary;
   const linking = Boolean(w.input.attach);
+  const sessionTag = w.input.session_tag?.trim() || "";
   const privateHistory = plan.accounts.some((a) => a.visibility === "private" && a.target && a.target !== "skip");
   const decisions = plan.rows.filter((row) => row.resolution || row.reason === "omitted").length;
   const nearby = plan.rows.filter((row) => row.nearby?.length).length;
@@ -130,6 +131,7 @@ export function ReviewStep({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
           <p>{s.matched_rows.toLocaleString()} already in Hearth · {s.repeated_rows.toLocaleString()} repeated in files · {countLabel(s.updated_rows, "existing transaction")} updated. Existing notes stay in place. {w.input.skip_tags ? "Monarch tags are excluded." : ""}</p>
         ) : <p>Balance history only. This import won’t create transactions or change a connected account’s current balance.</p>}
         {(s.notes_added > 0 || s.tags_added > 0) && <p>Adding {[s.notes_added > 0 && countLabel(s.notes_added, "note"), s.tags_added > 0 && countLabel(s.tags_added, "tag assignment")].filter(Boolean).join(" and ")}.</p>}
+        {sessionTag && <p><span className="pill-badge tone-neutral">Session tag: {sessionTag}</span></p>}
         {s.marked_reviewed > 0 && <p>{countLabel(s.marked_reviewed, "new transaction")} will be marked as reviewed.</p>}
         {onlyMatching && !linking && <p>No new history to add. Save these matches so Hearth remembers the accounts and transactions on your next import.</p>}
         {!linking && <details className="migration-cutoff">
@@ -197,6 +199,10 @@ export function ReviewStep({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
 export function SuccessStep({ w, receipt, connect }: { w: Wizard; receipt: MonarchReceipt; connect: () => void }) {
   const { navigateToTransactions, navigateToAccounts, setRoute, pendingNetWorthHistory, pendingConnectionHealth, currentUser } = useApp();
   const s = receipt.summary;
+  const sessionTag = receipt.session_tag?.trim() || "";
+  const tagFilter = sessionTag
+    ? "tag:" + (/[\s"'()]/u.test(sessionTag) ? JSON.stringify(sessionTag) : sessionTag)
+    : "";
   const minutes = w.sync?.interval_minutes ?? 0;
   const period = minutes === 1440 ? "daily" : minutes === 60 ? "hourly" : minutes % 60 === 0 ? "every " + (minutes / 60) + " hours" : "every " + minutes + " minutes";
   const assetCount = new Set(w.preview?.accounts.filter((a) => a.asset_kind && a.target && a.target !== "skip"
@@ -222,8 +228,9 @@ export function SuccessStep({ w, receipt, connect }: { w: Wizard; receipt: Monar
         <p>{[s.recategorized > 0 && s.recategorized.toLocaleString() + " recategorized", s.marked_reviewed > 0 && s.marked_reviewed.toLocaleString() + " marked as reviewed", receipt.created_categories.length > 0 && countLabel(receipt.created_categories.length, "category", "categories") + " created", s.transfer_pairs > 0 && countLabel(s.transfer_pairs, "transfer pair"), s.invalid_rows > 0 && countLabel(s.invalid_rows, "invalid row") + " skipped"].filter(Boolean).join(" · ")}</p>
         <div className="migration-actions">
           {w.resume && <button className="btn btn-primary" onClick={w.resumeFiles}>Continue importing files</button>}
-          {s.uncategorized > 0 && <button className="btn btn-primary" onClick={() => navigateToTransactions("is:monarch is:uncategorized", "all")}>Review uncategorized</button>}
-          {s.new_rows + s.matched_rows > 0 && <button className={"btn" + (!s.uncategorized ? " btn-primary" : "")} onClick={() => navigateToTransactions("is:monarch", "all")}>View Transactions <Icon name="chevron-right" /></button>}
+          {sessionTag && <button className="btn btn-primary" onClick={() => navigateToTransactions(tagFilter, "all")}>View this batch <Icon name="chevron-right" /></button>}
+          {s.uncategorized > 0 && <button className={"btn" + (!sessionTag ? " btn-primary" : "")} onClick={() => navigateToTransactions("is:monarch is:uncategorized", "all")}>Review uncategorized</button>}
+          {s.new_rows + s.matched_rows > 0 && <button className={"btn" + (!s.uncategorized && !sessionTag ? " btn-primary" : "")} onClick={() => navigateToTransactions("is:monarch", "all")}>View Transactions <Icon name="chevron-right" /></button>}
           {s.balance_new + s.balance_duplicates + s.balance_conflicts > 0 && <button className="btn" onClick={() => { pendingNetWorthHistory.current = true; setRoute("reports"); }}>View net worth</button>}
           {assetCount > 0 && <button className="btn btn-primary" onClick={() => navigateToAccounts("property")}>Manage assets <Icon name="chevron-right" /></button>}
           {!w.resume && <button className="btn btn-ghost" onClick={w.reset}>Import Another File</button>}

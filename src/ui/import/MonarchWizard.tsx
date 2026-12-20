@@ -296,7 +296,7 @@ function FileStep({ w, connect, requestLeave }: { w: Wizard; connect: () => void
           </button>
           <div className="migration-muted migration-icon-line">
             <Icon name="shield" size={15} />
-            <span>Your vault checks for overlaps. Only the final confirmation changes your ledger.</span>
+            <span>Your vault automatically saves a private draft so you can pause and resume anytime. Delete it anytime under Your imports.</span>
           </div>
           <details className="migration-paste">
             <summary>Paste CSV instead</summary>

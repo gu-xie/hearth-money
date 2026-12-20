@@ -192,9 +192,13 @@ impl Plan {
             }
             retire_manual(conn, attach)?;
         }
+        let receipt_session_tag = self
+            .session_tag
+            .filter(|_| self.preview.summary.new_rows > 0 || self.preview.summary.matched_rows > 0);
         Ok(Receipt {
             summary: self.preview.summary,
             created_categories: self.preview.created_categories,
+            session_tag: receipt_session_tag,
         })
     }
 }

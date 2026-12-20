@@ -28,7 +28,7 @@ export interface WizardProps {
 
 const blank = (): MonarchInput => ({
   files: [], mappings: {}, category_mode: "hearth", category_mappings: {},
-  recategorize_matches: false, mark_categorized_reviewed: false, skip_tags: false, resolutions: {}, omitted_rows: [],
+  recategorize_matches: false, mark_categorized_reviewed: false, skip_tags: false, session_tag: null, resolutions: {}, omitted_rows: [],
 });
 const sampleFiles = (): MonarchFile[] => [
   { name: "Sample transactions.csv", content: SAMPLE_MONARCH_CSV },
@@ -74,11 +74,22 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
   const [currentAccount, setCurrentAccount] = useState<string | null>(null);
   const [queue, setQueue] = useState<ReviewQueue | null>(null);
   const [notice, setNotice] = useState("");
+  const [reopenedCopy, setReopenedCopy] = useState(false);
   const [reviewed, setReviewed] = useState(new Map<string, string>());
   const isReviewed = (a: MonarchAccount) => !!a.target && !a.issues?.length && reviewed.get(a.name) === reviewKey(a);
   const accountsReviewed = example || !!input.attach || !!preview?.accounts.every(isReviewed);
   const confirmAccount = (a: MonarchAccount) => {
     if (!stale && !checking && a.target) setReviewed((previous) => new Map(previous).set(a.name, reviewKey(a)));
+  };
+  const confirmAccounts = (accounts: MonarchAccount[]) => {
+    if (stale || checking || !accounts.length) return;
+    setReviewed((previous) => {
+      const next = new Map(previous);
+      for (const a of accounts) {
+        if (a.target && !a.issues?.length) next.set(a.name, reviewKey(a));
+      }
+      return next;
+    });
   };
   // Keep untouched proposals separate from edits. A new batch, a refreshed
   // vault or a newly connected bank can change which destination is best.
@@ -95,10 +106,15 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     automatic: Object.entries(input.mappings).filter(([, choice]) => automatic.current.has(choice)).map(([name]) => name),
     remaining: preview?.summary.needs_review ?? 0, revision: preview?.revision ?? "",
     account: currentAccount, queue,
+    ...(preview ? {
+      accounts_reviewed: preview.accounts.filter((a) => !!a.target && !a.issues?.length && reviewed.get(a.name) === reviewKey(a)).length,
+      accounts_total: preview.accounts.length,
+    } : {}),
   }), [step, reviewed, input.mappings, preview, currentAccount, queue]);
   const draft = useImportDraft(input, progress,
     Boolean(options.saved_imports && !example && isWritable && input.files.length && !input.attach && step !== "done"),
-    !checking && !stale && !saving && !!preview);
+    !checking && !stale && !saving && !!preview,
+    !reopenedCopy);
 
   const { savedSource } = draft;
   const selected = !example && Boolean(input.files.length || input.attach || resume);
@@ -246,6 +262,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     pendingOrphanAccounts.current = null;
     setChecking(false);
     draft.reset();
+    setReopenedCopy(false);
     setNotice("");
     setCurrentAccount(null);
     setQueue(null);
@@ -314,6 +331,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     if (completed) {
       // A correction pass is a fresh preview against the live ledger. Do not
       // repeat blanket consent or link the old batch to a different account.
+      setReopenedCopy(true);
       const mappings = Object.fromEntries(Object.entries(restored.mappings).map(([name, m]) =>
         [name, { ...m, replace_imported_balances: false }]));
       setNotice(changed + "Editing a copy of this import. Include skipped rows or revise categories and balances. To reverse saved matches, purge the original import first.");
@@ -409,7 +427,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
 
   return {
     step, setStep, input, preview, receipt, linked, checking, saving, example, previewOnly, error, optionsError,
-    isReviewed, confirmAccount, accountsReviewed, draft, openDraft, queue, setQueue, currentAccount, setCurrentAccount, notice, setNotice,
+    isReviewed, confirmAccount, confirmAccounts, accountsReviewed, draft, openDraft, queue, setQueue, currentAccount, setCurrentAccount, notice, setNotice,
     options, connections, sync, localOnly, stale, ready, noChanges, isWritable, previousChoices,
     resume, resumeFiles: () => {
       if (!resume) return reset();

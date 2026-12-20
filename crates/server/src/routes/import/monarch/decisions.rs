@@ -97,6 +97,14 @@ enum Question {
         declared_type: String,
         subtype: String,
         balance: Balance,
+        #[serde(default)]
+        has_transactions: bool,
+        #[serde(default)]
+        has_balances: bool,
+        #[serde(default)]
+        starts_with_year: bool,
+        #[serde(default)]
+        starts_with_number: bool,
     },
     Closure {
         name: String,
@@ -196,10 +204,30 @@ impl Question {
 
     fn request(self) -> Option<DecisionRequest> {
         let (task,instruction,data,labels):(&str,&str,_,&[&str]) = match self {
-            Self::Account{name,institution,declared_type,subtype,balance} => (
+            Self::Account {
+                name,
+                institution,
+                declared_type,
+                subtype,
+                balance,
+                has_transactions,
+                has_balances,
+                starts_with_year,
+                starts_with_number,
+            } => (
                 "monarch_account_type",
-                "Identify the financial account type. Prefer the stated type and subtype. If evidence is weak or contradictory choose unsure.",
-                json!({"product":words(&name),"institution":words(&institution),"type":words(&declared_type),"subtype":words(&subtype),"balance_sign":balance}),
+                "Identify the financial account type. Prefer the stated type and subtype. Use structural clues when present: balance-only with a model year and vehicle make indicates vehicle; balance-only with a leading street number indicates real_estate; dividend, reinvestment, equity, or retirement signals indicate investment; card signals indicate credit. If evidence is weak or contradictory choose unsure.",
+                json!({
+                    "product": words(&name),
+                    "institution": words(&institution),
+                    "type": words(&declared_type),
+                    "subtype": words(&subtype),
+                    "balance_sign": balance,
+                    "has_transactions": has_transactions,
+                    "has_balances": has_balances,
+                    "starts_with_year": starts_with_year,
+                    "starts_with_street_number": starts_with_number,
+                }),
                 &["checking","savings","credit","investment","loan","mortgage","cash","real_estate","vehicle","valuable","other_asset","other","unsure"]
             ),
             Self::Closure{name,closed_label,ended_early,zero} => {
@@ -347,11 +375,19 @@ mod tests {
             declared_type: "investment".into(),
             subtype: "ID987".into(),
             balance: Balance::Positive,
+            has_transactions: false,
+            has_balances: true,
+            starts_with_year: false,
+            starts_with_number: false,
         }
         .request()
         .unwrap();
         assert_eq!(req.context["product"], "plan retirement");
         assert_eq!(req.context["institution"], "example");
+        assert_eq!(req.context["has_transactions"], false);
+        assert_eq!(req.context["has_balances"], true);
+        assert_eq!(req.context["starts_with_year"], false);
+        assert_eq!(req.context["starts_with_street_number"], false);
         assert!(!req.prompt.chars().any(char::is_numeric));
         assert!(Question::Closure {
             name: "Checking".into(),

@@ -1,8 +1,16 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { CategoryMode, MonarchPreview } from "../../contracts/monarch";
 import { Icon } from "../shared/Icon";
 import { countLabel } from "./shared";
 import type { Wizard } from "./useMonarch";
+
+function defaultSessionTag(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `monarch-import-${y}-${m}-${d}`;
+}
 
 type StepProps = { w: Wizard; plan: MonarchPreview };
 const modes: Array<{ id: CategoryMode; title: string; text: string }> = [
@@ -14,6 +22,17 @@ const modes: Array<{ id: CategoryMode; title: string; text: string }> = [
 export function CategoryStep({ w, plan }: StepProps) {
   const [search, setSearch] = useState("");
   const [showAll, setShowAll] = useState(false);
+  const [tagDraft, setTagDraft] = useState(w.input.session_tag ?? "");
+  useEffect(() => {
+    setTagDraft(w.input.session_tag ?? "");
+  }, [w.input.session_tag]);
+  const suggestedTag = useMemo(() => defaultSessionTag(), []);
+  const hasPrivateAccounts = plan.accounts.some((a) => a.visibility === "private" && a.target && a.target !== "skip");
+  const updateSessionTag = (value: string) => {
+    setTagDraft(value);
+    const trimmed = value.trim();
+    w.edit({ session_tag: trimmed || null });
+  };
   const counts = useMemo(() => {
     const result = new Map<string, Set<string>>();
     for (const row of plan.rows) {
@@ -75,9 +94,36 @@ export function CategoryStep({ w, plan }: StepProps) {
           </span>
         </label>
       )}
-      {plan.accounts.some((a) => a.visibility === "private" && a.target && a.target !== "skip") && (
+      {hasPrivateAccounts && (
         <p>Everyone in your household can see category and tag names, even for private accounts. Check any new names before saving.</p>
       )}
+      <div className="migration-cutoff">
+        <label>
+          <strong>Session tag</strong>
+          <div className="migration-inline">
+            <input
+              type="text"
+              className="input"
+              aria-label="Session tag"
+              placeholder={suggestedTag}
+              value={tagDraft}
+              onChange={(e) => updateSessionTag(e.target.value)}
+            />
+            {tagDraft.trim() !== suggestedTag && (
+              <button type="button" className="btn btn-sm" onClick={() => updateSessionTag(suggestedTag)}>
+                Use “{suggestedTag}”
+              </button>
+            )}
+            {tagDraft && (
+              <button type="button" className="migration-link" onClick={() => updateSessionTag("")}>Clear</button>
+            )}
+          </div>
+        </label>
+        <p>Applied to every imported and matched transaction in this batch so you can filter or clean up this session later. Tag names are visible to your household.</p>
+        {hasPrivateAccounts && tagDraft.trim() && (
+          <p className="migration-warning">“{tagDraft.trim()}” will be visible to everyone in your household, including on private accounts.</p>
+        )}
+      </div>
       <div className="migration-between migration-counts">
         <div><h3>Category mapping</h3><p>Override the method for any category. The preview excludes duplicate rows from the final totals.</p></div>
         <input className="input" type="search" aria-label="Search categories" placeholder="Find a category" value={search} onChange={(e) => setSearch(e.target.value)} />

@@ -489,7 +489,12 @@ pub fn infer_monarch_account_type(name: &str) -> AccountType {
 /// An unknown name is not evidence that an account is a checking account.
 pub fn monarch_type_hint(name: &str) -> Option<AccountType> {
     let lower = name.to_ascii_lowercase();
-    let mut words = lower.split(|c: char| !c.is_alphanumeric());
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has_word = |list: &[&str]| list.iter().any(|w| words.contains(w));
+    let is_auto = has_word(&["auto"]);
     Some(if lower.contains("checking") || lower.contains("debit") {
         AccountType::Checking
     } else if lower.contains("saving") || lower.contains("hysa") || lower.contains("money market") {
@@ -503,9 +508,7 @@ pub fn monarch_type_hint(name: &str) -> Option<AccountType> {
         || lower.contains("401k")
         || lower.contains("401(k)")
         || lower.contains("invest")
-        || words
-            .clone()
-            .any(|w| matches!(w, "ira" | "roth" | "403b" | "hsa" | "529"))
+        || has_word(&["ira", "roth", "403b", "hsa", "529"])
         || lower.contains("brokerage")
     {
         AccountType::Investment
@@ -513,10 +516,45 @@ pub fn monarch_type_hint(name: &str) -> Option<AccountType> {
         || lower.contains("sapphire")
         || lower.contains("amex")
         || lower.contains("visa")
+        || lower.contains("mastercard")
+        || lower.contains("apple card")
+        || lower.contains("charge card")
+        || lower.contains("gold card")
+        || (!is_auto
+            && (has_word(&[
+                "discover", "freedom", "venture", "platinum", "citi", "barclays",
+            ]) || lower.contains("capital one")))
         || lower.contains("credit") && !lower.contains("credit union")
     {
         AccountType::Credit
-    } else if words.any(|w| matches!(w, "cash" | "wallet")) {
+    } else if lower.contains("dividend")
+        || lower.contains("reinvestment")
+        || lower.contains("e-trade")
+        || lower.contains("457(b)")
+        || has_word(&[
+            "espp",
+            "rsu",
+            "stock",
+            "stocks",
+            "equity",
+            "treasury",
+            "annuity",
+            "pension",
+            "fidelity",
+            "schwab",
+            "etrade",
+            "robinhood",
+            "wealthfront",
+            "betterment",
+            "457b",
+            "sep",
+            "utma",
+            "ugma",
+            "trust",
+        ])
+    {
+        AccountType::Investment
+    } else if has_word(&["cash", "wallet"]) {
         AccountType::Cash
     } else if monarch_asset_kind(name).is_some() {
         AccountType::Other
@@ -544,6 +582,94 @@ pub fn monarch_asset_kind(name: &str) -> Option<AssetKind> {
     ]) {
         return None;
     }
+    const VEHICLE_MAKES: &[&str] = &[
+        "tesla",
+        "lexus",
+        "toyota",
+        "honda",
+        "ford",
+        "chevrolet",
+        "chevy",
+        "bmw",
+        "mercedes",
+        "audi",
+        "porsche",
+        "rivian",
+        "lucid",
+        "subaru",
+        "mazda",
+        "nissan",
+        "jeep",
+        "volvo",
+        "acura",
+        "infiniti",
+        "cadillac",
+        "gmc",
+        "dodge",
+        "ram",
+        "hyundai",
+        "kia",
+        "volkswagen",
+        "vw",
+        "rover",
+        "genesis",
+        "polestar",
+        "buick",
+        "chrysler",
+        "lincoln",
+    ];
+    const STREET_SUFFIXES: &[&str] = &[
+        "dr",
+        "drive",
+        "st",
+        "street",
+        "ave",
+        "avenue",
+        "rd",
+        "road",
+        "ln",
+        "lane",
+        "ct",
+        "court",
+        "way",
+        "blvd",
+        "boulevard",
+        "pl",
+        "place",
+        "cir",
+        "circle",
+        "trl",
+        "trail",
+        "pkwy",
+        "parkway",
+        "ter",
+        "terrace",
+        "loop",
+        "stream",
+        "creek",
+        "ridge",
+        "run",
+        "heights",
+        "pass",
+        "bend",
+        "cove",
+        "crossing",
+        "xing",
+    ];
+    let trimmed = name.trim();
+    let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let starts_with_street_num = (1..=6).contains(&digit_len)
+        && trimmed
+            .as_bytes()
+            .get(digit_len)
+            .is_some_and(|b| b.is_ascii_whitespace());
+    let has_vehicle_make = has(VEHICLE_MAKES);
+    let starts_with_model_year = digit_len == 4
+        && trimmed[..4]
+            .parse::<u16>()
+            .is_ok_and(|y| (1900..=2100).contains(&y))
+        && has_vehicle_make;
+
     if has(&["home", "house", "residence", "property", "condo"])
         || lower.contains("real estate")
         || lower == "realestate"
@@ -558,6 +684,14 @@ pub fn monarch_asset_kind(name: &str) -> Option<AssetKind> {
         "automobile",
         "motorcycle",
     ]) {
+        Some(AssetKind::Vehicle)
+    } else if starts_with_street_num
+        && !starts_with_model_year
+        && has(STREET_SUFFIXES)
+        && !has(&["rent", "hoa", "utility", "utilities"])
+    {
+        Some(AssetKind::RealEstate)
+    } else if has_vehicle_make && !has(&["lease", "payment"]) {
         Some(AssetKind::Vehicle)
     } else if has(&["valuables", "valuable", "collectibles", "jewelry"]) {
         Some(AssetKind::Valuable)
@@ -706,5 +840,89 @@ mod tests {
             "warnings not bounded: {}",
             parsed.warnings.len()
         );
+    }
+
+    #[test]
+    fn expanded_account_type_and_asset_kind_inference() {
+        for (name, expected) in [
+            ("Allianz Dividend Reinvestment", AccountType::Investment),
+            ("ALV_DIVIDEND", AccountType::Investment),
+            ("ALV_EQUITY", AccountType::Investment),
+            ("Employer ESPP", AccountType::Investment),
+            ("Company RSU", AccountType::Investment),
+            ("Tech Stock", AccountType::Investment),
+            ("Growth Stocks", AccountType::Investment),
+            ("Treasury Direct", AccountType::Investment),
+            ("Fixed Annuity", AccountType::Investment),
+            ("State Pension", AccountType::Investment),
+            ("Fidelity Individual", AccountType::Investment),
+            ("Charles Schwab", AccountType::Investment),
+            ("ETRADE Account", AccountType::Investment),
+            ("E-TRADE Brokerage", AccountType::Investment),
+            ("Robinhood", AccountType::Investment),
+            ("Wealthfront", AccountType::Investment),
+            ("Betterment", AccountType::Investment),
+            ("457b Plan", AccountType::Investment),
+            ("457(b) Deferred Comp", AccountType::Investment),
+            ("SEP Account", AccountType::Investment),
+            ("UTMA Kids", AccountType::Investment),
+            ("UGMA Kids", AccountType::Investment),
+            ("Revocable Trust", AccountType::Investment),
+            ("Apple Card", AccountType::Credit),
+            ("World Elite Mastercard", AccountType::Credit),
+            ("Discover It", AccountType::Credit),
+            ("Charge Card", AccountType::Credit),
+            ("Chase Freedom Unlimited", AccountType::Credit),
+            ("Capital One Venture X", AccountType::Credit),
+            ("Amex Platinum", AccountType::Credit),
+            ("Gold Card", AccountType::Credit),
+            ("Citi Custom Cash", AccountType::Credit),
+            ("Barclays Arrival", AccountType::Credit),
+            ("Robinhood Gold Card", AccountType::Credit),
+            ("Fidelity Rewards Visa", AccountType::Credit),
+            ("Schwab Investor Checking", AccountType::Checking),
+            ("Capital One Savings", AccountType::Savings),
+            ("Barclays Savings", AccountType::Savings),
+            ("Auto Loan", AccountType::Loan),
+            ("Capital One Auto Loan", AccountType::Loan),
+            ("Home Mortgage", AccountType::Mortgage),
+            ("123 Main St Mortgage", AccountType::Mortgage),
+            ("2024 Lexus GX Luxury", AccountType::Other),
+            ("2021 Tesla Model Y Long Range", AccountType::Other),
+            ("2024 Ford Way", AccountType::Other),
+            ("10206 Hunters Run Dr", AccountType::Other),
+            ("307 Ringtail Stream", AccountType::Other),
+            ("456 Lincoln Ave", AccountType::Other),
+        ] {
+            assert_eq!(monarch_type_hint(name), Some(expected), "{name}");
+        }
+
+        for (name, expected) in [
+            ("2024 Lexus GX Luxury", Some(AssetKind::Vehicle)),
+            ("2021 Tesla Model Y Long Range", Some(AssetKind::Vehicle)),
+            ("2023 Rivian R1S", Some(AssetKind::Vehicle)),
+            ("2024 Ford Way", Some(AssetKind::Vehicle)),
+            ("10206 Hunters Run Dr", Some(AssetKind::RealEstate)),
+            ("307 Ringtail Stream", Some(AssetKind::RealEstate)),
+            ("456 Lincoln Ave", Some(AssetKind::RealEstate)),
+            ("123 Main St", Some(AssetKind::RealEstate)),
+            ("2024 Tesla Lease", None),
+            ("2024 Honda Payment", None),
+            ("2024 Ford Auto Loan", None),
+            ("123 Main St Mortgage", None),
+            ("123 Main St HOA", None),
+            ("123 Main St Rent", None),
+            ("456 Oak Ave Utilities", None),
+            ("Auto Loan", None),
+            ("Home Mortgage", None),
+            ("1234567 Too Long St", None),
+            ("Mystery Account", None),
+        ] {
+            assert_eq!(monarch_asset_kind(name), expected, "{name}");
+        }
+
+        assert_eq!(monarch_type_hint("Capital One Auto Finance"), Some(AccountType::Other));
+        assert_ne!(monarch_type_hint("Capital One Auto Finance"), Some(AccountType::Credit));
+        assert_eq!(monarch_type_hint("Mystery Account"), None);
     }
 }

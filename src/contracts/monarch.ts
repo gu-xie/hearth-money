@@ -38,6 +38,7 @@ export interface MonarchInput {
   recategorize_matches: boolean;
   mark_categorized_reviewed: boolean;
   skip_tags: boolean;
+  session_tag?: string | null;
   resolutions: Record<number, { action: Resolution; match_id: string; match_revision?: string }>;
   omitted_rows: number[];
   attach?: { manual_id: string; bank_id: string };
@@ -150,6 +151,7 @@ export interface MonarchSummary {
 export interface MonarchReceipt {
   summary: MonarchSummary;
   created_categories: string[];
+  session_tag?: string | null;
 }
 
 export interface MonarchPreview extends MonarchReceipt {
@@ -180,6 +182,8 @@ export interface ImportProgress {
   revision: string;
   account: string | null;
   queue: ReviewQueue | null;
+  accounts_reviewed?: number;
+  accounts_total?: number;
 }
 export interface DraftStamp { id: string; version: number; source_token?: string }
 export interface ImportHistoryItem extends DraftStamp {
@@ -190,6 +194,8 @@ export interface ImportHistoryItem extends DraftStamp {
   summary: MonarchSummary | null;
   step: MonarchStep | null;
   remaining: number | null;
+  accounts_reviewed?: number | null;
+  accounts_total?: number | null;
 }
 export interface SavedImport {
   input: MonarchInput;
@@ -210,7 +216,18 @@ export interface DecisionReview {
   demo: boolean;
 }
 export type ReviewQuestion =
-  | { kind: "account"; name: string; institution: string; declared_type: string; subtype: string; balance: "positive" | "negative" | "zero" | "unknown" }
+  | {
+    kind: "account";
+    name: string;
+    institution: string;
+    declared_type: string;
+    subtype: string;
+    balance: "positive" | "negative" | "zero" | "unknown";
+    has_transactions?: boolean;
+    has_balances?: boolean;
+    starts_with_year?: boolean;
+    starts_with_number?: boolean;
+  }
   | { kind: "closure"; name: string; closed_label: boolean; ended_early: boolean; zero: boolean }
   | { kind: "pair"; monarch: string; hearth: string; days_apart: number };
 export interface ReviewAnswer { label: string; confidence: number }

@@ -114,6 +114,8 @@ pub(super) struct MigrationInput {
     recategorize_matches: bool,
     mark_categorized_reviewed: bool,
     skip_tags: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_tag: Option<String>,
     resolutions: BTreeMap<usize, Decision>,
     omitted_rows: BTreeSet<usize>,
     attach: Option<Attach>,
@@ -264,6 +266,8 @@ pub(super) struct Preview {
 pub(super) struct Receipt {
     pub summary: Summary,
     pub created_categories: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_tag: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -530,6 +534,26 @@ struct Write {
     pending_history: Option<(String, i64)>,
 }
 
+fn normalize_session_tag(raw: Option<&str>) -> ApiResult<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.chars().count() > 64 {
+        return Err(ApiError::bad_request(
+            "Session tag must be 64 characters or fewer.",
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c == ',' || c == ';')
+    {
+        return Err(ApiError::bad_request(
+            "Session tag cannot contain control characters, commas, or semicolons.",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 #[derive(Default)]
 struct Plan {
     preview: Preview,
@@ -544,6 +568,7 @@ struct Plan {
     pairs: Vec<(String, String)>,
     create_categories: BTreeMap<String, Category>,
     create_tags: BTreeMap<String, String>,
+    session_tag: Option<String>,
 }
 
 impl MigrationInput {
@@ -630,7 +655,10 @@ impl Plan {
         input: &MigrationInput,
         cached: Option<&CachedSources>,
     ) -> ApiResult<Self> {
-        let mut plan = Self::default();
+        let mut plan = Self {
+            session_tag: normalize_session_tag(input.session_tag.as_deref())?,
+            ..Self::default()
+        };
         let ledger = Ledger::load(conn, user_id)?;
         let (sources, digest_bytes) = if let Some(attach) = &input.attach {
             if !input.files.is_empty()
