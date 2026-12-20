@@ -480,11 +480,44 @@ pub(super) fn start(
         input.saved_source = None;
         let files = serde_json::to_string(source_files)?;
         let choices = serde_json::to_string(&input)?;
+        let stored_choices: Option<String> = conn
+            .query_row(
+                "SELECT choices_json FROM monarch_imports
+                 WHERE id=?1 AND user_id=?2 AND version=?3 AND summary_json IS NULL
+                   AND EXISTS (SELECT 1 FROM monarch_import_files WHERE import_id=?1 AND files_json=?4)",
+                params![stamp.id, user, stamp.version, files],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(stored_raw) = stored_choices else {
+            return Err(changed());
+        };
+        // Normalize legacy stored choices (which may contain explicit JSON nulls
+        // for absent optional Mapping fields) by round-tripping through MigrationInput.
+        let stored_canonical = if stored_raw == choices {
+            Some(choices.clone())
+        } else {
+            serde_json::from_str::<MigrationInput>(&stored_raw)
+                .and_then(|mut parsed| {
+                    parsed.files.clear();
+                    parsed.saved_source = None;
+                    serde_json::to_string(&parsed)
+                })
+                .ok()
+        };
+        if stored_canonical.as_deref() != Some(choices.as_str()) {
+            return Err(changed());
+        }
         if conn.execute(
-            "UPDATE monarch_imports SET version=version+1,updated_at=?4,summary_json=?5
-             WHERE id=?1 AND user_id=?2 AND version=?3 AND summary_json IS NULL AND choices_json=?7 AND EXISTS (SELECT 1 FROM monarch_import_files WHERE import_id=?1 AND files_json=?6)",
-            params![stamp.id,user,stamp.version,now,totals,files,choices],
-        )? != 1 { return Err(changed()); }
+            "UPDATE monarch_imports SET version=version+1,updated_at=?4,summary_json=?5,choices_json=?6
+             WHERE id=?1 AND user_id=?2 AND version=?3 AND summary_json IS NULL AND choices_json=?7
+               AND EXISTS (SELECT 1 FROM monarch_import_files WHERE import_id=?1 AND files_json=?8)",
+            params![stamp.id, user, stamp.version, now, totals, choices, stored_raw, files],
+        )? != 1
+        {
+            return Err(changed());
+        }
         stamp.id.clone()
     } else {
         let id = Uuid::new_v4().to_string();

@@ -26,12 +26,18 @@ async function evidence(cdp, name = "monarch-import") {
   const recording = (async () => {
     while (record && !stopped) {
       const start = Date.now();
+      let shot;
       try {
-        await capture(path.join(frames, String(count).padStart(5, "0") + ".jpg"), true);
-        count++;
-      } catch {
-        // Ignore transient target detach during page reloads while recording frames.
+        shot = await cdp.send("Page.captureScreenshot", { format: "jpeg", quality: 92 });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/Not attached to an active page|Target closed|Session closed/i.test(msg)) {
+          await delay(Math.max(0, 125 - (Date.now() - start)));
+          continue;
+        }
+        throw err;
       }
+      fs.writeFileSync(path.join(frames, String(count++).padStart(5, "0") + ".jpg"), Buffer.from(shot.data, "base64"));
       await delay(Math.max(0, 125 - (Date.now() - start)));
     }
   })();

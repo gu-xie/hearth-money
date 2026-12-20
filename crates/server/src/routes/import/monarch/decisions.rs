@@ -148,8 +148,23 @@ const STREET_SUFFIXES: &[&str] = &[
     "dr", "drive", "st", "street", "ave", "avenue", "rd", "road", "ln", "lane", "ct", "court",
     "way", "blvd", "boulevard", "pl", "place", "cir", "circle", "trl", "trail", "pkwy",
     "parkway", "ter", "terrace", "loop", "stream", "creek", "ridge", "hollow", "run", "crossing",
-    "xing", "bend", "cove", "point", "pt", "path", "row", "walk", "heights", "hts", "pass", "view",
-    "plaza", "square", "sq",
+    "xing", "bend", "cove", "cv", "point", "pt", "pointe", "path", "row", "walk", "heights",
+    "hts", "pass", "view", "plaza", "square", "sq", "highway", "hwy", "route", "rte", "freeway",
+    "fwy", "expressway", "expy", "turnpike", "tpke", "pike", "alley", "aly", "glen", "gln",
+    "grove", "grv", "meadow", "mdw", "hill", "hl", "hills", "hls", "knoll", "knl", "landing",
+    "lndg", "manor", "mnr", "trace", "trce", "valley", "vly", "vista", "vis", "estates", "est",
+    "commons", "cmn", "bypass", "byp", "causeway", "cswy", "driveway", "promenade", "esplanade",
+    "mews", "crescent", "cres", "gardens", "gdns", "green", "grn", "harbor", "hbr", "isle",
+    "lake", "lk", "lodge", "ldg", "mount", "mt", "orchard", "orch", "overlook", "ovlk", "plains",
+    "plns", "prairie", "ranch", "rnch", "rapids", "rpds", "shore", "shr", "shores", "shrs",
+    "spring", "spg", "springs", "spgs", "spur", "summit", "smt", "track", "trak", "viaduct",
+    "village", "vlg", "wells", "wls",
+];
+
+const PROPERTY_PREFIXES: &[&str] = &[
+    "home", "house", "condo", "property", "rental", "residence", "townhome", "townhouse",
+    "duplex", "cabin", "cottage", "villa", "apartment", "apt", "unit", "lot", "primary",
+    "vacation",
 ];
 
 const VEHICLE_MAKES: &[&str] = &[
@@ -190,6 +205,23 @@ fn has_street_number_and_suffix(tokens: &[String]) -> bool {
             {
                 return true;
             }
+        }
+    }
+    false
+}
+
+fn has_property_prefixed_street_number(tokens: &[String]) -> bool {
+    for (i, token) in tokens.iter().enumerate() {
+        if i > 0
+            && is_street_number_token(token)
+            && tokens[..i]
+                .iter()
+                .any(|prev| PROPERTY_PREFIXES.contains(&prev.as_str()))
+            && tokens[i + 1..]
+                .iter()
+                .any(|next| next.chars().all(char::is_alphabetic) && next.chars().count() >= 2)
+        {
+            return true;
         }
     }
     false
@@ -245,6 +277,9 @@ fn address_clues(name: &str, starts_with_year: bool, starts_with_number: bool) -
     // and works even with prefixes like "Home -" or alphanumeric numbers like "123A".
     if has_street_number_and_suffix(&lower_tokens) {
         return (true, true);
+    }
+    if has_property_prefixed_street_number(&lower_tokens) {
+        return (true, false);
     }
     let has_vehicle_make = lower_tokens
         .iter()

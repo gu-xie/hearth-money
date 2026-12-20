@@ -75,6 +75,22 @@ function isValidIsoDate(value: string | null | undefined): value is string {
   return Boolean(value && /^\d{4}-\d{2}-\d{2}$/.test(value));
 }
 
+function isDefaultNewMapping(m: AccountMapping): boolean {
+  return m.target === "new"
+    && !m.account_type
+    && !m.asset_kind
+    && !m.visibility
+    && !m.before
+    && !m.closed_on
+    && m.invert_balances == null
+    && !m.skip_balances
+    && !m.replace_imported_balances;
+}
+
+function ownClearedFields(record: Record<string, ClearedField[]>, name: string): ClearedField[] {
+  return Object.hasOwn(record, name) ? record[name] : [];
+}
+
 function typeHint(account: MonarchAccount, advisor: Advisor) {
   const structuralClues = advisor.provider?.structural_clues === true;
   const answer = advisor.answer(accountQuestions(account, structuralClues).find((q) => q.kind === "account"));
@@ -199,7 +215,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           meta?.status === "unknown" &&
           (meta.closed_label || (meta.ended_early && a.latest_balance === 0)),
         );
-        const closedExplicitlyCleared = Boolean(latestCleared[a.name]?.includes("closed_on"));
+        const closedExplicitlyCleared = ownClearedFields(latestCleared, a.name).includes("closed_on");
         if (
           a.balances > 0 &&
           !a.skip_balances &&
@@ -266,7 +282,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           else next.closed_on = entry.fields.closed_on.before;
           changed = true;
         }
-        if (entry.created_mapping === true && Object.keys(next).length === 1 && next.target === "new") {
+        if (entry.created_mapping === true && isDefaultNewMapping(next)) {
           delete restored[name];
         } else {
           restored[name] = next;
@@ -361,7 +377,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
         delete nextCleared[name];
         w.setClearedFields(nextCleared);
       } else if (changes.closed_on !== undefined) {
-        const existingCleared = latest.clearedFields[name] ?? [];
+        const existingCleared = ownClearedFields(latest.clearedFields, name);
         if (changes.closed_on === null) {
           if (!existingCleared.includes("closed_on")) {
             w.setClearedFields({ ...latest.clearedFields, [name]: [...existingCleared, "closed_on"] });
@@ -525,7 +541,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           w={w}
           plan={plan}
           badges={badgeMap}
-          autosaveMode={w.previewOnly ? "preview" : (w.draftOptOut || !w.options.saved_imports) ? "unsaved" : "saved"}
+          autosaveMode={w.previewOnly ? "preview" : w.autosaveActive ? "saved" : "unsaved"}
           onEditAccount={editAccount}
           onConfirmReady={(readyAccounts) => {
             w.confirmAccounts(readyAccounts);

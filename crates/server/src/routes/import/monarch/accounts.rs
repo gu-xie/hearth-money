@@ -553,20 +553,25 @@ impl Plan {
         }
         for members in identities.values() {
             let (prior, first_id) = members[0];
-            for &(index, id) in &members[1..] {
-                if id != first_id {
-                    let issue = format!(
+            if let Some(&(other, _)) = members[1..].iter().find(|&&(_, id)| id != first_id) {
+                let issue = if members.len() == 2 {
+                    format!(
                         "{} and {} have the same Monarch account ID. Pick the same destination or skip one.",
-                        self.preview.accounts[prior].name, self.preview.accounts[index].name
-                    );
-                    self.preview.blockers.push(issue.clone());
-                    for &(member, _) in members {
-                        let info = &mut self.preview.accounts[member];
-                        if !info.issues.contains(&issue) {
-                            info.issues.push(issue.clone());
-                        }
-                        info.bulk_blocked = true;
-                    }
+                        self.preview.accounts[prior].name, self.preview.accounts[other].name
+                    )
+                } else {
+                    format!(
+                        "{}, {} and {} other account(s) have the same Monarch account ID. Pick the same destination or skip extras.",
+                        self.preview.accounts[prior].name,
+                        self.preview.accounts[other].name,
+                        members.len() - 2
+                    )
+                };
+                self.preview.blockers.push(issue.clone());
+                for &(member, _) in members {
+                    let info = &mut self.preview.accounts[member];
+                    info.issues.push(issue.clone());
+                    info.bulk_blocked = true;
                 }
             }
         }

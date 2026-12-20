@@ -141,6 +141,10 @@ const makeWizard = (overrides: Partial<Wizard> = {}): Wizard => ({
     reset: vi.fn(),
   },
   draftOptOut: false,
+  autosaveActive: Boolean(
+    overrides.autosaveActive ??
+      (!overrides.previewOnly && !overrides.draftOptOut && overrides.options?.saved_imports),
+  ),
   autoFilled: {},
   setAutoFilled: vi.fn(),
   clearedFields: {},
@@ -2028,5 +2032,244 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     );
     expect(screen.queryByText(/Edits save automatically to your draft\./)).not.toBeInTheDocument();
     expect(screen.getByText(/Preview only — edits won’t be saved to a draft\./)).toBeVisible();
+  });
+
+  it("Astra R3: preserves auto-fill ownership across bank comparison attach/resumeFiles (cancel and link)", async () => {
+    const manualAcct = {
+      id: "acct-manual-1",
+      external_id: null,
+      name: "Joint Checking",
+      institution_name: "Manual",
+      account_type: "checking" as const,
+      account_subtype: null,
+      visibility: "shared" as const,
+      owner_user_id: "user-alex",
+      currency: "USD",
+      current_balance_cents: 100000,
+      available_balance_cents: null,
+      is_manual: true,
+      is_hidden: false,
+      connection_id: null,
+      mask: null,
+      created_at: "2024-01-01",
+      updated_at: "2024-01-01",
+    };
+    const bankAcct = {
+      ...manualAcct,
+      id: "acct-bank-1",
+      institution_name: "Chase",
+      is_manual: false,
+      connection_id: "conn-1",
+      mask: "1234",
+    };
+    const makePreviewFor = (input: MonarchInput): MonarchPreview => {
+      const loanMapping = input.mappings["Car Balance"];
+      const inverted = loanMapping?.invert_balances === true;
+      return {
+        revision: `rev-${loanMapping?.account_type ?? "other"}-${inverted ? "inv" : "pos"}`,
+        created_categories: [],
+        created_tags: [],
+        files: [{ name: "export.csv", kind: "balances", count: 1, needs_account: false }],
+        accounts: [
+          makeAccount({
+            name: "Car Balance",
+            target: loanMapping?.target ?? "new",
+            account_type: loanMapping?.account_type ?? "other",
+            invert_balances: inverted,
+            latest_balance: inverted ? -50000 : 50000,
+            current_after: inverted ? -50000 : 50000,
+          }),
+        ],
+        categories: {},
+        rows: [],
+        balance_conflicts: [],
+        warnings: [],
+        blockers: [],
+        summary: emptySummary,
+      };
+    };
+
+    vi.spyOn(api, "getMonarchOptions").mockResolvedValue({
+      accounts: [manualAcct, bankAcct],
+      categories: [],
+      manual_ids: [manualAcct.id],
+      saved_imports: false,
+      session_tags: true,
+    });
+    vi.spyOn(api, "getSyncSettings").mockResolvedValue(null as never);
+    vi.spyOn(api, "getAiStatus").mockResolvedValue({ local_only_mode: true } as never);
+    vi.spyOn(api, "getConnections").mockResolvedValue([]);
+    vi.spyOn(api, "previewMonarch").mockImplementation(async (input) => makePreviewFor(input));
+    vi.spyOn(api, "commitMonarch").mockResolvedValue({ summary: emptySummary, created_categories: [] });
+
+    const Harness = () => {
+      const w = useMonarch({
+        sample: false,
+        initialFiles: null,
+        onSaving: vi.fn(),
+        onSelection: vi.fn(),
+      });
+      return (
+        <div>
+          <button onClick={() => w.paste("Date,Account,Balance\n2024-06-01,Car Balance,500")}>Load</button>
+          <button onClick={() => {
+            w.setAutoFilled({
+              "Car Balance": {
+                badge: { confidence: 0.95, typeLabel: "Loan", inverted: true },
+                fields: {
+                  type: { beforeType: undefined, beforeAsset: undefined },
+                  invert_balances: { before: undefined },
+                },
+                created_mapping: true,
+              },
+            });
+            w.edit({ mappings: { "Car Balance": { target: "new", account_type: "loan", asset_kind: null, invert_balances: true } } });
+          }}>SeedAutoFill</button>
+          <button onClick={() => w.attach(manualAcct.id, bankAcct.id)}>Compare</button>
+          <button onClick={() => void w.commit()}>CommitLink</button>
+          <button onClick={() => w.resumeFiles()}>Resume</button>
+          <span data-testid="invert-state">{String(w.input.mappings["Car Balance"]?.invert_balances)}</span>
+          <span data-testid="balance-state">{String(w.preview?.accounts[0]?.current_after)}</span>
+          {w.step === "accounts" && w.preview && <AccountStep w={w} plan={w.preview} connect={vi.fn()} />}
+        </div>
+      );
+    };
+
+    render(<AppProvider><Harness /></AppProvider>);
+    fireEvent.click(screen.getByText("Load"));
+    await waitFor(() => expect(screen.getByTestId("balance-state")).toHaveTextContent("50000"));
+    fireEvent.click(screen.getByText("SeedAutoFill"));
+    await waitFor(() => expect(screen.getByTestId("invert-state")).toHaveTextContent("true"));
+
+    // Path 1: Compare before linking -> Cancel merge -> resumeFiles preserves ownership.
+    fireEvent.click(screen.getByText("Compare"));
+    await waitFor(() => expect(screen.getByTestId("invert-state")).toHaveTextContent("undefined"));
+    fireEvent.click(screen.getByText("Resume"));
+    await waitFor(() => expect(screen.getByTestId("invert-state")).toHaveTextContent("true"));
+
+    // Path 2: Compare before linking -> Commit link -> resumeFiles ALSO preserves ownership.
+    fireEvent.click(screen.getByText("Compare"));
+    await waitFor(() => expect(screen.getByTestId("invert-state")).toHaveTextContent("undefined"));
+    fireEvent.click(screen.getByText("CommitLink"));
+    await waitFor(() => expect(api.commitMonarch).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByText("Resume"));
+    await waitFor(() => expect(screen.getByTestId("invert-state")).toHaveTextContent("true"));
+
+    // Changing Loan -> Savings after returning clears auto-owned invert_balances so balance stays +$500.
+    fireEvent.change(screen.getByLabelText("Type for Car Balance"), { target: { value: "savings" } });
+    await waitFor(() => expect(screen.getByTestId("invert-state")).toHaveTextContent("undefined"));
+    await waitFor(() => expect(screen.getByTestId("balance-state")).toHaveTextContent("50000"));
+  });
+
+  it("Astra R3: Undo deletes restored auto-created mappings with default boolean flags, cleanup copy hides autosave, and 'constructor' account name is safe", async () => {
+    const plan: MonarchPreview = {
+      revision: "rev-r3",
+      created_categories: [],
+      created_tags: [],
+      files: [{ name: "export.csv", kind: "balances", count: 2, needs_account: false }],
+      accounts: [
+        makeAccount({
+          name: "Restored Auto",
+          target: "new",
+          account_type: "loan",
+          invert_balances: true,
+        }),
+        makeAccount({
+          name: "constructor",
+          target: "new",
+          account_type: "other",
+          balances: 5,
+          latest_balance: 0,
+          metadata: {
+            institution: null,
+            kind: null,
+            subtype: null,
+            status: "closed",
+            closed_on: "2024-06-01",
+            suggested_closed_on: "2024-06-01",
+            closed_label: true,
+            ended_early: false,
+          },
+        }),
+      ],
+      categories: {},
+      rows: [],
+      balance_conflicts: [],
+      warnings: [],
+      blockers: [],
+      summary: emptySummary,
+    };
+
+    const reviewSpy = vi.spyOn(api, "reviewMonarch").mockResolvedValue([
+      { label: "savings", confidence: 0.94 },
+    ]);
+
+    const live = makeLiveEdit(
+      baseInput({
+        mappings: {
+          // Restored from Rust with default boolean flags serialized.
+          "Restored Auto": {
+            target: "new",
+            account_type: "loan",
+            invert_balances: true,
+            skip_balances: false,
+            replace_imported_balances: false,
+          },
+        },
+      }),
+      plan,
+      {
+        "Restored Auto": {
+          badge: { confidence: 0.95, typeLabel: "Loan", inverted: true },
+          fields: {
+            type: { beforeType: undefined, beforeAsset: undefined },
+            invert_balances: { before: undefined },
+          },
+          created_mapping: true,
+        },
+      },
+    );
+
+    render(
+      <AppProvider>
+        <LiveAccountStep
+          live={live}
+          plan={plan}
+          wizardOverrides={{
+            autosaveActive: false,
+            options: {
+              accounts: [],
+              categories: [],
+              manual_ids: [],
+              saved_imports: true,
+              decision_review: {
+                revision: "rev-r3-dec",
+                providers: ["Local"],
+                mode: "single",
+                minimum: 0.7,
+                demo: false,
+                structural_clues: true,
+              },
+            },
+          }}
+        />
+      </AppProvider>,
+    );
+
+    // Reopened cleanup copy (saved_imports: true, autosaveActive: false) must NOT promise autosave in BulkAccounts.
+    fireEvent.click(screen.getByRole("button", { name: /Review in bulk/i }));
+    expect(screen.queryByText(/Edits save automatically to your draft\./)).not.toBeInTheDocument();
+    expect(screen.getByText(/Draft saving is off — edits stay in this session until you import\./)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+
+    // Undo auto-fill must delete restored auto-created mapping even with skip_balances: false / replace_imported_balances: false.
+    fireEvent.click(screen.getByRole("button", { name: "Undo auto-fill" }));
+    expect(Object.hasOwn(live.getInput().mappings, "Restored Auto")).toBe(false);
+
+    // Account named "constructor" must classify without throwing TypeError on clearedFields lookup.
+    fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
+    await waitFor(() => expect(reviewSpy).toHaveBeenCalled());
+    await waitFor(() => expect(live.getInput().mappings["constructor"]?.closed_on).toBe("2024-06-01"));
   });
 });

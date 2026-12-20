@@ -2825,7 +2825,9 @@ async fn astra_h3_street_address_redaction_beats_vehicle_and_covers_all_fields()
     let address_cases = [
         ("2024 Lincoln Avenue", "", "", true),
         ("2020 Ford Road", "", "", true),
+        ("2024 Lincoln Highway", "", "", true),
         ("Home - 123 Main Street", "Main Street Trust", "Maple Street", false),
+        ("Home - 123 Hartwell Hwy", "", "", false),
         ("123A Maple Street", "", "", false),
         ("Rental Unit", "2024 Lincoln Avenue", "123A Maple Street", false),
     ];
@@ -2902,7 +2904,8 @@ async fn astra_h3_street_address_redaction_beats_vehicle_and_covers_all_fields()
     assert!(!address_reqs.is_empty());
 
     let forbidden = [
-        "lincoln", "avenue", "ford", "road", "main", "maple", "123", "123a", "2024", "2020",
+        "lincoln", "avenue", "highway", "hwy", "hartwell", "ford", "road", "main", "maple", "123",
+        "123a", "2024", "2020",
     ];
     for body in address_reqs {
         let prompt_lc = body["prompt"].as_str().unwrap().to_lowercase();
@@ -3134,6 +3137,139 @@ async fn astra_m6_session_tag_id_tracks_exact_assignment_without_name_fallback()
                 )
             ),
             0
+        );
+    }
+}
+
+#[tokio::test]
+async fn astra_r3_legacy_draft_with_null_mapping_fields_commits_and_rejects_modified_choices() {
+    let (state, app) = fixture();
+    let input = json!({
+        "files": [csv("Date,Account,Balance\n2025-02-01,Legacy Null Acct,500")],
+        "mappings": {
+            "Legacy Null Acct": {"target": "new", "visibility": "private"}
+        }
+    });
+    let progress = json!({
+        "step": "review",
+        "reviewed": {},
+        "automatic": [],
+        "remaining": 0,
+        "revision": "rev-legacy",
+        "account": null,
+        "queue": null
+    });
+    let saved = call(
+        &app,
+        HISTORY,
+        Some(json!({"input": input, "progress": progress})),
+        StatusCode::OK,
+    )
+    .await;
+    let draft_id = saved["id"].as_str().unwrap().to_string();
+
+    // Rewrite stored choices_json into the legacy format with explicit null optional fields.
+    let legacy_choices = json!({
+        "files": [],
+        "mappings": {
+            "Legacy Null Acct": {
+                "target": "new",
+                "account_type": null,
+                "asset_kind": null,
+                "visibility": "private",
+                "before": null,
+                "closed_on": null,
+                "invert_balances": null,
+                "skip_balances": false,
+                "replace_imported_balances": false
+            }
+        },
+        "category_mode": "hearth",
+        "category_mappings": {},
+        "recategorize_matches": false,
+        "mark_categorized_reviewed": false,
+        "skip_tags": false,
+        "resolutions": {},
+        "omitted_rows": []
+    });
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute(
+            "UPDATE monarch_imports SET choices_json = ?1 WHERE id = ?2",
+            rusqlite::params![legacy_choices.to_string(), &draft_id],
+        )
+        .unwrap();
+
+    // Submitting a different semantic choice must still fail with 409 Conflict.
+    let modified = json!({
+        "files": [csv("Date,Account,Balance\n2025-02-01,Legacy Null Acct,500")],
+        "mappings": {
+            "Legacy Null Acct": {"target": "new", "visibility": "shared"}
+        }
+    });
+    let mod_plan = preview(&app, &modified).await;
+    call(
+        &app,
+        "import/monarch/commit",
+        Some(json!({
+            "input": modified,
+            "revision": mod_plan["revision"],
+            "draft": saved
+        })),
+        StatusCode::CONFLICT,
+    )
+    .await;
+
+    // Submitting the semantically unchanged legacy draft must succeed with 200 OK.
+    let plan = preview(&app, &input).await;
+    let receipt = call(
+        &app,
+        "import/monarch/commit",
+        Some(json!({
+            "input": input,
+            "revision": plan["revision"],
+            "draft": saved
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(receipt["summary"]["accounts_created"], 1, "{receipt}");
+}
+
+#[tokio::test]
+async fn astra_r3_shared_source_conflict_emits_single_issue_per_member() {
+    let (_state, app) = fixture();
+    let input = json!({
+        "files": [csv(
+            "Date,Account,Account ID,Balance\n\
+             2025-01-01,Alias A,mon-group-1,100\n\
+             2025-02-01,Alias B,mon-group-1,200\n\
+             2025-03-01,Alias C,mon-group-1,300\n\
+             2025-04-01,Alias D,mon-group-1,400"
+        )],
+        "mappings": {
+            "Alias A": {"target": "acct-checking"},
+            "Alias B": {"target": "new"},
+            "Alias C": {"target": "new"},
+            "Alias D": {"target": "new"}
+        }
+    });
+    let plan = preview(&app, &input).await;
+    assert_eq!(plan["blockers"].as_array().unwrap().len(), 1, "{plan}");
+    for name in ["Alias A", "Alias B", "Alias C", "Alias D"] {
+        let acct = plan["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert_eq!(acct["bulk_ready"], false, "{acct}");
+        assert_eq!(
+            acct["issues"].as_array().unwrap().len(),
+            1,
+            "expected exactly 1 group conflict issue for {name}: {acct}"
         );
     }
 }
