@@ -3,7 +3,7 @@ import { api, ApiError } from "../../contracts/api";
 import type { AccountMapping, MonarchAccount, MonarchFile, MonarchInput, MonarchOptions, MonarchPreview, MonarchReceipt } from "../../contracts/monarch";
 import type { AutoFillAccountEntry, ClearedField, ImportProgress, MonarchStep, ReviewQueue, SavedImport } from "../../contracts/monarch";
 import { useImportDraft } from "./useImportDraft";
-import { dict, proposedInput, reviewKey, setOwn, stripAutoFilledClosures } from "./accountReview";
+import { dict, proposedInput, reviewKey, setOwn, stripAutoFilledEvidence } from "./accountReview";
 import type { Connection, SyncSettings } from "../../contracts/types";
 import { SAMPLE_MONARCH_CSV } from "../../demo/demoApi";
 import { useApp } from "../../state/AppContext";
@@ -305,9 +305,9 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
       if (controller.signal.aborted) return;
       // Appending files preserves prior source row indexes. The vault checks
       // each decision's candidate ID and revision against the refreshed plan.
-      // Clear auto-filled closing dates before re-previewing since new files can change closure evidence.
+      // Clear auto-filled closing dates and sign flips before re-previewing since new files can change evidence.
       const stripped = base.files.length
-        ? stripAutoFilledClosures(base.mappings, autoFilledRef.current)
+        ? stripAutoFilledEvidence(base.mappings, autoFilledRef.current, ["closed_on", "invert_balances"])
         : null;
       const next = {
         ...base,
@@ -478,7 +478,11 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     if (inputRef.current.omitted_rows.length || Object.keys(inputRef.current.resolutions).length) {
       setNotice("The source rows changed. Review transaction choices again.");
     }
-    const stripped = stripAutoFilledClosures(inputRef.current.mappings, autoFilledRef.current);
+    const stripped = stripAutoFilledEvidence(
+      inputRef.current.mappings,
+      autoFilledRef.current,
+      ["closed_on", "invert_balances"],
+    );
     if (stripped.changed) {
       setAutoFilledSync(stripped.autoFilled);
     }
@@ -586,7 +590,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
         setAutoFilledSync({});
         setClearedFieldsSync({});
       } else {
-        const stripped = stripAutoFilledClosures(base.mappings, autoFilledRef.current);
+        const stripped = stripAutoFilledEvidence(base.mappings, autoFilledRef.current, ["closed_on", "invert_balances"]);
         if (stripped.changed) {
           mappings = stripped.mappings;
           setAutoFilledSync(stripped.autoFilled);

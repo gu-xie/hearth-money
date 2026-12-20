@@ -327,6 +327,8 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
     const endedEarly = balances.length > 0 && Boolean(maxEntryDate) &&
       (Date.parse(maxEntryDate) - Date.parse(balances[0].date)) >= 90 * 86400000;
     const latestBal = balances.length ? balances[0].cents * sign : null;
+    const hasPositiveBalance = balances.some((b) => b.cents > 0);
+    const hasNegativeBalance = balances.some((b) => b.cents < 0);
     const metaStatus: "open" | "closed" | "conflict" | "unknown" = closedLabel ? "closed" : "unknown";
     const skipBalances = choice?.skip_balances ?? false;
     let suggestedClosedOn: string | null = null;
@@ -358,6 +360,8 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
         suggested_closed_on: suggestedClosedOn,
         closed_label: closedLabel,
         ended_early: endedEarly,
+        ...(hasPositiveBalance ? { has_positive_balance: true } : {}),
+        ...(hasNegativeBalance ? { has_negative_balance: true } : {}),
       },
       same_source_as: firstName && firstName !== name ? firstName : null, issues: plan.blockers.slice(blockerStart),
       visibility: choice?.visibility ?? "shared", before: choice?.before ?? null, invert_balances: sign < 0,

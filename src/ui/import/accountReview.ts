@@ -115,26 +115,37 @@ export function isDefaultNewMapping(m: AccountMapping): boolean {
     && !m.replace_imported_balances;
 }
 
-export function stripAutoFilledClosures(
+export function stripAutoFilledEvidence(
   mappings: Record<string, AccountMapping>,
   autoFilled: Record<string, AutoFillAccountEntry>,
+  fieldsToStrip: ReadonlyArray<"closed_on" | "invert_balances">,
   onlyAccount?: string,
 ): {
   mappings: Record<string, AccountMapping>;
   autoFilled: Record<string, AutoFillAccountEntry>;
   changed: boolean;
 } {
+  const stripClosed = fieldsToStrip.includes("closed_on");
+  const stripInvert = fieldsToStrip.includes("invert_balances");
   const nextMappings = dict(mappings);
   const nextAutoFilled = dict(autoFilled);
   let changed = false;
   for (const [name, entry] of Object.entries(autoFilled)) {
     if (onlyAccount !== undefined && name !== onlyAccount) continue;
-    if (!entry.fields.closed_on) continue;
+    const dropClosed = stripClosed && Boolean(entry.fields.closed_on);
+    const dropInvert = stripInvert && Boolean(entry.fields.invert_balances);
+    if (!dropClosed && !dropInvert) continue;
     const current = getOwn(nextMappings, name);
     if (current) {
       const updated: AccountMapping = { ...current };
-      if (entry.fields.closed_on.before === undefined) delete updated.closed_on;
-      else updated.closed_on = entry.fields.closed_on.before;
+      if (dropClosed && entry.fields.closed_on) {
+        if (entry.fields.closed_on.before === undefined) delete updated.closed_on;
+        else updated.closed_on = entry.fields.closed_on.before;
+      }
+      if (dropInvert && entry.fields.invert_balances) {
+        if (entry.fields.invert_balances.before === undefined) delete updated.invert_balances;
+        else updated.invert_balances = entry.fields.invert_balances.before;
+      }
       if (entry.created_mapping === true && isDefaultNewMapping(updated)) {
         delete nextMappings[name];
       } else {
@@ -142,7 +153,8 @@ export function stripAutoFilledClosures(
       }
     }
     const fields: AutoFillFieldOwnership = { ...entry.fields };
-    delete fields.closed_on;
+    if (dropClosed) delete fields.closed_on;
+    if (dropInvert) delete fields.invert_balances;
     if (hasOwnedFields(fields)) {
       setOwn(nextAutoFilled, name, {
         badge: rebuildAutoFillBadge(entry.badge, fields),
@@ -155,6 +167,18 @@ export function stripAutoFilledClosures(
     changed = true;
   }
   return { mappings: nextMappings, autoFilled: nextAutoFilled, changed };
+}
+
+export function stripAutoFilledClosures(
+  mappings: Record<string, AccountMapping>,
+  autoFilled: Record<string, AutoFillAccountEntry>,
+  onlyAccount?: string,
+): {
+  mappings: Record<string, AccountMapping>;
+  autoFilled: Record<string, AutoFillAccountEntry>;
+  changed: boolean;
+} {
+  return stripAutoFilledEvidence(mappings, autoFilled, ["closed_on"], onlyAccount);
 }
 
 export function accountBulkStatus(a: MonarchAccount, options: Pick<MonarchOptions, "accounts" | "manual_ids">): {

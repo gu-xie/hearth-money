@@ -5,7 +5,7 @@ import type { AccountMapping, MonarchAccount, MonarchInput, MonarchPreview } fro
 import { Icon } from "../shared/Icon";
 import { MoneyCell } from "../shared/MoneyCell";
 import { accountLabel, countLabel, Diagnostics, evidence } from "./shared";
-import { accountTypes, autoFillBadgeText, buildCanonicalAccountLookup, dict, getOwn, hasOwnedFields, isDefaultNewMapping, normalizeAccountKey, rebuildAutoFillBadge as rebuildBadge, resolveDestinationRoot, setOwn, stripAutoFilledClosures, typeChoice, typeLabel, type AutoFillBadge, type AutoFillFieldOwnership, type ClearedField } from "./accountReview";
+import { accountTypes, autoFillBadgeText, buildCanonicalAccountLookup, dict, getOwn, hasOwnedFields, isDefaultNewMapping, normalizeAccountKey, rebuildAutoFillBadge as rebuildBadge, resolveDestinationRoot, setOwn, stripAutoFilledEvidence, typeChoice, typeLabel, type AutoFillBadge, type AutoFillFieldOwnership, type ClearedField } from "./accountReview";
 import { BulkAccounts } from "./BulkAccounts";
 import type { Wizard } from "./useMonarch";
 import { reviewKey } from "./accountReview";
@@ -230,14 +230,19 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           changed = true;
         }
 
+        const meta = a.metadata;
         const effectiveType = next.account_type ?? a.account_type;
         const effectiveAsset = next.account_type ? (next.asset_kind ?? null) : (a.asset_kind ?? null);
         const isDebt = ["credit", "loan", "mortgage"].includes(effectiveType) && !effectiveAsset;
+        const hasPositiveEvidence = meta?.has_positive_balance === true
+          || (meta?.has_positive_balance === undefined && (a.latest_balance ?? 0) > 0);
+        const hasNegativeEvidence = meta?.has_negative_balance === true;
         if (
           validType &&
           ["credit", "loan", "mortgage"].includes(validType.label) &&
           isDebt &&
-          (a.latest_balance ?? 0) > 0 &&
+          hasPositiveEvidence &&
+          !hasNegativeEvidence &&
           a.balances > 0 &&
           !a.skip_balances &&
           existing?.invert_balances == null &&
@@ -252,7 +257,6 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           changed = true;
         }
 
-        const meta = a.metadata;
         const suggestedDate = meta?.suggested_closed_on;
         const validSuggestedDate = isValidIsoDate(suggestedDate) && suggestedDate >= a.to && suggestedDate <= today;
         const closedByMeta = Boolean(
@@ -467,7 +471,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
         let currentAuto = w.getLatestState().autoFilled;
         let autoChanged = false;
         for (const rootName of affectedRoots) {
-          const stripped = stripAutoFilledClosures(nextMappings, currentAuto, rootName);
+          const stripped = stripAutoFilledEvidence(nextMappings, currentAuto, ["closed_on", "invert_balances"], rootName);
           if (stripped.changed) {
             nextMappings = stripped.mappings;
             currentAuto = stripped.autoFilled;

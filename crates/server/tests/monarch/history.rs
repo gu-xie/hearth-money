@@ -3555,3 +3555,45 @@ async fn astra_r13_paid_off_alias_with_negative_history_does_not_inherit_inversi
         ]
     );
 }
+
+#[tokio::test]
+async fn astra_r14_single_mixed_sign_debt_reports_historical_signs_and_blocks_bulk() {
+    let (_state, app) = fixture();
+    // Single credit card with overpayment (-500, -250, +25) must expose has_negative_balance: true,
+    // has_positive_balance: true, and bulk_ready: false.
+    let input = json!({
+        "files": [csv(
+            "Date,Account,Balance\n\
+             2024-01-31,Overpaid Card,-500\n\
+             2024-02-29,Overpaid Card,-250\n\
+             2024-03-31,Overpaid Card,25\n\
+             2024-01-31,Positive Loan,500\n\
+             2024-02-29,Positive Loan,250\n\
+             2024-03-31,Positive Loan,0"
+        )],
+        "mappings": {
+            "Overpaid Card": {"target": "new", "account_type": "credit"},
+            "Positive Loan": {"target": "new", "account_type": "loan"}
+        }
+    });
+    let plan = preview(&app, &input).await;
+    let card = plan["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "Overpaid Card")
+        .unwrap();
+    assert_eq!(card["metadata"]["has_negative_balance"], true, "{card}");
+    assert_eq!(card["metadata"]["has_positive_balance"], true, "{card}");
+    assert_eq!(card["bulk_ready"], false, "{card}");
+
+    let loan = plan["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "Positive Loan")
+        .unwrap();
+    assert_eq!(loan["metadata"]["has_positive_balance"], true, "{loan}");
+    assert!(loan["metadata"].get("has_negative_balance").is_none(), "{loan}");
+    assert_eq!(loan["bulk_ready"], true, "{loan}");
+}

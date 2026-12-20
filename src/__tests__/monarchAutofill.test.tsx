@@ -3215,4 +3215,164 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     expect(screen.getByTestId("c-reviewed")).toHaveTextContent("false");
     expect(screen.getByTestId("all-reviewed")).toHaveTextContent("false");
   });
+
+  it("Astra R14: mixed-sign debt ending positive does not auto-invert and file removal clears auto-owned inversion while preserving manual overrides", async () => {
+    // Part 1: Credit card with historical balances -500, -250, +25 (overpayment) does NOT auto-invert.
+    {
+      const plan: MonarchPreview = {
+        revision: "rev-r14-card",
+        created_categories: [],
+        created_tags: [],
+        files: [{ name: "export.csv", kind: "balances", count: 3, needs_account: false }],
+        accounts: [
+          makeAccount({
+            name: "Overpaid Card",
+            target: "new",
+            account_type: "other",
+            balances: 3,
+            latest_balance: 2500,
+            current_after: 2500,
+            metadata: {
+              institution: null,
+              kind: null,
+              subtype: null,
+              status: "unknown",
+              closed_on: null,
+              closed_label: false,
+              ended_early: false,
+              has_positive_balance: true,
+              has_negative_balance: true,
+            },
+          }),
+        ],
+        categories: {},
+        rows: [],
+        balance_conflicts: [],
+        warnings: [],
+        blockers: [],
+        summary: emptySummary,
+      };
+      const reviewSpy = vi.spyOn(api, "reviewMonarch").mockResolvedValue([
+        { label: "credit", confidence: 0.96 },
+      ]);
+      const live = makeLiveEdit(baseInput(), plan);
+      const { unmount } = render(
+        <AppProvider>
+          <LiveAccountStep
+            live={live}
+            plan={plan}
+            wizardOverrides={{
+              options: {
+                accounts: [],
+                categories: [],
+                manual_ids: [],
+                saved_imports: true,
+                decision_review: {
+                  revision: "rev-r14-dec",
+                  providers: ["Local"],
+                  mode: "single",
+                  minimum: 0.7,
+                  demo: false,
+                  structural_clues: true,
+                },
+              },
+            }}
+          />
+        </AppProvider>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
+      await waitFor(() => expect(reviewSpy).toHaveBeenCalled());
+      await waitFor(() => expect(live.getInput().mappings["Overpaid Card"]?.account_type).toBe("credit"));
+      expect(live.getInput().mappings["Overpaid Card"]?.invert_balances).toBeUndefined();
+      unmount();
+    }
+
+    // Part 2: Removing a source file strips auto-owned invert_balances while preserving manual invert_balances.
+    {
+      const previewInputs: MonarchInput[] = [];
+      vi.spyOn(api, "getMonarchOptions").mockResolvedValue({
+        accounts: [],
+        categories: [],
+        manual_ids: [],
+        saved_imports: false,
+        session_tags: true,
+      });
+      vi.spyOn(api, "getSyncSettings").mockResolvedValue(null as never);
+      vi.spyOn(api, "getAiStatus").mockResolvedValue({ local_only_mode: true } as never);
+      vi.spyOn(api, "getConnections").mockResolvedValue([]);
+      vi.spyOn(api, "previewMonarch").mockImplementation(async (input) => {
+        previewInputs.push(JSON.parse(JSON.stringify(input)));
+        return {
+          revision: `rev-r14-${previewInputs.length}`,
+          created_categories: [],
+          created_tags: [],
+          files: input.files.map((f) => ({ name: f.name, kind: "balances" as const, count: 1, needs_account: false })),
+          accounts: [
+            makeAccount({ name: "Auto Loan", target: "new", account_type: "loan", latest_balance: 50000 }),
+            makeAccount({ name: "Manual Loan", target: "new", account_type: "loan", latest_balance: 50000 }),
+          ],
+          categories: {},
+          rows: [],
+          balance_conflicts: [],
+          warnings: [],
+          blockers: [],
+          summary: emptySummary,
+        };
+      });
+
+      const Harness = () => {
+        const w = useMonarch({
+          sample: false,
+          initialFiles: null,
+          onSaving: vi.fn(),
+          onSelection: vi.fn(),
+        });
+        return (
+          <div>
+            <button onClick={() => w.changeFiles([
+              { name: "f1.csv", content: "Date,Account,Balance\n2024-01-01,Auto Loan,500" },
+              { name: "f2.csv", content: "Date,Account,Balance\n2024-02-01,Auto Loan,400" },
+            ])}>LoadTwo</button>
+            <button onClick={() => {
+              w.setAutoFilled({
+                "Auto Loan": {
+                  badge: { confidence: 0.95, typeLabel: "Loan", inverted: true },
+                  fields: {
+                    type: { beforeType: undefined, beforeAsset: undefined },
+                    invert_balances: { before: undefined },
+                  },
+                  created_mapping: true,
+                },
+              });
+              w.edit({
+                mappings: {
+                  "Auto Loan": { target: "new", account_type: "loan", asset_kind: null, invert_balances: true },
+                  "Manual Loan": { target: "new", account_type: "loan", asset_kind: null, invert_balances: true },
+                },
+              });
+            }}>SeedBoth</button>
+            <button onClick={() => w.changeFiles([w.input.files[0]])}>RemoveSecond</button>
+            <span data-testid="auto-inv">{String(w.input.mappings["Auto Loan"]?.invert_balances)}</span>
+            <span data-testid="manual-inv">{String(w.input.mappings["Manual Loan"]?.invert_balances)}</span>
+          </div>
+        );
+      };
+
+      render(<AppProvider><Harness /></AppProvider>);
+      fireEvent.click(screen.getByText("LoadTwo"));
+      await waitFor(() => expect(previewInputs.length).toBeGreaterThanOrEqual(1));
+      fireEvent.click(screen.getByText("SeedBoth"));
+      await waitFor(() => expect(screen.getByTestId("auto-inv")).toHaveTextContent("true"));
+      expect(screen.getByTestId("manual-inv")).toHaveTextContent("true");
+
+      const beforeRemove = previewInputs.length;
+      fireEvent.click(screen.getByText("RemoveSecond"));
+      await waitFor(() => expect(previewInputs.length).toBeGreaterThan(beforeRemove));
+      const refreshed = previewInputs[previewInputs.length - 1];
+      expect(refreshed.mappings["Auto Loan"]?.invert_balances).toBeUndefined();
+      expect(refreshed.mappings["Auto Loan"]?.account_type).toBe("loan");
+      expect(refreshed.mappings["Manual Loan"]?.invert_balances).toBe(true);
+    }
+  });
 });

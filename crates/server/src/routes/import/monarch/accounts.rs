@@ -31,6 +31,10 @@ pub(super) struct Metadata {
     suggested_closed_on: Option<String>,
     closed_label: bool,
     ended_early: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_positive_balance: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_negative_balance: bool,
 }
 
 fn metadata(
@@ -87,6 +91,8 @@ fn metadata(
         status,
         closed_label,
         ended_early,
+        has_positive_balance: group.has_positive_balance,
+        has_negative_balance: group.has_negative_balance,
     }
 }
 
@@ -804,6 +810,7 @@ impl Plan {
         let mut dest_status_conflict: HashSet<String> = HashSet::new();
         let mut dest_sign_conflict: HashSet<String> = HashSet::new();
         let mut dest_explicit_closed_on: HashMap<String, String> = HashMap::new();
+        let mut dest_raw_signs: HashMap<String, (bool, bool)> = HashMap::new();
         for (id, members) in &dest_members {
             let distinct_closed_dates: HashSet<&str> = members
                 .iter()
@@ -812,6 +819,41 @@ impl Plan {
             if distinct_closed_dates.len() == 1 {
                 if let Some(&date) = distinct_closed_dates.iter().next() {
                     dest_explicit_closed_on.insert(id.clone(), date.to_string());
+                }
+            }
+            let balance_members: Vec<usize> = members
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    self.preview.accounts[i].balances > 0
+                        && !self.preview.accounts[i].skip_balances
+                })
+                .collect();
+            if !balance_members.is_empty() {
+                let raw_pos = balance_members
+                    .iter()
+                    .any(|&i| self.preview.accounts[i].metadata.has_positive_balance);
+                let raw_neg = balance_members
+                    .iter()
+                    .any(|&i| self.preview.accounts[i].metadata.has_negative_balance);
+                dest_raw_signs.insert(id.clone(), (raw_pos, raw_neg));
+                let is_debt = matches!(
+                    self.preview.accounts[balance_members[0]].account_type,
+                    AccountType::Credit | AccountType::Loan | AccountType::Mortgage
+                );
+                let mixed_debt_signs = is_debt
+                    && combined_signs
+                        .get(id)
+                        .is_some_and(|&(has_pos, has_neg)| has_pos && has_neg);
+                let mixed_inversion = balance_members.len() >= 2
+                    && balance_members
+                        .iter()
+                        .any(|&i| self.preview.accounts[i].invert_balances)
+                    && balance_members
+                        .iter()
+                        .any(|&i| !self.preview.accounts[i].invert_balances);
+                if mixed_inversion || mixed_debt_signs {
+                    dest_sign_conflict.insert(id.clone());
                 }
             }
             if members.len() < 2 {
@@ -847,39 +889,16 @@ impl Plan {
             {
                 dest_status_conflict.insert(id.clone());
             }
-            let balance_members: Vec<usize> = members
-                .iter()
-                .copied()
-                .filter(|&i| {
-                    self.preview.accounts[i].balances > 0
-                        && !self.preview.accounts[i].skip_balances
-                })
-                .collect();
-            if balance_members.len() >= 2 {
-                let any_inverted = balance_members
-                    .iter()
-                    .any(|&i| self.preview.accounts[i].invert_balances);
-                let any_uninverted = balance_members
-                    .iter()
-                    .any(|&i| !self.preview.accounts[i].invert_balances);
-                let is_debt = matches!(
-                    self.preview.accounts[balance_members[0]].account_type,
-                    AccountType::Credit | AccountType::Loan | AccountType::Mortgage
-                );
-                let mixed_debt_signs = is_debt
-                    && combined_signs
-                        .get(id)
-                        .is_some_and(|&(has_pos, has_neg)| has_pos && has_neg);
-                if (any_inverted && any_uninverted) || mixed_debt_signs {
-                    dest_sign_conflict.insert(id.clone());
-                }
-            }
         }
         for info in &mut self.preview.accounts {
             let Some((_, id)) = self.destinations.get(&key(&info.name)) else {
                 info.metadata.suggested_closed_on = None;
                 continue;
             };
+            if let Some(&(raw_pos, raw_neg)) = dest_raw_signs.get(id) {
+                info.metadata.has_positive_balance = raw_pos;
+                info.metadata.has_negative_balance = raw_neg;
+            }
             if dest_status_conflict.contains(id) || dest_sign_conflict.contains(id) {
                 info.bulk_blocked = true;
             }

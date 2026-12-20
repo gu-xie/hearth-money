@@ -70,6 +70,8 @@ export interface MonarchAccount {
     suggested_closed_on?: string | null;
     closed_label: boolean;
     ended_early: boolean;
+    has_positive_balance?: boolean;
+    has_negative_balance?: boolean;
   };
   same_source_as?: string | null;
   issues?: string[];
