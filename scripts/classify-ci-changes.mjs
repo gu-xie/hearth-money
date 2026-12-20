@@ -54,6 +54,9 @@ const SERVER_CRATE_PREFIXES = [
 const VAULT_PREFIXES = ["crates/vault-agent/"];
 const VAULT_EXACT = new Set([
   "scripts/package-macos-vault.sh",
+  "scripts/windows-vault.ps1",
+  "scripts/windows-vault.test.ps1",
+  "scripts/hearth-vault.iss",
   "scripts/sign-vault-update.mjs",
   "scripts/notarize-macos.sh",
   ".github/workflows/vault-release.yml",

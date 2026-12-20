@@ -30,47 +30,67 @@ on:
         default: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  build-vault:
-    name: Build Hearth Vault (${{ matrix.target }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            target: aarch64-apple-darwin
-            arch: aarch64
-            ext: dmg
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            arch: x86_64
-            ext: zip
-    runs-on: ${{ matrix.os }}
+  resolve-tag:
+    name: Verify release source
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Accept only a version tag on main
+        id: source
+        env:
+          TAG: ${{ inputs.tag }}
+          EXPECTED_SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/heads/main || ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Select main and specify a release tag such as v1.2.3"
+            exit 1
+          fi
+          sha=$(git rev-parse --verify "refs/tags/${TAG}^{commit}")
+          version=$(git show "$sha:package.json" | jq -er .version)
+          if [[ "$TAG" != "v$version" || "${EXPECTED_SHA:-$sha}" != "$sha" ]] || ! git merge-base --is-ancestor "$sha" HEAD; then
+            echo "::error::The tag must match the release version and commit on main"
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  build-macos:
+    name: Build Hearth Vault (aarch64-apple-darwin)
+    needs: resolve-tag
+    runs-on: macos-15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.commit_sha || inputs.tag }}
+          ref: ${{ needs.resolve-tag.outputs.sha }}
+          persist-credentials: false
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "vault-release-${{ matrix.target }}-v1"
+          shared-key: "vault-release-aarch64-apple-darwin-v1"
           cache-on-failure: true
 
       - name: Set up macOS signing identity
-        if: runner.os == 'macOS'
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -133,20 +153,14 @@ jobs:
           echo "SIGN_ID=${SIGN_ID}" >> "$GITHUB_ENV"
 
       - name: Build hearth-vault (macOS GUI + Keychain)
-        if: runner.os == 'macOS'
-        run: cargo build --release --locked -p hearth-vault --features keychain,gui --target ${{ matrix.target }}
-
-      - name: Build hearth-vault (Windows GUI + Credential Manager)
-        if: runner.os == 'Windows'
-        run: cargo build --release --locked -p hearth-vault --features keychain,gui --target ${{ matrix.target }}
+        run: cargo build --release --locked -p hearth-vault --features keychain,gui --target aarch64-apple-darwin
 
       - name: Package, sign, notarize, and staple macOS .app and .dmg
-        if: runner.os == 'macOS'
         timeout-minutes: 60
         env:
           TAG: ${{ inputs.tag }}
-          TARGET: ${{ matrix.target }}
-          ARCH: ${{ matrix.arch }}
+          TARGET: aarch64-apple-darwin
+          ARCH: aarch64
           SIGN_ID: ${{ env.SIGN_ID }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
@@ -207,7 +221,7 @@ jobs:
           xcrun stapler validate "${DMG_PATH}"
 
       - name: Clean up temporary macOS signing keychain
-        if: always() && runner.os == 'macOS' && env.HEARTH_KEYCHAIN_PATH != ''
+        if: always() && env.HEARTH_KEYCHAIN_PATH != ''
         run: |
           if [ -n "${HEARTH_ORIG_KEYCHAINS_FILE:-}" ] && [ -f "${HEARTH_ORIG_KEYCHAINS_FILE}" ]; then
             # shellcheck disable=SC2046
@@ -215,66 +229,6 @@ jobs:
           fi
           security delete-keychain "${HEARTH_KEYCHAIN_PATH}" || true
           rm -f "${HEARTH_CERT_PATH:-}" "${HEARTH_ORIG_KEYCHAINS_FILE:-}"
-
-      - name: Smoke-test and package Windows installer & archive
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          TAG: ${{ inputs.tag }}
-          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
-          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $version = $env:TAG -replace '^v', ''
-          New-Item -ItemType Directory -Force -Path dist-vault-stage, dist-vault | Out-Null
-          $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
-          $exePath = "$targetRoot/${{ matrix.target }}/release/hearth-vault.exe"
-          Copy-Item $exePath dist-vault-stage/hearth-vault.exe
-
-          $smokeOut = Join-Path $env:RUNNER_TEMP "hearth-vault-smoke.txt"
-          Remove-Item -Force $smokeOut -ErrorAction SilentlyContinue
-          $proc = Start-Process -FilePath (Resolve-Path "dist-vault-stage/hearth-vault.exe") `
-            -ArgumentList "--smoke-test" `
-            -Wait -PassThru -NoNewWindow `
-            -RedirectStandardOutput $smokeOut
-          $smoke = if (Test-Path $smokeOut) { (Get-Content -Raw $smokeOut).Trim() } else { "" }
-          if ($proc.ExitCode -ne 0 -or $smoke -ne "hearth-vault $version ok") {
-            throw "Unexpected Windows smoke-test output: '$smoke' (exit $($proc.ExitCode))"
-          }
-          Write-Host "Windows smoke test passed: $smoke"
-
-          $pfxPath = $null
-          if ($env:WINDOWS_CERT_PFX_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
-            $pfxPath = Join-Path $env:RUNNER_TEMP "hearth-win-cert.pfx"
-            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
-            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
-            if (-not $signtool) { throw "signtool.exe not found" }
-            & $signtool.FullName sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 dist-vault-stage/hearth-vault.exe
-            if ($LASTEXITCODE -ne 0) { throw "signtool failed for hearth-vault.exe" }
-          }
-
-          Copy-Item dist-vault-stage/hearth-vault.exe dist-vault/windows-x64.update
-          Compress-Archive -Path dist-vault-stage/hearth-vault.exe -DestinationPath "dist-vault/hearth-vault-${{ inputs.tag }}-${{ matrix.target }}.zip"
-
-          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue)?.Source
-          if (-not $iscc) {
-            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          }
-          if (-not (Test-Path $iscc)) {
-            throw "Inno Setup compiler (ISCC.exe) not found on runner"
-          }
-          $binAbs = (Resolve-Path "dist-vault-stage\hearth-vault.exe").Path
-          $iconAbs = (Resolve-Path "crates\vault-agent\assets\hearth-vault.ico").Path
-          $outAbs = (Resolve-Path "dist-vault").Path
-          & $iscc "/DAppVersion=$version" "/DBinaryPath=$binAbs" "/DIconPath=$iconAbs" "/DOutputDir=$outAbs" "scripts\hearth-vault.iss"
-          if ($LASTEXITCODE -ne 0) { throw "Inno Setup installer build failed" }
-
-          $setupExe = "dist-vault/Hearth-Vault-$version-x64-setup.exe"
-          if ($pfxPath -and (Test-Path $setupExe)) {
-            & $signtool.FullName sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $setupExe
-            if ($LASTEXITCODE -ne 0) { throw "signtool failed for setup installer" }
-            Remove-Item -Force $pfxPath -ErrorAction SilentlyContinue
-          }
 
       - name: Sign update payload with the pinned Vault key
         shell: bash
@@ -284,9 +238,111 @@ jobs:
         run: node scripts/sign-vault-update.mjs
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: vault-asset-${{ matrix.target }}
+          name: vault-asset-aarch64-apple-darwin
+          path: dist-vault/*
+          if-no-files-found: error
+          retention-days: 1
+
+  build-windows:
+    name: Build and sign Hearth Vault (x86_64-pc-windows-msvc)
+    needs: resolve-tag
+    runs-on: windows-latest
+    timeout-minutes: 60
+    environment: Windows app
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AZURE_CORE_OUTPUT: none
+      TAG: ${{ inputs.tag }}
+      WINDOWS_PUBLISHER_SHA256: ${{ vars.WINDOWS_PUBLISHER_SHA256 }}
+    steps:
+      - name: Checkout the verified release
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.resolve-tag.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Load signing checks from the trusted workflow revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          git show "$GITHUB_SHA:scripts/windows-vault.ps1" > "$RUNNER_TEMP/windows-vault.ps1"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "vault-release-x86_64-pc-windows-msvc-v1"
+          cache-on-failure: true
+
+      - name: Build Hearth Vault with Credential Manager
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p hearth-vault --features keychain,gui --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $target = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).target_directory
+          New-Item -ItemType Directory -Path dist-vault-stage | Out-Null
+          Copy-Item "$target/x86_64-pc-windows-msvc/release/hearth-vault.exe" dist-vault-stage/hearth-vault.exe
+
+      - name: Sign in to Azure with GitHub OIDC
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign and timestamp the Vault executable
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: https://eus.codesigning.azure.net/
+          signing-account-name: ${{ vars.WINDOWS_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.WINDOWS_CERTIFICATE_PROFILE }}
+          files: ${{ github.workspace }}\dist-vault-stage\hearth-vault.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify Vault and build the installer from the signed executable
+        id: package
+        shell: pwsh
+        run: |
+          . "$env:RUNNER_TEMP/windows-vault.ps1"
+          New-VaultInstaller ($env:TAG -replace '^v', '')
+
+      - name: Sign and timestamp the Inno Setup installer
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: https://eus.codesigning.azure.net/
+          signing-account-name: ${{ vars.WINDOWS_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.WINDOWS_CERTIFICATE_PROFILE }}
+          files: ${{ steps.package.outputs.installer }}
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify both signatures, install Vault and compare distribution files
+        shell: pwsh
+        run: |
+          . "$env:RUNNER_TEMP/windows-vault.ps1"
+          Test-VaultDistribution ($env:TAG -replace '^v', '')
+
+      - name: Sign update payload with the pinned Vault key
+        shell: bash
+        env:
+          VAULT_UPDATE_SIGNING_KEY: ${{ secrets.VAULT_UPDATE_SIGNING_KEY }}
+          TAG: ${{ inputs.tag }}
+        run: node scripts/sign-vault-update.mjs
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: vault-asset-x86_64-pc-windows-msvc
           path: dist-vault/*
           if-no-files-found: error
           retention-days: 1
@@ -294,7 +350,9 @@ jobs:
   attach-to-release:
     name: Attach Vault Assets to GitHub Release
     if: ${{ inputs.upload_to_release == true }}
-    needs: build-vault
+    needs: [build-macos, build-windows]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Download built vault assets

@@ -206,4 +206,16 @@ Vault checks GitHub for stable releases on startup and every 24 hours. Checks se
 
 Vault checks an Ed25519 signature over the version, platform and payload before extraction or execution. macOS also checks code signing and Gatekeeper. Vault smoke-tests the candidate version before swapping files and restores the previous installation if launching fails. The updater leaves the vault data directory alone.
 
-Release maintainers must keep the Actions secret `VAULT_UPDATE_SIGNING_KEY` paired with the public key in `crates/vault-agent/update.pub`. Changing the public key without a transition release requires clients to reinstall manually. The two `.update` assets are for the updater. Use the DMG or ZIP for manual installs.
+Release maintainers must keep the Actions secret `VAULT_UPDATE_SIGNING_KEY` paired with the public key in `crates/vault-agent/update.pub`. Changing the public key without a transition release requires clients to reinstall manually. The two `.update` assets are for the updater. For a manual installation, use the macOS disk image, Windows installer or portable Windows ZIP.
+
+### Windows release signing
+
+The release workflow checks Azure sign-in before tagging. It signs and timestamps the Vault executable, bundles that file with Inno Setup, and signs and timestamps the installer. A clean Windows runner installs the app silently, checks the publisher and runs the installed app’s smoke test. The installed file, portable ZIP and updater must carry the same executable.
+
+Keep the GitHub environment `Windows app` restricted to the `main` branch. The release jobs use GitHub OIDC and [Azure Artifact Signing](https://learn.microsoft.com/en-us/azure/artifact-signing/how-to-signing-integrations).
+
+- Set repository variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` for the signing application. Its federated credential must match this repository’s [OIDC subject](https://docs.github.com/en/actions/reference/security/oidc#immutable-subject-claims) for the `Windows app` environment. Use the repository’s actual subject prefix from the GitHub OIDC settings.
+- Set environment variables `WINDOWS_SIGNING_ACCOUNT` and `WINDOWS_CERTIFICATE_PROFILE` for the East US public trust profile. Grant the application the Artifact Signing Certificate Profile Signer role on that profile.
+- Set `WINDOWS_PUBLISHER_SHA256` in the same environment to the SHA-256 digest of the verified publisher’s DER-encoded certificate subject. In PowerShell 7, use `[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($cert.SubjectName.RawData))` on a separately verified signing certificate. Ordinary certificate rotation keeps this value stable. Review any identity change before updating it.
+
+If sign-in, timestamping or verification fails, fix the configuration and rerun the failed jobs. This avoids cutting another tag after a partially completed release.
