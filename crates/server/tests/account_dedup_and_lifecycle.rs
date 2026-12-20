@@ -590,11 +590,12 @@ async fn connection_purge_vs_disconnect_promotion_and_hidden_account_filtering()
     assert_eq!(st, StatusCode::OK);
     assert_eq!(exported["transactions"].as_array().unwrap().len(), 2);
 
-    // 3. Disconnect & Purge Sam's feed -> deletes Ally account + tx, keeps Alex's joint account!
+    // 3. Disconnect & Purge Sam's feed -> requires preview_revision, deletes Ally account + tx, keeps Alex's joint account!
+    let rev_b = preview_b["preview_revision"].as_str().unwrap().to_string();
     let (st, _, del_b) = send_json(
         &app,
         Method::DELETE,
-        &format!("/api/v1/connections/{conn_b_id}?purge=true"),
+        &format!("/api/v1/connections/{conn_b_id}?purge=true&preview_revision={rev_b}"),
         Some(&cookie_b),
         None,
     )
@@ -982,10 +983,11 @@ async fn astra_h1_h2_h3_h4_h5_h7_m8_m13_security_privacy_dedup_and_reset_guards(
     assert!(admin_preview["purge_blocked_reason"].as_str().is_some());
 
     // Admin attempting ?purge=true on Sam's connection with private account gets 403
+    let admin_rev_b = admin_preview["preview_revision"].as_str().unwrap().to_string();
     let (st, _, _) = send_json(
         &app,
         Method::DELETE,
-        &format!("/api/v1/connections/{conn_b_id}?purge=true"),
+        &format!("/api/v1/connections/{conn_b_id}?purge=true&preview_revision={admin_rev_b}"),
         Some(&cookie_a),
         None,
     )
@@ -994,10 +996,19 @@ async fn astra_h1_h2_h3_h4_h5_h7_m8_m13_security_privacy_dedup_and_reset_guards(
 
     // H3 + M13: Sam purges Sam's own feed -> private recurring_series is deleted (not exposed to Alex),
     // and calling POST /api/v1/undo does NOT claim to undo the purge.
+    let (_, _, sam_preview_b) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/connections/{conn_b_id}/purge-preview"),
+        Some(&cookie_b),
+        None,
+    )
+    .await;
+    let sam_rev_b = sam_preview_b["preview_revision"].as_str().unwrap().to_string();
     let (st, _, del_b) = send_json(
         &app,
         Method::DELETE,
-        &format!("/api/v1/connections/{conn_b_id}?purge=true"),
+        &format!("/api/v1/connections/{conn_b_id}?purge=true&preview_revision={sam_rev_b}"),
         Some(&cookie_b),
         None,
     )
@@ -1014,10 +1025,12 @@ async fn astra_h1_h2_h3_h4_h5_h7_m8_m13_security_privacy_dedup_and_reset_guards(
     assert_eq!(st, StatusCode::OK);
     assert_eq!(undo_res["undone"], false, "purge must not produce an undoable op_log entry");
 
-    // H7 + L1: Reset vault rejects whitespace-padded phrase and wipes plaid.byo.* secrets + cached state!
+    // H7 + L1: Reset vault rejects whitespace-padded phrase and wipes plaid.byo.* + assets.* secrets + cached state!
     state.vault.set("plaid.byo.client_id", "cid-123").unwrap();
     state.vault.set("plaid.byo.secret", "sec-456").unwrap();
     state.vault.set("plaid.byo.environment", "sandbox").unwrap();
+    state.vault.set("assets.zillow.user-a", "zillow-key").unwrap();
+    state.vault.set("assets.vinaudit.user-a", "vinaudit-key").unwrap();
     state.set_plaid_byo_configured(true);
     assert!(state.is_plaid_byo_configured());
 
@@ -1044,6 +1057,8 @@ async fn astra_h1_h2_h3_h4_h5_h7_m8_m13_security_privacy_dedup_and_reset_guards(
     assert!(state.vault.get("plaid.byo.client_id").unwrap().is_none());
     assert!(state.vault.get("plaid.byo.secret").unwrap().is_none());
     assert!(state.vault.get("plaid.byo.environment").unwrap().is_none());
+    assert!(state.vault.get("assets.zillow.user-a").unwrap().is_none());
+    assert!(state.vault.get("assets.vinaudit.user-a").unwrap().is_none());
 
     // Replacing the now-deleted connection must return 404 and leave zero connector secrets behind.
     let (st, _, _) = send_json(
@@ -1065,6 +1080,607 @@ async fn astra_h1_h2_h3_h4_h5_h7_m8_m13_security_privacy_dedup_and_reset_guards(
         .get(&format!("connector.{conn_a_id}.access_url"))
         .unwrap()
         .is_none());
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn astra_r2_private_links_promoted_purge_revision_cursor_race_competing_claims_year_masks_and_merge() {
+    use tokio::sync::{Mutex as TokioMutex, Notify};
+
+    // Start a dynamic fake SimpleFIN server that supports:
+    // - normal feeds (`/feed/a`, `/feed/b`, `/feed/sam1`, `/feed/sam2`, `/feed/compete`, `/feed/year1`, `/feed/year2`)
+    // - a race-triggering feed (`/feed/race`) that notifies on first incremental sync so we can
+    //   call `separate` mid-flight and verify cursor reset is NOT overwritten!
+    let race_started = Arc::new(Notify::new());
+    let race_continue = Arc::new(Notify::new());
+    let race_hits = Arc::new(TokioMutex::new(0usize));
+
+    let rs = Arc::clone(&race_started);
+    let rc = Arc::clone(&race_continue);
+    let rh = Arc::clone(&race_hits);
+
+    let fake_app = Router::new().route(
+        "/data/{who}/accounts",
+        get({
+            move |axum::extract::Path(who): axum::extract::Path<String>,
+                  axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>| {
+                    let rs = Arc::clone(&rs);
+                    let rc = Arc::clone(&rc);
+                    let rh = Arc::clone(&rh);
+                    async move {
+                        let ts_old = 1765000000i64;
+                        let ts_new = 1766000000i64;
+                        match who.as_str() {
+                            // Sam's two feeds exposing the same private checking account
+                            "sam1" => Json(json!({
+                                "errors": [],
+                                "accounts": [{
+                                    "org": { "name": "Chase Bank", "domain": "chase.com" },
+                                    "id": "s1-priv-1",
+                                    "name": "Sam Secret Checking (...7777)",
+                                    "currency": "USD",
+                                    "balance": "1500.00",
+                                    "available-balance": "1500.00",
+                                    "balance-date": ts_new,
+                                    "transactions": []
+                                }]
+                            })),
+                            "sam2" => Json(json!({
+                                "errors": [],
+                                "accounts": [{
+                                    "org": { "name": "Chase Bank", "domain": "chase.com" },
+                                    "id": "s2-priv-1",
+                                    "name": "Sam Secret Checking (...7777)",
+                                    "currency": "USD",
+                                    "balance": "1500.00",
+                                    "available-balance": "1500.00",
+                                    "balance-date": ts_new,
+                                    "transactions": []
+                                }]
+                            })),
+                            // Alex + Sam joint account for promoted-purge (H2), revision conflict (H8), and direct delete (H5b)
+                            "alex_joint" => Json(json!({
+                                "errors": [],
+                                "accounts": [{
+                                    "org": { "name": "Capital One", "domain": "capitalone.com" },
+                                    "id": "aj-1",
+                                    "name": "Joint Checking (...8888)",
+                                    "currency": "USD",
+                                    "balance": "2500.00",
+                                    "available-balance": "2500.00",
+                                    "balance-date": ts_new,
+                                    "transactions": [{
+                                        "id": "tx-aj-1", "posted": ts_new, "amount": "-40.00",
+                                        "description": "GROCERY", "payee": "Grocery"
+                                    }]
+                                }]
+                            })),
+                            "sam_joint" => Json(json!({
+                                "errors": [],
+                                "accounts": [{
+                                    "org": { "name": "Capital One", "domain": "capitalone.com" },
+                                    "id": "sj-1",
+                                    "name": "Joint Checking (...8888)",
+                                    "currency": "USD",
+                                    "balance": "2500.00",
+                                    "available-balance": "2500.00",
+                                    "balance-date": ts_new,
+                                    "transactions": [{
+                                        "id": "tx-sj-1", "posted": ts_new, "amount": "-40.00",
+                                        "description": "GROCERY", "payee": "Grocery"
+                                    }]
+                                }]
+                            })),
+                            // M14: Two distinct Fidelity Target Retirement 2050 accounts
+                            "year1" => Json(json!({
+                                "errors": [],
+                                "accounts": [{
+                                    "org": { "name": "Fidelity", "domain": "fidelity.com" },
+                                    "id": "fid-y1",
+                                    "name": "Target Retirement 2050",
+                                    "currency": "USD",
+                                    "balance": "50000.00",
+                                    "available-balance": "50000.00",
+                                    "balance-date": ts_new,
+                                    "transactions": []
+                                }]
+                            })),
+                            "year2" => Json(json!({
+                                "errors": [],
+                                "accounts": [{
+                                    "org": { "name": "Fidelity", "domain": "fidelity.com" },
+                                    "id": "fid-y2",
+                                    "name": "Target Retirement 2050",
+                                    "currency": "USD",
+                                    "balance": "82000.00",
+                                    "available-balance": "82000.00",
+                                    "balance-date": ts_new,
+                                    "transactions": []
+                                }]
+                            })),
+                            // M10: Two competing new incoming accounts in one batch matching the same target
+                            "compete_base" => Json(json!({
+                                "errors": [],
+                                "accounts": [{
+                                    "org": { "name": "Wells Fargo", "domain": "wellsfargo.com" },
+                                    "id": "wf-base",
+                                    "name": "Checking (...5555)",
+                                    "currency": "USD",
+                                    "balance": "1000.00",
+                                    "available-balance": "1000.00",
+                                    "balance-date": ts_new,
+                                    "transactions": []
+                                }]
+                            })),
+                            "compete_two" => Json(json!({
+                                "errors": [],
+                                "accounts": [
+                                    {
+                                        "org": { "name": "Wells Fargo", "domain": "wellsfargo.com" },
+                                        "id": "wf-c1",
+                                        "name": "Checking (...5555)",
+                                        "currency": "USD",
+                                        "balance": "1000.00",
+                                        "available-balance": "1000.00",
+                                        "balance-date": ts_new,
+                                        "transactions": []
+                                    },
+                                    {
+                                        "org": { "name": "Wells Fargo", "domain": "wellsfargo.com" },
+                                        "id": "wf-c2",
+                                        "name": "Checking (...5555)",
+                                        "currency": "USD",
+                                        "balance": "1000.00",
+                                        "available-balance": "1000.00",
+                                        "balance-date": ts_new,
+                                        "transactions": []
+                                    }
+                                ]
+                            })),
+                            // H5: Concurrent cursor reset during incremental sync
+                            "race" => {
+                                let start_date: i64 = params
+                                    .get("start-date")
+                                    .and_then(|s| s.parse().ok())
+                                    .unwrap_or(0);
+                                let now_unix = chrono::Utc::now().timestamp();
+                                // Full lookback window (> 20 days ago) returns historical tx; 7-day incremental does not!
+                                let is_full_backfill = start_date == 0 || (now_unix - start_date) > (20 * 86_400);
+                                let is_balances_only = params.contains_key("balances-only");
+                                // Pause ONLY on the first incremental sync request so the test can invoke
+                                // `separate` mid-flight and verify cursor reset triggers full backfill!
+                                if !is_balances_only && !is_full_backfill {
+                                    let should_pause = {
+                                        let mut hits = rh.lock().await;
+                                        if *hits == 0 {
+                                            *hits = 1;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if should_pause {
+                                        rs.notify_one();
+                                        rc.notified().await;
+                                    }
+                                }
+                                let txs = if is_full_backfill {
+                                    json!([
+                                        { "id": "race-old-tx", "posted": ts_old, "amount": "-99.00", "description": "OLD HISTORY", "payee": "Old History" },
+                                        { "id": "race-new-tx", "posted": ts_new, "amount": "-40.00", "description": "GROCERY", "payee": "Grocery" }
+                                    ])
+                                } else {
+                                    json!([
+                                        { "id": "race-new-tx", "posted": ts_new, "amount": "-40.00", "description": "GROCERY", "payee": "Grocery" }
+                                    ])
+                                };
+                                Json(json!({
+                                    "errors": [],
+                                    "accounts": [{
+                                        "org": { "name": "Capital One", "domain": "capitalone.com" },
+                                        "id": "race-1",
+                                        "name": "Joint Checking (...8888)",
+                                        "currency": "USD",
+                                        "balance": "2500.00",
+                                        "available-balance": "2500.00",
+                                        "balance-date": ts_new,
+                                        "transactions": txs
+                                    }]
+                                }))
+                            }
+                            _ => Json(json!({ "errors": [], "accounts": [] })),
+                        }
+                    }
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, fake_app).await;
+    });
+    let base_url = format!("http://u:p@{addr}");
+
+    let (state, app, cookie_admin, cookie_sam) = setup_household_with_two_users().await;
+
+    // --- H1: Same-owner private secondary link hidden from Admin, cannot be separated by Admin,
+    //         and preserves private visibility when separated by owner ---
+    let (_, _, c_s1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections/simplefin/claim",
+        Some(&cookie_sam),
+        Some(json!({ "setup_token": format!("{base_url}/data/sam1"), "display_name": "Sam 1", "sync_now": true })),
+    )
+    .await;
+    let _ = c_s1;
+    let (_, _, sam_accts) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_sam), None).await;
+    let sam_priv_id = sam_accts[0]["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{sam_priv_id}"),
+        Some(&cookie_sam),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (_, _, c_s2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections/simplefin/claim",
+        Some(&cookie_sam),
+        Some(json!({ "setup_token": format!("{base_url}/data/sam2"), "display_name": "Sam 2", "sync_now": true })),
+    )
+    .await;
+    let conn_s2 = c_s2["connection"]["id"].as_str().unwrap().to_string();
+    assert_eq!(c_s2["sync"]["deduplicated_accounts"], 1, "{c_s2}");
+
+    // Admin inspecting Sam 2's links must see 0 rows (no private source_name/mask leak!)
+    let (st, _, admin_links) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/connections/{conn_s2}/links"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(admin_links.as_array().unwrap().len(), 0, "{admin_links}");
+
+    // Admin attempting to Separate Sam's private link gets 403 Forbidden
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{conn_s2}/links/separate"),
+        Some(&cookie_admin),
+        Some(json!({ "external_id": "s2-priv-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Owner (Sam) separates their own private link -> next sync materializes a PRIVATE account!
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{conn_s2}/links/separate"),
+        Some(&cookie_sam),
+        Some(json!({ "external_id": "s2-priv-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{conn_s2}/sync"),
+        Some(&cookie_sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, admin_accts) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_admin), None).await;
+    assert!(
+        !admin_accts.to_string().contains("Sam Secret Checking"),
+        "separated private link must NOT materialize as shared: {admin_accts}"
+    );
+
+    // --- H2 + H8: Promoted shared account cannot be purged by non-owner member, and stale revision -> 409 ---
+    let (_, _, c_aj) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections/simplefin/claim",
+        Some(&cookie_admin),
+        Some(json!({ "setup_token": format!("{base_url}/data/alex_joint"), "display_name": "Alex Joint", "sync_now": true })),
+    )
+    .await;
+    let conn_aj = c_aj["connection"]["id"].as_str().unwrap().to_string();
+    let (_, _, c_sj) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections/simplefin/claim",
+        Some(&cookie_sam),
+        Some(json!({ "setup_token": format!("{base_url}/data/sam_joint"), "display_name": "Sam Joint", "sync_now": true })),
+    )
+    .await;
+    let conn_sj = c_sj["connection"]["id"].as_str().unwrap().to_string();
+    assert_eq!(c_sj["sync"]["deduplicated_accounts"], 1);
+
+    // Sam fetches purge preview BEFORE Alex disconnects (0 primary accounts on Sam's feed)
+    let (_, _, prev_sj_before) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/connections/{conn_sj}/purge-preview"),
+        Some(&cookie_sam),
+        None,
+    )
+    .await;
+    let stale_rev = prev_sj_before["preview_revision"].as_str().unwrap().to_string();
+
+    // Missing preview_revision -> 400 Bad Request
+    let (st, _, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/connections/{conn_sj}?purge=true"),
+        Some(&cookie_sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Alex disconnects without purging -> promotes Alex's owned shared account onto Sam's connection!
+    let (st, _, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/connections/{conn_aj}?purge=false"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // H8: Admin trying to purge Sam's feed with the STALE preview_revision gets 409 Conflict!
+    let (st, _, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/connections/{conn_sj}?purge=true&preview_revision={stale_rev}"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // H2: Sam (non-admin) fetches fresh preview -> blocked because Alex owns the promoted account!
+    let (_, _, prev_sj_after) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/connections/{conn_sj}/purge-preview"),
+        Some(&cookie_sam),
+        None,
+    )
+    .await;
+    assert!(prev_sj_after["purge_blocked_reason"].as_str().is_some(), "{prev_sj_after}");
+    let fresh_rev = prev_sj_after["preview_revision"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/connections/{conn_sj}?purge=true&preview_revision={fresh_rev}"),
+        Some(&cookie_sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // --- H5: Concurrent sync vs Separate cursor reset ---
+    let (_, _, c_race) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections/simplefin/claim",
+        Some(&cookie_admin),
+        Some(json!({ "setup_token": format!("{base_url}/data/race"), "display_name": "Race Feed", "sync_now": true })),
+    )
+    .await;
+    let conn_race = c_race["connection"]["id"].as_str().unwrap().to_string();
+    assert_eq!(c_race["sync"]["deduplicated_accounts"], 1);
+
+    // Start an incremental sync on conn_race in the background; it pauses mid-flight on hit 2.
+    let app_bg = app.clone();
+    let cookie_bg = cookie_admin.clone();
+    let conn_race_bg = conn_race.clone();
+    let sync_task = tokio::spawn(async move {
+        send_json(
+            &app_bg,
+            Method::POST,
+            &format!("/api/v1/connections/{conn_race_bg}/sync"),
+            Some(&cookie_bg),
+            None,
+        )
+        .await
+    });
+    race_started.notified().await;
+
+    // While incremental sync is in flight, call Separate -> resets cursor_json = NULL!
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{conn_race}/links/separate"),
+        Some(&cookie_admin),
+        Some(json!({ "external_id": "race-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    race_continue.notify_one();
+
+    let (st, _, race_sync_res) = sync_task.await.unwrap();
+    assert_eq!(st, StatusCode::OK, "{race_sync_res}");
+    // Because the stale incremental batch saw cursor reset to NULL, it automatically retried with
+    // full backfill (hit 3) and recovered the older historical transaction "Old History"!
+    let (_, _, all_txs) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_admin), None).await;
+    assert!(
+        all_txs.to_string().contains("Old History"),
+        "concurrent cursor reset must trigger full backfill and recover older history: {all_txs}"
+    );
+
+    // --- H5b: Direct account deletion atomically resets secondary connection cursor ---
+    // Link a fresh connection to the remaining joint account, set its cursor, then delete the primary account directly.
+    let joint_acct_id: String = {
+        let db = state.lock_db().unwrap();
+        let aid: String = db
+            .conn()
+            .query_row(
+                "SELECT id FROM accounts WHERE connection_id = ?1 LIMIT 1",
+                [&conn_sj],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO connection_account_links (connection_id, external_id, account_id, action, match_reason, created_at, updated_at)
+                 VALUES (?1, 'sec-ext-h5b', ?2, 'linked', 'mask+name', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![&conn_race, &aid],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE connections SET cursor_json = '{\"last_sync_unix\":1766000000}' WHERE id = ?1",
+                [&conn_race],
+            )
+            .unwrap();
+        aid
+    };
+    let (st, _, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/accounts/{joint_acct_id}"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let race_cursor_after: Option<String> = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT cursor_json FROM connections WHERE id = ?1",
+            [&conn_race],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        race_cursor_after.is_none(),
+        "direct DELETE /accounts must reset secondary linked connection cursor_json to NULL"
+    );
+
+    // --- M14: Target Retirement 2050 year suffix must NOT cause false dedup merge ---
+    let (_, _, c_y1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections/simplefin/claim",
+        Some(&cookie_admin),
+        Some(json!({ "setup_token": format!("{base_url}/data/year1"), "display_name": "Fidelity 1", "sync_now": true })),
+    )
+    .await;
+    assert_eq!(c_y1["sync"]["updated_accounts"], 1);
+    let (_, _, c_y2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections/simplefin/claim",
+        Some(&cookie_sam),
+        Some(json!({ "setup_token": format!("{base_url}/data/year2"), "display_name": "Fidelity 2", "sync_now": true })),
+    )
+    .await;
+    assert_eq!(
+        c_y2["sync"]["deduplicated_accounts"], 0,
+        "Target Retirement 2050 accounts with different balances must not merge on year suffix: {c_y2}"
+    );
+    assert_eq!(c_y2["sync"]["updated_accounts"], 1);
+
+    // --- M10: Two competing new incoming accounts in one batch must NOT arbitrarily link first-wins ---
+    let (_, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections/simplefin/claim",
+        Some(&cookie_admin),
+        Some(json!({ "setup_token": format!("{base_url}/data/compete_base"), "display_name": "WF Base", "sync_now": true })),
+    )
+    .await;
+    let (_, _, c_comp) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections/simplefin/claim",
+        Some(&cookie_sam),
+        Some(json!({ "setup_token": format!("{base_url}/data/compete_two"), "display_name": "WF Two", "sync_now": true })),
+    )
+    .await;
+    assert_eq!(
+        c_comp["sync"]["deduplicated_accounts"], 0,
+        "competing claims for the same target in one batch must be rejected as ambiguous: {c_comp}"
+    );
+    assert_eq!(c_comp["sync"]["updated_accounts"], 2);
+
+    // --- M15: Existing pre-upgrade duplicate accounts are detected and safely merged ---
+    let (dup_prim_id, dup_sec_id) = {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let uid: String = conn
+            .query_row("SELECT id FROM users WHERE email = 'alex@household.test'", [], |r| r.get(0))
+            .unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO connections (id, owner_user_id, connector_kind, display_name, status, config_json, created_at, updated_at)
+             VALUES ('conn-pre-1', '{uid}', 'simplefin', 'Pre 1', 'healthy', '{{}}', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z'),
+                    ('conn-pre-2', '{uid}', 'simplefin', 'Pre 2', 'healthy', '{{}}', '2025-01-02T00:00:00Z', '2025-01-02T00:00:00Z');
+             INSERT INTO accounts (id, connection_id, owner_user_id, visibility, external_id, name, mask, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, provider_name, created_at, updated_at)
+             VALUES ('acct-pre-1', 'conn-pre-1', '{uid}', 'shared', 'ext-pre-1', 'Joint Checking', '3333', 'Ally Bank', 'checking', 'USD', 50000, 0, 0, 0, 'Joint Checking', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z'),
+                    ('acct-pre-2', 'conn-pre-2', '{uid}', 'shared', 'ext-pre-2', 'Joint Checking', '3333', 'Ally Bank', 'checking', 'USD', 50000, 0, 0, 0, 'Joint Checking', '2025-01-02T00:00:00Z', '2025-01-02T00:00:00Z');
+             INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, created_at, updated_at)
+             VALUES ('tx-pre-p1', 'acct-pre-1', 'fp-p1', '2025-01-10', -1500, 'USD', 'BLUE BOTTLE', 'Blue Bottle', '', '2025-01-10T00:00:00Z', '2025-01-10T00:00:00Z'),
+                    ('tx-pre-d1', 'acct-pre-2', 'fp-d1', '2025-01-10', -1500, 'USD', 'BLUE BOTTLE', 'Blue Bottle', 'Preserved note', '2025-01-10T00:00:00Z', '2025-01-10T00:00:00Z'),
+                    ('tx-pre-d2', 'acct-pre-2', 'fp-d2', '2025-01-12', -3200, 'USD', 'UNIQUE SHOP', 'Unique Shop', 'Unique edit', '2025-01-12T00:00:00Z', '2025-01-12T00:00:00Z');"
+        )).unwrap();
+        ("acct-pre-1".to_string(), "acct-pre-2".to_string())
+    };
+    let (st, _, dupes) = send_json(&app, Method::GET, "/api/v1/accounts/duplicates", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK, "{dupes}");
+    assert!(
+        dupes.as_array().unwrap().iter().any(|d| d["primary_account_id"] == dup_prim_id && d["duplicate_account_id"] == dup_sec_id),
+        "existing pre-upgrade duplicates must be detected: {dupes}"
+    );
+    let (st, _, merge_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts/merge-duplicate",
+        Some(&cookie_admin),
+        Some(json!({ "primary_account_id": dup_prim_id, "duplicate_account_id": dup_sec_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{merge_res}");
+    assert_eq!(merge_res["merged"], true);
+    assert_eq!(merge_res["moved_transactions"], 1);
+    assert_eq!(merge_res["deduplicated_transactions"], 1);
+    {
+        let db = state.lock_db().unwrap();
+        let preserved_note: String = db
+            .conn()
+            .query_row("SELECT notes FROM transactions WHERE id = 'tx-pre-p1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(preserved_note, "Preserved note");
+        let moved_acct: String = db
+            .conn()
+            .query_row("SELECT account_id FROM transactions WHERE id = 'tx-pre-d2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(moved_acct, dup_prim_id);
+        let link_action: String = db
+            .conn()
+            .query_row(
+                "SELECT action FROM connection_account_links WHERE connection_id = 'conn-pre-2' AND external_id = 'ext-pre-2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(link_action, "linked");
+    }
 
     server_handle.abort();
 }

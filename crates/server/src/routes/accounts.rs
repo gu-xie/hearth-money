@@ -349,9 +349,9 @@ async fn delete_account(
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let db = state.lock_db()?;
-    let owner: Option<String> = db
-        .conn()
+    let mut db = state.lock_db()?;
+    let tx = db.conn_mut().transaction()?;
+    let owner: Option<String> = tx
         .query_row(
             "SELECT owner_user_id FROM accounts
              WHERE id = ?1 AND (visibility = 'shared' OR owner_user_id = ?2)",
@@ -368,11 +368,24 @@ async fn delete_account(
         ));
     }
 
-    // Remove recurring series tied to this account inside the delete transaction
+    let now = Utc::now().to_rfc3339();
+    // Reset sync cursors on any secondary connections deduplicated into this account
+    // BEFORE ON DELETE CASCADE removes connection_account_links, so those feeds perform
+    // a full lookback/backfill instead of skipping history on their next sync.
+    tx.execute(
+        "UPDATE connections
+         SET cursor_json = NULL, updated_at = ?1
+         WHERE id IN (
+             SELECT connection_id FROM connection_account_links
+             WHERE account_id = ?2 AND action = 'linked'
+         )",
+        rusqlite::params![&now, &id],
+    )?;
+    // Remove recurring series tied to this account inside the same transaction
     // so ON DELETE SET NULL cannot promote private recurring activity to household-visible.
-    db.conn()
-        .execute("DELETE FROM recurring_series WHERE account_id = ?1", [&id])?;
-    db.conn().execute("DELETE FROM accounts WHERE id = ?1", [&id])?;
+    tx.execute("DELETE FROM recurring_series WHERE account_id = ?1", [&id])?;
+    tx.execute("DELETE FROM accounts WHERE id = ?1", [&id])?;
+    tx.commit()?;
     Ok(Json(serde_json::json!({ "deleted": true, "id": id })))
 }
 

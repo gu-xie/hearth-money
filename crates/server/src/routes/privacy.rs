@@ -191,7 +191,7 @@ async fn reset_vault(
              DELETE FROM op_log;
              DELETE FROM network_log;
              DELETE FROM categories;
-             DELETE FROM secrets WHERE key LIKE 'connector.%' OR key LIKE 'plaid.byo.%';
+             DELETE FROM secrets WHERE key LIKE 'connector.%' OR key LIKE 'plaid.byo.%' OR key LIKE 'assets.%';
              INSERT INTO transactions_fts(transactions_fts) VALUES('rebuild');",
         )?;
         if req.clear_ai_keys {
@@ -199,20 +199,12 @@ async fn reset_vault(
         }
         seed_default_categories_if_empty(&tx)?;
         tx.commit()?;
+        // Clear cached Plaid BYO flag while still holding the DB lock so it stays
+        // strictly ordered with any concurrent update_plaid_config transaction.
+        state.set_plaid_byo_configured(false);
         (accts, txs, conns, imports)
     };
 
-    // Also purge matching keys from non-SQL secret stores (e.g. in-memory test stores).
-    for key in state.vault.list_keys()? {
-        if key.starts_with("connector.")
-            || key.starts_with("plaid.byo.")
-            || (req.clear_ai_keys && key.starts_with("ai."))
-        {
-            state.vault.delete(&key)?;
-        }
-    }
-    // Clear cached Plaid BYO flag so CSP and Plaid endpoints immediately reflect the wiped state.
-    state.set_plaid_byo_configured(false);
     if req.clear_ai_keys {
         if let Ok(mut cfg) = state.config.write() {
             cfg.ai = hearth_core::config::AiConfig::default();

@@ -10,6 +10,7 @@ import type {
   Connection,
   ConnectionAccountLinkInfo,
   ConnectionPurgePreview,
+  DuplicateAccountSuggestion,
   SyncSettings,
 } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
@@ -139,6 +140,8 @@ export const AccountsPage: React.FC = () => {
   const [busyConnId, setBusyConnId] = useState<string | null>(null);
   const [connLinks, setConnLinks] = useState<Record<string, ConnectionAccountLinkInfo[]>>({});
   const [expandedLinksConnId, setExpandedLinksConnId] = useState<string | null>(null);
+  const [duplicateSuggestions, setDuplicateSuggestions] = useState<DuplicateAccountSuggestion[]>([]);
+  const [mergingDupId, setMergingDupId] = useState<string | null>(null);
 
   // Remove / Purge Bank Feed modal state
   const [removeConnTarget, setRemoveConnTarget] = useState<Connection | null>(null);
@@ -155,12 +158,14 @@ export const AccountsPage: React.FC = () => {
     const startEpoch = getDomainEpoch("accounts");
     (async () => {
       try {
-        const [accts, conns, settings] = await Promise.all([
+        const [accts, conns, settings, dupes] = await Promise.all([
           api.getAccounts(),
           api.getConnections(),
           api.getSyncSettings().catch(() => null),
+          api.getAccountDuplicates().catch(() => []),
         ]);
         if (!cancelled) {
+          setDuplicateSuggestions(Array.isArray(dupes) ? dupes : []);
           if (getDomainEpoch("accounts") === startEpoch) {
             setCached(CACHE_KEYS.accounts, accts);
             setAccounts(accts);
@@ -601,7 +606,10 @@ export const AccountsPage: React.FC = () => {
     setRemovingConn(true);
     setBusyConnId(removeConnTarget.id);
     try {
-      const res = await api.deleteConnection(removeConnTarget.id, { purge });
+      const res = await api.deleteConnection(removeConnTarget.id, {
+        purge,
+        preview_revision: purge ? purgePreview?.preview_revision : undefined,
+      });
       invalidateCache(["net-worth:", "accounts", "connections", "cash-flow:", "spend-pulse:", "transactions"]);
       const name = removeConnTarget.display_name;
       purgePreviewSeqRef.current += 1;
@@ -617,10 +625,35 @@ export const AccountsPage: React.FC = () => {
         pushToast(`Disconnected ${name} (accounts & history preserved)`);
       }
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Failed to remove connection");
+      const msg = err instanceof Error ? err.message : "Failed to remove connection";
+      pushToast(msg);
+      if (purge && removeConnTarget && /changed|preview|409|conflict/i.test(msg)) {
+        setPurgeAck(false);
+        loadPurgePreviewFor(removeConnTarget);
+      }
     } finally {
       setRemovingConn(false);
       setBusyConnId(null);
+    }
+  };
+
+  const handleMergeDuplicate = async (sug: DuplicateAccountSuggestion) => {
+    if (mergingDupId) return;
+    setMergingDupId(sug.duplicate_account_id);
+    try {
+      const res = await api.mergeDuplicateAccount(
+        sug.primary_account_id,
+        sug.duplicate_account_id,
+      );
+      invalidateCache(["net-worth:", "accounts", "connections", "cash-flow:", "spend-pulse:", "transactions"]);
+      triggerRefresh();
+      pushToast(
+        `Merged ${sug.duplicate_account_name} into ${sug.primary_account_name} (${res.moved_transactions} moved, ${res.deduplicated_transactions} deduplicated)`,
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Could not merge duplicate accounts");
+    } finally {
+      setMergingDupId(null);
     }
   };
 
@@ -1082,6 +1115,66 @@ export const AccountsPage: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {!propertyOnly && duplicateSuggestions.length > 0 && (
+        <div
+          className="surface-card"
+          data-testid="duplicate-accounts-banner"
+          style={{
+            padding: "12px 16px",
+            borderColor: "var(--accent)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <Icon name="wallet" size={14} />
+              <strong style={{ fontSize: 13 }}>
+                {duplicateSuggestions.length} existing duplicate account{duplicateSuggestions.length === 1 ? "" : "s"} detected across bank feeds
+              </strong>
+            </div>
+            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              Merging preserves all user edits &amp; balances and keeps future syncs deduplicated
+            </span>
+          </div>
+          {duplicateSuggestions.map((sug) => (
+            <div
+              key={`${sug.primary_account_id}:${sug.duplicate_account_id}`}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
+                padding: "8px 10px",
+                borderRadius: 8,
+                background: "var(--surface-1)",
+                border: "1px solid var(--border-subtle)",
+                fontSize: 12,
+              }}
+            >
+              <div>
+                <strong>{sug.duplicate_account_name}</strong> → merge into{" "}
+                <strong>{sug.primary_account_name}</strong>
+                <span style={{ color: "var(--text-muted)", marginLeft: 8 }}>
+                  {sug.institution_name}
+                  {sug.mask ? ` ••••${sug.mask}` : ""} · matched by {sug.match_reason}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ fontSize: 12, padding: "4px 10px" }}
+                disabled={mergingDupId === sug.duplicate_account_id}
+                onClick={() => void handleMergeDuplicate(sug)}
+              >
+                {mergingDupId === sug.duplicate_account_id ? "Merging…" : "Merge & Deduplicate"}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {!propertyOnly && <div className="kpi-hero-grid" style={{ marginBottom: 0 }}>
         <div className="kpi-hero-card" style={{ padding: "16px 18px" }}>

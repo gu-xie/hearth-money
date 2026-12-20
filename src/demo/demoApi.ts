@@ -24,10 +24,12 @@ import type {
   DecisionResponse,
   DeleteConnectionResult,
   DraftRuleResponse,
+  DuplicateAccountSuggestion,
   ImportCommitResponse,
   ImportPreviewResponse,
   ImportPreviewRow,
   InsightsAnswer,
+  MergeDuplicateAccountResult,
   MockConnectorMode,
   NetworkLogEntry,
   NetWorthPoint,
@@ -1791,7 +1793,8 @@ export const demoApi = {
   },
 
   async getAccounts(): Promise<Account[]> {
-    const ids = visibleAccountIds();
+    // Include hidden accounts so AccountsPage can list and unhide them (matching Rust GET /accounts).
+    const ids = visibleAccountIds(true);
     return state.accounts.filter((a) => ids.has(a.id));
   },
 
@@ -2426,20 +2429,42 @@ export const demoApi = {
   async getConnectionPurgePreview(id: string): Promise<ConnectionPurgePreview> {
     const conn = state.connections.find((c) => c.id === id);
     if (!conn) throw new Error(`connection '${id}' not found`);
-    const accts = state.accounts.filter((a) => a.connection_id === id);
-    const accounts = accts.map((a) => ({
+    const caller = state.users.find((u) => u.id === state.currentUserId);
+    const allAccts = state.accounts.filter((a) => a.connection_id === id);
+    const hasOtherPrivate = allAccts.some(
+      (a) => a.visibility === "private" && a.owner_user_id !== state.currentUserId,
+    );
+    const hasOtherOwner = allAccts.some((a) => a.owner_user_id !== state.currentUserId);
+    const purge_blocked_reason = hasOtherPrivate
+      ? "This connection includes another household member's private accounts. Disconnect without purging instead."
+      : caller?.role !== "admin" && hasOtherOwner
+        ? "This connection includes accounts owned by another household member. Disconnect without purging instead."
+        : null;
+    const visibleAccts = allAccts.filter(
+      (a) => a.visibility === "shared" || a.owner_user_id === state.currentUserId,
+    );
+    const accounts = visibleAccts.map((a) => ({
       id: a.id,
       name: a.name,
       transaction_count: state.transactions.filter((t) => t.account_id === a.id).length,
     }));
     const transaction_count = accounts.reduce((sum, a) => sum + a.transaction_count, 0);
+    const revisionParts = [...allAccts]
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map(
+        (a) =>
+          `${a.id}:${a.owner_user_id}:${a.visibility}:${state.transactions.filter((t) => t.account_id === a.id).length}`,
+      )
+      .join("|");
     return {
       connection_id: conn.id,
       display_name: conn.display_name,
+      preview_revision: `demo-rev-${conn.id}-${revisionParts}`,
       account_count: accounts.length,
       transaction_count,
       balance_count: accounts.length,
       linked_joint_account_count: 0,
+      purge_blocked_reason,
       accounts,
     };
   },
@@ -2455,17 +2480,33 @@ export const demoApi = {
     return { separated: true, connection_id: id, external_id };
   },
 
-  async deleteConnection(id: string, opts?: { purge?: boolean }): Promise<DeleteConnectionResult> {
+  async deleteConnection(
+    id: string,
+    opts?: { purge?: boolean; preview_revision?: string },
+  ): Promise<DeleteConnectionResult> {
     let purged_accounts = 0;
     let purged_transactions = 0;
     let purged_balances = 0;
     if (opts?.purge) {
+      const preview = await this.getConnectionPurgePreview(id);
+      if (preview.purge_blocked_reason) {
+        throw new Error(preview.purge_blocked_reason);
+      }
+      if (!opts.preview_revision) {
+        throw new Error("preview_revision is required when purge=true; fetch /purge-preview first");
+      }
+      if (opts.preview_revision !== preview.preview_revision) {
+        throw new Error(
+          "Connection accounts changed since the purge preview was generated. Refresh the preview before confirming.",
+        );
+      }
       const acctIds = new Set(state.accounts.filter((a) => a.connection_id === id).map((a) => a.id));
       purged_accounts = acctIds.size;
       purged_balances = acctIds.size;
       const beforeTx = state.transactions.length;
       state.transactions = state.transactions.filter((t) => !acctIds.has(t.account_id));
       purged_transactions = beforeTx - state.transactions.length;
+      state.recurring = state.recurring.filter((r) => !r.account_id || !acctIds.has(r.account_id));
       state.accounts = state.accounts.filter((a) => !acctIds.has(a.id));
     } else {
       state.accounts = state.accounts.map((a) =>
@@ -2480,6 +2521,42 @@ export const demoApi = {
       purged_accounts,
       purged_transactions,
       purged_balances,
+    };
+  },
+
+  async getAccountDuplicates(): Promise<DuplicateAccountSuggestion[]> {
+    return [];
+  },
+
+  async mergeDuplicateAccount(
+    primary_account_id: string,
+    duplicate_account_id: string,
+  ): Promise<MergeDuplicateAccountResult> {
+    const primary = state.accounts.find((a) => a.id === primary_account_id);
+    const dup = state.accounts.find((a) => a.id === duplicate_account_id);
+    if (!primary || !dup || primary.id === dup.id) {
+      throw new Error("Invalid accounts for duplicate merge");
+    }
+    let moved_transactions = 0;
+    state.transactions = state.transactions.map((t) => {
+      if (t.account_id === dup.id) {
+        moved_transactions += 1;
+        return { ...t, account_id: primary.id };
+      }
+      return t;
+    });
+    state.recurring = state.recurring.map((r) =>
+      r.account_id === dup.id ? { ...r, account_id: primary.id } : r,
+    );
+    state.accounts = state.accounts.filter((a) => a.id !== dup.id);
+    return {
+      merged: true,
+      primary_account_id: primary.id,
+      removed_account_id: dup.id,
+      moved_transactions,
+      deduplicated_transactions: 0,
+      moved_balances: 0,
+      linked_connection_id: dup.connection_id,
     };
   },
 
@@ -2952,11 +3029,17 @@ export const demoApi = {
   },
 
   async getRecurring(): Promise<RecurringSeries[]> {
-    return [...state.recurring].sort((a, b) => a.next_expected_date.localeCompare(b.next_expected_date));
+    const visibleActiveIds = visibleAccountIds(false);
+    return state.recurring
+      .filter((r) => !r.account_id || visibleActiveIds.has(r.account_id))
+      .sort((a, b) => a.next_expected_date.localeCompare(b.next_expected_date));
   },
 
   async detectRecurring(): Promise<RecurringSeries[]> {
-    return [...state.recurring].sort((a, b) => a.next_expected_date.localeCompare(b.next_expected_date));
+    const visibleActiveIds = visibleAccountIds(false);
+    return state.recurring
+      .filter((r) => !r.account_id || visibleActiveIds.has(r.account_id))
+      .sort((a, b) => a.next_expected_date.localeCompare(b.next_expected_date));
   },
 
   async getSavedReports(): Promise<SavedReport[]> {

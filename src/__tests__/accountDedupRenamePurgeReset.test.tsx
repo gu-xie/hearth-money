@@ -125,6 +125,7 @@ describe("Account rename, joint-account dedup links, connection purge, and Reset
     vi.spyOn(api, "getConnectionPurgePreview").mockResolvedValue({
       connection_id: "conn-sfin-1",
       display_name: "Sam SimpleFIN",
+      preview_revision: "rev-sfin-1",
       account_count: 2,
       transaction_count: 145,
       balance_count: 30,
@@ -157,7 +158,12 @@ describe("Account rename, joint-account dedup links, connection purge, and Reset
     expect(confirmBtn).toBeEnabled();
     fireEvent.click(confirmBtn);
 
-    await waitFor(() => expect(deleteSpy).toHaveBeenCalledWith("conn-sfin-1", { purge: true }));
+    await waitFor(() =>
+      expect(deleteSpy).toHaveBeenCalledWith("conn-sfin-1", {
+        purge: true,
+        preview_revision: "rev-sfin-1",
+      }),
+    );
   });
 
   it("ResetVaultCard requires both acknowledgements and exact RESET VAULT phrase before resetting", async () => {
@@ -250,6 +256,7 @@ describe("Account rename, joint-account dedup links, connection purge, and Reset
     resolveA({
       connection_id: "conn-a",
       display_name: "Feed A",
+      preview_revision: "rev-a",
       account_count: 9,
       transaction_count: 999,
       balance_count: 99,
@@ -264,6 +271,7 @@ describe("Account rename, joint-account dedup links, connection purge, and Reset
     resolveB({
       connection_id: "conn-b",
       display_name: "Feed B",
+      preview_revision: "rev-b",
       account_count: 1,
       transaction_count: 42,
       balance_count: 5,
@@ -271,5 +279,52 @@ describe("Account rename, joint-account dedup links, connection purge, and Reset
       accounts: [],
     });
     await waitFor(() => expect(screen.getByText(/42/)).toBeInTheDocument());
+  });
+
+  it("Astra M8 + M15: demo keeps hidden accounts discoverable while filtering recurring, and AccountsPage merges duplicate suggestions", async () => {
+    const { demoApi } = await import("../demo/demoApi");
+    const acctsBefore = await demoApi.getAccounts();
+    const firstAcct = acctsBefore[0];
+    await demoApi.updateAccount(firstAcct.id, { is_hidden: true });
+    const acctsAfterHide = await demoApi.getAccounts();
+    expect(acctsAfterHide.some((a) => a.id === firstAcct.id && a.is_hidden)).toBe(true);
+    const recurringAfterHide = await demoApi.getRecurring();
+    expect(recurringAfterHide.every((r) => r.account_id !== firstAcct.id)).toBe(true);
+    await demoApi.updateAccount(firstAcct.id, { is_hidden: false });
+
+    vi.spyOn(api, "getAccounts").mockResolvedValue([sampleAccount]);
+    vi.spyOn(api, "getConnections").mockResolvedValue([sampleConn]);
+    vi.spyOn(api, "getSyncSettings").mockResolvedValue({ enabled: true, interval_minutes: 360, lookback_days: 90 });
+    vi.spyOn(api, "getConnectionLinks").mockResolvedValue([]);
+    vi.spyOn(api, "getAccountDuplicates").mockResolvedValue([
+      {
+        primary_account_id: "acct-1",
+        primary_account_name: "Joint Checking",
+        primary_connection_id: "conn-a",
+        duplicate_account_id: "acct-dup-2",
+        duplicate_account_name: "Joint Checking (Dup)",
+        duplicate_connection_id: "conn-sfin-1",
+        institution_name: "Chase",
+        account_type: "checking",
+        mask: "4321",
+        match_reason: "mask+name",
+        overlapping_transactions: 3,
+      },
+    ]);
+    const mergeSpy = vi.spyOn(api, "mergeDuplicateAccount").mockResolvedValue({
+      merged: true,
+      primary_account_id: "acct-1",
+      removed_account_id: "acct-dup-2",
+      moved_transactions: 2,
+      deduplicated_transactions: 3,
+      moved_balances: 1,
+      linked_connection_id: "conn-sfin-1",
+    });
+
+    render(<AppProvider><AccountsPage /></AppProvider>);
+    const banner = await screen.findByTestId("duplicate-accounts-banner");
+    expect(banner).toHaveTextContent(/Joint Checking \(Dup\)/);
+    fireEvent.click(screen.getByRole("button", { name: /Merge & Deduplicate/i }));
+    await waitFor(() => expect(mergeSpy).toHaveBeenCalledWith("acct-1", "acct-dup-2"));
   });
 });

@@ -637,12 +637,37 @@ export interface ConnectionAccountLinkInfo {
 export interface ConnectionPurgePreview {
   connection_id: string;
   display_name: string;
+  preview_revision: string;
   account_count: number;
   transaction_count: number;
   balance_count: number;
   linked_joint_account_count: number;
   purge_blocked_reason?: string | null;
   accounts: { id: string; name: string; transaction_count: number }[];
+}
+
+export interface DuplicateAccountSuggestion {
+  primary_account_id: string;
+  primary_account_name: string;
+  primary_connection_id: string;
+  duplicate_account_id: string;
+  duplicate_account_name: string;
+  duplicate_connection_id: string;
+  institution_name: string;
+  account_type: string;
+  mask: string | null;
+  match_reason: string;
+  overlapping_transactions: number;
+}
+
+export interface MergeDuplicateAccountResult {
+  merged: boolean;
+  primary_account_id: string;
+  removed_account_id: string;
+  moved_transactions: number;
+  deduplicated_transactions: number;
+  moved_balances: number;
+  linked_connection_id: string | null;
 }
 
 export interface DeleteConnectionResult {

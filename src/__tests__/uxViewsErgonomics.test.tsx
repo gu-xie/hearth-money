@@ -355,6 +355,11 @@ describe("Issue #25 UX Polish: Triage, Spend Pulse, Rules, Recurring, Reports, I
 
     render(<App initialRoute="settings" />);
     await screen.findByTestId("external-cloud-policy-card");
+    // Wait for initial /api/v1/ai/status load to hydrate the form before interacting
+    // so an async initial response cannot overwrite the user's preset click.
+    await waitFor(() => {
+      expect(screen.getByDisplayValue("http://127.0.0.1:11434/v1")).toBeInTheDocument();
+    });
 
     // Picking Jev prefills the official TypeSafe System One endpoint and updates live privacy scope
     fireEvent.click(screen.getByRole("button", { name: "Jev" }));

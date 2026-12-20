@@ -32,6 +32,7 @@ import type {
   DecisionResponse,
   DeleteConnectionResult,
   DraftRuleResponse,
+  DuplicateAccountSuggestion,
   HouseholdInvite,
   HouseholdInvitesResponse,
   ImportCommitResponse,
@@ -39,6 +40,7 @@ import type {
   InsightsAnswer,
   ManagedPlaidExchangeResponse,
   ManagedPlaidStatus,
+  MergeDuplicateAccountResult,
   MockConnectorMode,
   NetworkLogEntry,
   NetWorthPoint,
@@ -525,14 +527,40 @@ export const api = {
       () => demoApi.separateConnectionLink(id, external_id),
     ),
 
-  deleteConnection: (id: string, opts?: { purge?: boolean }): Promise<DeleteConnectionResult> =>
+  deleteConnection: (
+    id: string,
+    opts?: { purge?: boolean; preview_revision?: string },
+  ): Promise<DeleteConnectionResult> =>
+    withFallback(
+      () => {
+        const params = new URLSearchParams();
+        if (opts?.purge) params.set("purge", "true");
+        if (opts?.preview_revision) params.set("preview_revision", opts.preview_revision);
+        const qs = params.toString();
+        return fetchJson<DeleteConnectionResult>(`/connections/${id}${qs ? `?${qs}` : ""}`, {
+          method: "DELETE",
+        });
+      },
+      () => demoApi.deleteConnection(id, opts),
+    ),
+
+  getAccountDuplicates: (): Promise<DuplicateAccountSuggestion[]> =>
+    withFallback(
+      () => fetchJson<DuplicateAccountSuggestion[]>("/accounts/duplicates"),
+      () => demoApi.getAccountDuplicates(),
+    ),
+
+  mergeDuplicateAccount: (
+    primary_account_id: string,
+    duplicate_account_id: string,
+  ): Promise<MergeDuplicateAccountResult> =>
     withFallback(
       () =>
-        fetchJson<DeleteConnectionResult>(
-          `/connections/${id}${opts?.purge ? "?purge=true" : ""}`,
-          { method: "DELETE" },
-        ),
-      () => demoApi.deleteConnection(id, opts),
+        fetchJson<MergeDuplicateAccountResult>("/accounts/merge-duplicate", {
+          method: "POST",
+          body: JSON.stringify({ primary_account_id, duplicate_account_id }),
+        }),
+      () => demoApi.mergeDuplicateAccount(primary_account_id, duplicate_account_id),
     ),
 
   getSyncSettings: (): Promise<SyncSettings> =>

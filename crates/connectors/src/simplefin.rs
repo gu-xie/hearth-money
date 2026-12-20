@@ -642,13 +642,37 @@ pub fn infer_account_type(name: &str, institution: &str, balance_cents: i64) -> 
 }
 
 fn extract_mask_from_name(name: &str) -> Option<String> {
-    // Extract trailing 4 digits if present (e.g. "Chase Checking (...4821)")
-    let digits: String = name.chars().rev().take_while(|c| c.is_ascii_digit() || *c == ')').filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() == 4 {
-        Some(digits.chars().rev().collect())
-    } else {
-        None
+    // Extract trailing 4 digits when they look like a genuine account mask
+    // (e.g. "Chase Checking (...4821)"). Do NOT treat unmarked 4-digit years
+    // like "Target Retirement 2050" or "Target Retirement (2050)" as masks.
+    let trimmed = name.trim_end();
+    let without_paren = trimmed.strip_suffix(')').unwrap_or(trimmed).trim_end();
+    let bytes = without_paren.as_bytes();
+    if bytes.len() < 4 || !bytes[bytes.len() - 4..].iter().all(|b| b.is_ascii_digit()) {
+        return None;
     }
+    let start = bytes.len() - 4;
+    if start > 0 && bytes[start - 1].is_ascii_digit() {
+        return None;
+    }
+    let candidate = &without_paren[start..];
+    let looks_like_year = (1900..=2099).contains(&candidate.parse::<u16>().unwrap_or(0));
+    if looks_like_year {
+        let prefix = without_paren[..start].trim_end();
+        let prefix_lower = prefix.to_ascii_lowercase();
+        let has_explicit_mask_marker = prefix.ends_with("...")
+            || prefix.ends_with("..")
+            || prefix.ends_with('*')
+            || prefix.ends_with('•')
+            || prefix.ends_with('#')
+            || prefix.ends_with('x')
+            || prefix.ends_with('X')
+            || prefix_lower.ends_with("ending in");
+        if !has_explicit_mask_marker {
+            return None;
+        }
+    }
+    Some(candidate.to_string())
 }
 
 #[cfg(test)]
@@ -953,5 +977,19 @@ mod tests {
             l.privacy_scope == hearth_core::types::PrivacyScope::Blocked
                 && l.host == "evil.example.com"
         }));
+    }
+
+    #[test]
+    fn extract_mask_ignores_unmarked_year_suffixes() {
+        assert_eq!(extract_mask_from_name("Target Retirement 2050"), None);
+        assert_eq!(extract_mask_from_name("Target Retirement (2050)"), None);
+        assert_eq!(
+            extract_mask_from_name("Chase Checking (...2050)").as_deref(),
+            Some("2050")
+        );
+        assert_eq!(
+            extract_mask_from_name("Chase Sapphire Reserve (...9012)").as_deref(),
+            Some("9012")
+        );
     }
 }
