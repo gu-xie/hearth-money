@@ -3658,4 +3658,117 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     expect(febChecking.bulk_ready).toBe(true);
     expect(accountBulkStatus(febChecking, demoOpts).ready).toBe(true);
   });
+
+  it("Astra R17: resuming a draft after a separate opposite-sign import invalidates the conflicted card's bulk confirmation while preserving unrelated accounts", async () => {
+    demoApi.reset();
+    // Seed an existing manual credit card so both batches target the same card destination.
+    const seedInput = {
+      ...baseInput(),
+      files: [{
+        name: "seed.csv",
+        content: "Date,Account,Balance\n2023-12-31,Travel Card,0",
+      }],
+      mappings: {
+        "Travel Card": { target: "new", account_type: "credit" as const },
+      },
+      remember: true,
+    };
+    const seedPreview = await demoApi.previewMonarch(seedInput);
+    await demoApi.commitMonarch(seedInput, seedPreview.revision);
+
+    // Wire api.* to demoApi + in-memory saved draft store
+    let savedDraft: {
+      draft: DraftStamp;
+      input: MonarchInput;
+      progress: ImportProgress;
+    } | null = null;
+    vi.spyOn(api, "getMonarchOptions").mockImplementation(async () => ({
+      ...(await demoApi.getMonarchOptions()),
+      saved_imports: true,
+    }));
+    vi.spyOn(api, "previewMonarch").mockImplementation(async (inp) => demoApi.previewMonarch(inp));
+    vi.spyOn(api, "getSyncSettings").mockResolvedValue(null as never);
+    vi.spyOn(api, "getAiStatus").mockResolvedValue(null as never);
+    vi.spyOn(api, "getConnections").mockResolvedValue([]);
+    vi.spyOn(api, "saveMonarchDraft").mockImplementation(async (inp, progress, prior) => {
+      const version = (prior?.version ?? 0) + 1;
+      const stamp: DraftStamp = { id: prior?.id ?? "draft-r17", version, source_token: `tok-r17-${version}` };
+      const files = inp.files.length ? inp.files : (savedDraft?.input.files ?? []);
+      savedDraft = { draft: stamp, input: { ...inp, files }, progress };
+      return stamp;
+    });
+
+    const febFiles = [{
+      name: "feb.csv",
+      content: [
+        "Date,Account,Balance",
+        "2024-02-29,Travel Card,250",
+        "2024-02-29,Regular Checking,1200",
+      ].join("\n"),
+    }];
+
+    // 1. Open February batch, bulk-confirm both Travel Card (+250) and Regular Checking, advance to Review, save draft.
+    const { result: first, unmount: unmountFirst } = renderHook(
+      () => useMonarch({ sample: false, initialFiles: null, onSaving: vi.fn(), onSelection: vi.fn() }),
+      { wrapper: AppProvider },
+    );
+    await waitFor(() => expect(first.current.options.saved_imports).toBe(true));
+    act(() => { first.current.changeFiles(febFiles); });
+    await waitFor(() => expect(first.current.preview?.accounts.length).toBe(2));
+    await waitFor(() => expect(first.current.checking).toBe(false));
+    const card1 = first.current.preview!.accounts.find((a) => a.name === "Travel Card")!;
+    const checking1 = first.current.preview!.accounts.find((a) => a.name === "Regular Checking")!;
+    expect(card1.bulk_ready).toBe(true);
+    expect(checking1.bulk_ready).toBe(true);
+
+    act(() => { first.current.confirmAccounts([card1, checking1]); });
+    act(() => { first.current.setStep("review"); });
+    await waitFor(() => expect(first.current.step).toBe("review"));
+    await waitFor(() => expect(first.current.accountsReviewed).toBe(true));
+    await act(async () => { await first.current.draft.save(); });
+    expect(savedDraft).not.toBeNull();
+    unmountFirst();
+
+    // 2. Separately commit January -500 against the same Travel Card.
+    const janInput = {
+      ...baseInput(),
+      files: [{ name: "jan.csv", content: "Date,Account,Balance\n2024-01-31,Travel Card,-500" }],
+      remember: true,
+    };
+    const janPreview = await demoApi.previewMonarch(janInput);
+    await demoApi.commitMonarch(janInput, janPreview.revision);
+
+    // 3. Resume the saved February draft: Travel Card now has bulk_ready: false and must require
+    // individual reconfirmation, while Regular Checking keeps its confirmation.
+    const freshOpts = { ...(await demoApi.getMonarchOptions()), saved_imports: true };
+    const { result: resumed, unmount: unmountResumed } = renderHook(
+      () => useMonarch({ sample: false, initialFiles: null, onSaving: vi.fn(), onSelection: vi.fn() }),
+      { wrapper: AppProvider },
+    );
+    await waitFor(() => expect(resumed.current.options.saved_imports).toBe(true));
+    act(() => {
+      resumed.current.openDraft(
+        {
+          draft: savedDraft!.draft,
+          completed: false,
+          input: savedDraft!.input,
+          progress: savedDraft!.progress,
+        },
+        freshOpts,
+      );
+    });
+    await waitFor(() => expect(resumed.current.preview?.accounts.length).toBe(2));
+    await waitFor(() => expect(resumed.current.checking).toBe(false));
+
+    const card2 = resumed.current.preview!.accounts.find((a) => a.name === "Travel Card")!;
+    const checking2 = resumed.current.preview!.accounts.find((a) => a.name === "Regular Checking")!;
+    expect(card2.bulk_ready).toBe(false);
+    expect(checking2.bulk_ready).toBe(true);
+    expect(resumed.current.isReviewed(card2)).toBe(false);
+    expect(resumed.current.isReviewed(checking2)).toBe(true);
+    expect(resumed.current.accountsReviewed).toBe(false);
+    expect(resumed.current.ready).toBe(false);
+    await waitFor(() => expect(resumed.current.step).toBe("accounts"));
+    unmountResumed();
+  });
 });

@@ -285,5 +285,8 @@ export function reviewKey(
       base.push("root:" + normalizeAccountKey(root));
     }
   }
+  if (a.bulk_ready === false) {
+    base.push("bulk:false");
+  }
   return JSON.stringify(base);
 }
