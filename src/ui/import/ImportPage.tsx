@@ -61,7 +61,7 @@ const ImportWorkspace: React.FC = () => {
       </div>
       {switchTo && hasDraft && (
         <div className="migration-note warning migration-between" role="alert">
-          <span>Switching formats clears the selected files and your unsaved import choices.</span>
+          <span>Switching formats clears unsaved choices. Saved drafts stay in your vault.</span>
           <div className="migration-inline">
             <button className="btn btn-sm" onClick={() => setSwitchTo(null)}>Keep importing</button>
             <button className="btn btn-sm" disabled={saving} onClick={() => switchFormat(switchTo)}>Discard and switch</button>

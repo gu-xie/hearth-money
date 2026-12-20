@@ -147,6 +147,7 @@ async fn preview_import(
                 monarch: Some(monarch::CommitRequest {
                     input,
                     revision: plan.revision,
+                    draft: None,
                 }),
             }));
         }
@@ -452,7 +453,7 @@ async fn commit_monarch_sample(
     let receipt = monarch::save(
         &state,
         &user.id,
-        &monarch::CommitRequest { input, revision },
+        &monarch::CommitRequest { input, revision, draft: None },
     )?;
     Ok(Json(legacy_summary(receipt)))
 }

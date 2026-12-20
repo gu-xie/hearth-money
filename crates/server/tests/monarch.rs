@@ -1866,3 +1866,6 @@ async fn only_explicit_last_four_survive_a_manual_import_for_later_bank_matching
     assert_eq!(result["id"], "acct-checking");
     assert_eq!(result["signals"], json!(["mask", "type"]));
 }
+
+#[path = "monarch/history.rs"]
+mod history;

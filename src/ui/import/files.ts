@@ -21,7 +21,12 @@ export function looksLikeMonarch(content: string) {
   if (headers.includes("original statement") || headers.includes("original description")) return true;
   const hasAccount = headers.includes("account") || headers.includes("account name");
   if (headers.includes("merchant") || headers.includes("merchant name")) return hasAccount && headers.includes("amount");
-  const balanceColumns = ["date", "account", "account name", "account id", "currency", "institution", "amount", "balance", "account balance"];
+  const balanceColumns = [
+    "date", "account", "account name", "account id", "currency", "amount", "balance", "account balance",
+    "institution", "institution name", "financial institution", "account type", "account subtype", "account sub-type",
+    "account sub type", "account mask", "last four", "last 4", "account status", "account state", "is closed", "closed",
+    "account closed", "is account closed", "closed on", "closed date", "date closed", "closure date", "account closed date",
+  ];
   return headers.every((h) => balanceColumns.includes(h)) && headers.some((h) => ["amount", "balance", "account balance"].includes(h));
 }
 

@@ -6,11 +6,13 @@ import { Icon } from "../shared/Icon";
 import { fileAccountHint } from "./accountReview";
 import { AccountStep } from "./AccountStep";
 import { CategoryStep } from "./MappingSteps";
+import { TransactionStep } from "./TransactionStep";
+import { DraftBar, SavedImports } from "./SavedImports";
 import { ReviewStep, SuccessStep } from "./ReviewStep";
 import { useMonarch, type Step, type Wizard, type WizardProps } from "./useMonarch";
 
 const steps = [
-  ["files", "Files"], ["accounts", "Accounts"], ["categories", "Categories"], ["review", "Review"],
+  ["files", "Files"], ["accounts", "Accounts"], ["categories", "Categories"], ["transactions", "Transactions"], ["review", "Review"],
 ] as const;
 
 export const MonarchWizard: React.FC<WizardProps> = (props) => {
@@ -19,8 +21,12 @@ export const MonarchWizard: React.FC<WizardProps> = (props) => {
   const [connect, setConnect] = useState(false);
   const section = useRef<HTMLDivElement>(null);
   const lastStep = useRef<Step>("files");
-  const activeSteps = w.preview && w.step !== "categories" && !w.preview.rows.some((row) => row.status !== "excluded") && !w.preview.blockers.length
-    ? steps.filter(([id]) => id !== "categories") : steps;
+  const activeSteps = steps.filter(([id]) => {
+    if (!w.preview || w.preview.blockers.length) return true;
+    if (id === "transactions") return w.preview.rows.length > 0;
+    if (id === "categories") return w.step === "categories" || w.preview.rows.some((row) => row.status !== "excluded" || row.reason === "omitted");
+    return true;
+  });
   const position = activeSteps.findIndex(([id]) => id === w.step);
   const needsAssignment = w.preview?.files.some((f) => !f.count || f.needs_account);
   const linked = Boolean(w.input.attach);
@@ -42,15 +48,19 @@ export const MonarchWizard: React.FC<WizardProps> = (props) => {
       {w.step !== "done" && !linked && (
         <nav aria-label="Monarch import steps" className="migration-steps" style={{ "--step-count": activeSteps.length } as React.CSSProperties}>
           {activeSteps.map(([id, label], index) => (
-            <button type="button" key={id} aria-current={position === index ? "step" : undefined}
-              disabled={w.saving || (index > 0 && (!w.preview || needsAssignment ||
+            <button type="button" key={id} aria-label={label} aria-current={position === index ? "step" : undefined}
+              disabled={w.saving || (id === "review" && !!w.preview?.summary.needs_review) || (index > 0 && (!w.preview || needsAssignment ||
                 (index > 1 && (!w.accountsReviewed || w.preview.blockers.length > 0)) || ((w.checking || w.stale) && position < index)))}
               onClick={() => w.setStep(id)}>
-              <span>{index < position ? <Icon name="check" size={14} /> : index + 1}</span>{label}
+              <span>{index < position ? <Icon name="check" size={14} /> : index + 1}</span><b style={{ fontWeight: 550 }}>{label}</b>
             </button>
           ))}
         </nav>
       )}
+      {w.step !== "done" && !linked && <DraftBar w={w} />}
+      {w.notice && <div className="migration-note migration-between" role="status">
+        <span>{w.notice}</span><button className="btn btn-ghost btn-icon" aria-label="Dismiss import notice" onClick={() => w.setNotice("")}><Icon name="x" /></button>
+      </div>}
       {w.optionsError && (
         <div className="migration-note danger migration-between" role="alert">
           <span>{w.optionsError}</span>
@@ -82,6 +92,7 @@ export const MonarchWizard: React.FC<WizardProps> = (props) => {
       {w.step === "files" && !linked && <FileStep w={w} connect={() => setConnect(true)} />}
       {w.step === "accounts" && w.preview && <AccountStep w={w} plan={w.preview} connect={() => setConnect(true)} />}
       {w.step === "categories" && w.preview && <CategoryStep w={w} plan={w.preview} />}
+      {w.step === "transactions" && w.preview && <TransactionStep w={w} plan={w.preview} />}
       {w.step === "review" && w.preview && <ReviewStep w={w} plan={w.preview} />}
       {w.step === "done" && w.receipt && <SuccessStep w={w} receipt={w.receipt} connect={() => setConnect(true)} />}
       <ConnectAccountModal open={connect} onClose={() => setConnect(false)}
@@ -119,6 +130,7 @@ function FileStep({ w, connect }: { w: Wizard; connect: () => void }) {
 
   return (
     <>
+      {!hasFiles && w.options.saved_imports && <SavedImports w={w} />}
       <section className={"migration-panel migration-welcome" + (hasFiles ? " migration-adding" : "")}>
         <div className="migration-guide">
           <h2 tabIndex={-1}>Move from Monarch</h2>
@@ -176,7 +188,7 @@ function FileStep({ w, connect }: { w: Wizard; connect: () => void }) {
           </button>
           <div className="migration-muted migration-icon-line">
             <Icon name="shield" size={15} />
-            <span>Your vault checks for overlaps. Nothing is saved until you confirm the preview.</span>
+            <span>Your vault checks for overlaps. Only the final confirmation changes your ledger.</span>
           </div>
           <details className="migration-paste">
             <summary>Paste CSV instead</summary>
@@ -193,7 +205,7 @@ function FileStep({ w, connect }: { w: Wizard; connect: () => void }) {
         <div className="migration-panel">
           <div className="migration-between">
             <h2 tabIndex={-1}>Selected files</h2>
-            <button className="btn btn-ghost btn-sm" onClick={w.reset}>Clear all</button>
+            <button className="btn btn-ghost btn-sm" disabled={w.draft.pending} onClick={w.reset}>{w.draft.stamp ? "Close draft" : "Clear all"}</button>
           </div>
           {files.map((file, i) => {
             const info = plan?.files[i];

@@ -1,4 +1,7 @@
-import type { AccountCandidate, MonarchInput, MonarchOptions, MonarchPreview, MonarchReceipt } from "./monarch";
+import type {
+  AccountCandidate, DraftStamp, ImportHistoryItem, ImportProgress, MonarchInput, MonarchOptions, MonarchPreview,
+  MonarchReceipt, PurgePreview, ReviewAnswer, ReviewQuestion, SavedImport,
+} from "./monarch";
 import type { AssetAccess, AssetAccessChange, AssetDetails, AssetEstimate, AssetIndex, AssetProvider, AssetSave } from "./assets";
 import { demoApi } from "../demo/demoApi";
 import { clearDataCache } from "../state/dataCache";
@@ -171,6 +174,17 @@ async function withFallback<T>(
   if (forceDemoMode) return fallback();
   return remote();
 }
+
+// Only a vault advertising these capabilities may receive draft files or
+// Decision questions. Never send an offline demo session to a real vault.
+function importRequest<T>(route: string, data?: unknown, signal?: AbortSignal): Promise<T> {
+  if (forceDemoMode) return Promise.reject(new Error("This feature requires a connected vault."));
+  return fetchJson<T>("/import/monarch/" + route, data === undefined
+    ? { signal, cache: "no-store" }
+    : { method: "POST", body: JSON.stringify(data), signal });
+}
+
+const historyPath = (id: string) => "history/" + encodeURIComponent(id);
 
 export const api = {
   getAuthStatus: (): Promise<AuthStatus> =>
@@ -738,15 +752,36 @@ export const api = {
       () => demoApi.suggestBank(id),
     ),
 
-  previewMonarch: (input: MonarchInput, signal?: AbortSignal): Promise<MonarchPreview> =>
+  previewMonarch: (input: MonarchInput, signal?: AbortSignal, savedSource?: string): Promise<MonarchPreview> =>
     withFallback(
-      () => fetchJson<MonarchPreview>("/import/monarch/preview", { method: "POST", body: JSON.stringify(input), signal }),
+      () => fetchJson<MonarchPreview>("/import/monarch/preview", {
+        method: "POST", signal, body: JSON.stringify(savedSource ? { ...input, files: [], saved_source: savedSource } : input),
+      }),
       () => demoApi.previewMonarch(input),
     ),
 
-  commitMonarch: (input: MonarchInput, revision: string): Promise<MonarchReceipt> =>
+  getMonarchHistory: () => importRequest<ImportHistoryItem[]>("history"),
+
+  saveMonarchDraft: (input: MonarchInput, progress: ImportProgress, draft?: DraftStamp) =>
+    importRequest<DraftStamp>("history", { input, progress, draft }),
+
+  openMonarchDraft: (id: string) => importRequest<SavedImport>(historyPath(id)),
+
+  forgetMonarchDraft: ({ id, version }: DraftStamp) =>
+    importRequest<{ removed: true }>(historyPath(id) + "/forget", { version }),
+
+  previewMonarchPurge: ({ id, version }: DraftStamp) =>
+    importRequest<PurgePreview>(historyPath(id) + "/purge", { version }),
+
+  purgeMonarch: ({ id, version }: DraftStamp, revision: string, keep_files: boolean) =>
+    importRequest<{ purged: true; redo: boolean }>(historyPath(id) + "/purge", { version, revision, keep_files }),
+
+  reviewMonarch: (consent: string, questions: ReviewQuestion[], signal: AbortSignal) =>
+    importRequest<(ReviewAnswer | null)[]>("decisions", { consent, questions }, signal),
+
+  commitMonarch: (input: MonarchInput, revision: string, draft?: DraftStamp): Promise<MonarchReceipt> =>
     withFallback(
-      () => fetchJson<MonarchReceipt>("/import/monarch/commit", { method: "POST", body: JSON.stringify({ input, revision }) }),
+      () => fetchJson<MonarchReceipt>("/import/monarch/commit", { method: "POST", body: JSON.stringify({ input, revision, draft }) }),
       () => demoApi.commitMonarch(input, revision),
     ),
 

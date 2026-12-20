@@ -3,7 +3,10 @@
 mod accounts;
 mod apply;
 mod categories;
+mod decisions;
+mod drafts;
 mod matching;
+mod rollback;
 mod suggestions;
 
 use crate::auth::AuthUser;
@@ -34,6 +37,8 @@ use std::io::Write as _;
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()
+        .merge(drafts::router())
+        .route("/import/monarch/decisions", post(decisions::review))
         .route("/import/monarch", get(options))
         .route(
             "/import/monarch/suggestions/{id}",
@@ -87,6 +92,8 @@ enum Resolution {
 struct Decision {
     action: Resolution,
     match_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    match_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -99,6 +106,8 @@ struct Attach {
 #[serde(default)]
 pub(super) struct MigrationInput {
     pub files: Vec<SourceFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saved_source: Option<String>,
     mappings: BTreeMap<String, Mapping>,
     category_mode: CategoryMode,
     category_mappings: BTreeMap<String, String>,
@@ -114,6 +123,8 @@ pub(super) struct MigrationInput {
 pub(super) struct CommitRequest {
     pub input: MigrationInput,
     pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<drafts::Stamp>,
 }
 
 #[derive(Debug, Serialize)]
@@ -155,6 +166,7 @@ pub(super) struct Summary {
 #[derive(Debug, Serialize)]
 struct AccountPlan {
     name: String,
+    metadata: accounts::Metadata,
     source_mask: Option<String>,
     target: Option<String>,
     reason: &'static str,
@@ -200,6 +212,8 @@ pub(super) struct Row {
     pub reason: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     matched: Option<MatchedRow>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    bulk_eligible: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     nearby: Vec<MatchedRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -209,6 +223,8 @@ pub(super) struct Row {
 #[derive(Debug, Serialize)]
 struct MatchedRow {
     id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
     date: String,
     merchant: String,
     amount_cents: i64,
@@ -252,6 +268,9 @@ struct Options {
     categories: Vec<Category>,
     manual_ids: Vec<String>,
     link_suggestions: bool,
+    saved_imports: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decision_review: Option<decisions::Disclosure>,
 }
 
 fn load_options(conn: &Connection, user_id: &str) -> ApiResult<Options> {
@@ -271,6 +290,8 @@ fn load_options(conn: &Connection, user_id: &str) -> ApiResult<Options> {
         categories: load_all_categories(conn)?,
         manual_ids,
         link_suggestions: true,
+        saved_imports: true,
+        decision_review: None,
     })
 }
 
@@ -278,8 +299,9 @@ async fn options(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> ApiResult<Json<Options>> {
-    let db = state.lock_db()?;
-    Ok(Json(load_options(db.conn(), &user.id)?))
+    let mut options = load_options(state.lock_db()?.conn(), &user.id)?;
+    options.decision_review = decisions::disclosure(&state)?;
+    Ok(Json(options))
 }
 
 fn key(value: &str) -> String {
@@ -572,7 +594,11 @@ pub(super) fn save(state: &AppState, user_id: &str, request: &CommitRequest) -> 
             "Resolve the remaining accounts and possible matches first.",
         ));
     }
+    let batch = drafts::start(&tx, user_id, request, &plan.preview.summary)?;
     let receipt = plan.apply(&tx, user_id, request.input.attach.as_ref())?;
+    if let Some(id) = batch {
+        rollback::finish(&tx, &id)?;
+    }
     tx.commit()?;
     drop(db);
     state.emit_event(
@@ -590,7 +616,7 @@ async fn preview(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     headers: HeaderMap,
-    Json(input): Json<MigrationInput>,
+    Json(mut input): Json<MigrationInput>,
 ) -> ApiResult<Response> {
     // A preview can be several times larger than the CSV. Negotiate a gzip
     // file with supporting clients so it also fits in the base64 vault frame.
@@ -600,6 +626,7 @@ async fn preview(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.split(',').any(|mime| mime.trim() == "application/gzip"));
     tokio::task::spawn_blocking(move || {
+        drafts::hydrate(&state, &user.id, &mut input)?;
         let preview = prepare(&state, &user.id, &input)?;
         let mut body = serde_json::to_vec(&preview)?;
         let mime = if accepts_gzip && body.len() > 256 * 1024 {

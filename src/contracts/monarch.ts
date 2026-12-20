@@ -5,6 +5,8 @@ export interface MonarchOptions {
   categories: Category[];
   manual_ids: string[];
   link_suggestions?: boolean;
+  saved_imports?: boolean;
+  decision_review?: DecisionReview;
 }
 
 export interface MonarchFile {
@@ -36,7 +38,7 @@ export interface MonarchInput {
   recategorize_matches: boolean;
   mark_categorized_reviewed: boolean;
   skip_tags: boolean;
-  resolutions: Record<number, { action: Resolution; match_id: string }>;
+  resolutions: Record<number, { action: Resolution; match_id: string; match_revision?: string }>;
   omitted_rows: number[];
   attach?: { manual_id: string; bank_id: string };
 }
@@ -56,6 +58,15 @@ export interface MonarchAccount {
   // Optional while a hosted client may still be talking to an older Vault.
   candidates?: AccountCandidate[];
   source_mask?: string | null;
+  metadata?: {
+    institution: string | null;
+    kind: string | null;
+    subtype: string | null;
+    status: "open" | "closed" | "conflict" | "unknown";
+    closed_on: string | null;
+    closed_label: boolean;
+    ended_early: boolean;
+  };
   same_source_as?: string | null;
   issues?: string[];
   asset_kind?: AssetKind | null;
@@ -82,6 +93,7 @@ export interface MonarchAccount {
 
 export interface MonarchComparison {
   id: string;
+  revision?: string;
   date: string;
   merchant: string;
   amount_cents: number;
@@ -100,6 +112,7 @@ export interface MonarchRow {
   status: "new" | "matched" | "pending" | "repeated" | "review" | "excluded";
   reason: "new" | "account" | "cutoff" | "file" | "saved" | "exact" | "possible" | "identical" | "saved_changed" | "protected_source" | "bank_category" | "reviewed_source" | "split_source" | "transfer_source" | "omitted" | "picked" | "unavailable";
   matched?: MonarchComparison;
+  bulk_eligible?: boolean;
   nearby?: MonarchComparison[];
   resolution?: Resolution;
   tags?: string[];
@@ -148,3 +161,53 @@ export interface MonarchPreview extends MonarchReceipt {
   warnings: string[];
   blockers: string[];
 }
+
+export type MonarchStep = "files" | "accounts" | "categories" | "transactions" | "review";
+export type RowFilter = "all" | "review" | "decided" | "new" | "matched" | "excluded" | "uncategorized" | "changed" | "nearby";
+export interface ReviewQueue {
+  filter: RowFilter;
+  account: string;
+  search: string;
+  row: number | null;
+}
+export interface ImportProgress {
+  step: MonarchStep;
+  reviewed: Record<string, string>;
+  automatic: string[];
+  remaining: number;
+  revision: string;
+  account: string | null;
+  queue: ReviewQueue | null;
+}
+export interface DraftStamp { id: string; version: number; source_token?: string }
+export interface ImportHistoryItem extends DraftStamp {
+  name: string;
+  file_count: number;
+  updated_at: string;
+  saved: boolean;
+  summary: MonarchSummary | null;
+  step: MonarchStep | null;
+  remaining: number | null;
+}
+export interface SavedImport {
+  input: MonarchInput;
+  progress: ImportProgress;
+  draft: DraftStamp;
+  completed: boolean;
+}
+export interface PurgePreview {
+  revision: string;
+  blockers: string[];
+  effects: Record<string, [number, number]>;
+}
+export interface DecisionReview {
+  revision: string;
+  providers: string[];
+  minimum: number;
+  demo: boolean;
+}
+export type ReviewQuestion =
+  | { kind: "account"; name: string; institution: string; declared_type: string; subtype: string; balance: "positive" | "negative" | "zero" | "unknown" }
+  | { kind: "closure"; name: string; closed_label: boolean; ended_early: boolean; zero: boolean }
+  | { kind: "pair"; monarch: string; hearth: string; days_apart: number };
+export interface ReviewAnswer { label: string; confidence: number }

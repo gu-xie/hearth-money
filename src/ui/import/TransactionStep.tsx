@@ -1,0 +1,250 @@
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { MonarchPreview, MonarchRow, ReviewQueue, RowFilter } from "../../contracts/monarch";
+import { Icon } from "../shared/Icon";
+import { MoneyCell } from "../shared/MoneyCell";
+import { BulkDecisions } from "./BulkDecisions";
+import { confidence, DecisionAssist, pairQuestion, useDecisionAssist, type Advisor } from "./DecisionAssist";
+import { countLabel } from "./shared";
+import { bulkPairs, categoryReasons, changeRows, hasDecision, matchesFilter, mergeActions, reasons, rowLabel } from "./transactionReview";
+import type { RowChange, RowChoices } from "./transactionReview";
+import type { Wizard } from "./useMonarch";
+import "./transactionReview.css";
+
+const pageSize = 30;
+const startQueue = (filter: RowFilter): ReviewQueue => ({ filter, account: "", search: "", row: null });
+
+export function TransactionStep({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
+  const linking = !!w.input.attach;
+  const busy = w.stale || w.checking || w.saving;
+  const remaining = plan.summary.needs_review;
+  const queue = w.queue ?? startQueue(remaining ? "review" : "all");
+  const [bulk, setBulk] = useState(false);
+  const [undo, setUndo] = useState<Array<{ before: RowChoices; queue: ReviewQueue; count: number }>>([]);
+  const advisor = useDecisionAssist(!linking && !w.example && w.isWritable ? w.options.decision_review : undefined);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const focusAfterChange = useRef(false);
+  const decisions = useMemo(() => plan.rows.filter(hasDecision).length, [plan.rows]);
+  const total = decisions + remaining;
+  const rows = useMemo(() => plan.rows.filter((row) => matchesFilter(row, queue)),
+    [plan.rows, queue.filter, queue.account, queue.search]);
+  const index = Math.max(0, rows.findIndex((row) => row.row_index === queue.row));
+  const active = rows[index];
+  const start = Math.floor(index / pageSize) * pageSize;
+  const page = rows.slice(start, start + pageSize);
+  const pairs = linking ? [] : bulkPairs(rows, advisor, !w.options.saved_imports);
+  const suggested = pairs.filter((p) => p.suggested).length;
+  const questions = pairs.flatMap(({ row }) => pairQuestion(row) ?? []);
+  const selected = queue.filter === "review";
+  const complete = selected && !remaining;
+  const filtered = !!queue.account || !!queue.search;
+  const previous = undo.at(-1);
+  const setFilter = (patch: Partial<ReviewQueue>) => w.setQueue({ ...queue, row: null, ...patch });
+  const visit = (at: number) => {
+    if (rows[at]) w.setQueue({ ...queue, row: rows[at].row_index });
+  };
+  const review = () => w.setQueue(startQueue("review"));
+
+  useLayoutEffect(() => {
+    if (busy) return;
+    const item = list.current?.querySelector<HTMLElement>('[aria-current="true"]');
+    if (list.current && item) {
+      const box = list.current.getBoundingClientRect();
+      const rect = item.getBoundingClientRect();
+      if (rect.top < box.top || rect.bottom > box.bottom) list.current.scrollTop += rect.top - box.top;
+    }
+    if (focusAfterChange.current) {
+      focusAfterChange.current = false;
+      heading.current?.focus({ preventScroll: true });
+      const rect = heading.current?.getBoundingClientRect();
+      if (rect && (rect.top < 0 || rect.bottom > window.innerHeight)) heading.current?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [active?.row_index, busy]);
+
+  const apply = (changes: RowChange[]) => {
+    if (busy || !changes.length) return;
+    const before = { resolutions: w.input.resolutions, omitted_rows: w.input.omitted_rows };
+    setUndo((stack) => [...stack.slice(-19), { before, queue: { ...queue, row: active?.row_index ?? null }, count: changes.length }]);
+    setBulk(false);
+    if (selected) {
+      const affected = new Set(changes.map((c) => c.row.row_index));
+      const next = rows.slice(index).concat(rows.slice(0, index)).find((r) => !affected.has(r.row_index));
+      w.setQueue({ ...queue, row: next?.row_index ?? null });
+    } else w.setQueue({ ...queue, row: active?.row_index ?? null });
+    focusAfterChange.current = true;
+    w.editRows(changeRows(before, changes));
+  };
+  const revert = () => {
+    if (busy || !previous) return;
+    setUndo(undo.slice(0, -1));
+    w.setQueue(previous.queue);
+    focusAfterChange.current = true;
+    w.editRows(previous.before);
+  };
+  const goToReview = () => {
+    if (remaining || busy) return;
+    w.setQueue({ ...queue, row: active?.row_index ?? null });
+    w.setStep("review");
+  };
+
+  return <section className="migration-panel transaction-step">
+    <header className="migration-between">
+      <div>
+        <h2 tabIndex={-1}>Review transactions</h2>
+        <p>{remaining ? countLabel(remaining, "possible match", "possible matches") + " left to check. Compare the entries, then decide if they’re the same payment."
+          : "No outstanding matches. You can still change a decision before the final review."}</p>
+      </div>
+      {total > 0 && <div className="match-progress">
+        <span aria-live="polite">{decisions} of {total} decided</span>
+        <progress aria-label="Transaction decisions" value={decisions} max={total} />
+      </div>}
+    </header>
+    <div className="migration-filters">
+      <select className="select" value={queue.filter} aria-label="Filter preview rows" onChange={(e) => setFilter({ filter: e.target.value as RowFilter })}>
+        <option value="review">Needs a decision ({remaining.toLocaleString()})</option>
+        <option value="decided">Your decisions ({decisions.toLocaleString()})</option>
+        <option value="all">All transactions ({plan.rows.length.toLocaleString()})</option>
+        <option value="new">New ({plan.summary.new_rows.toLocaleString()})</option>
+        <option value="matched">Duplicates ({(plan.summary.matched_rows + plan.summary.repeated_rows).toLocaleString()})</option>
+        <option value="changed">Different values</option>
+        <option value="nearby">Similar amounts</option>
+        <option value="excluded">Excluded ({plan.summary.excluded_rows.toLocaleString()})</option>
+        <option value="uncategorized">Uncategorized ({plan.summary.uncategorized.toLocaleString()})</option>
+      </select>
+      <select className="select" value={queue.account} aria-label="Filter preview accounts" onChange={(e) => setFilter({ account: e.target.value })}>
+        <option value="">All accounts</option>
+        {plan.accounts.map((a) => <option key={a.name} value={a.name}>{a.name}</option>)}
+      </select>
+      <input className="input" type="search" aria-label="Search preview" placeholder="Find a merchant, date or category"
+        value={queue.search} onChange={(e) => setFilter({ search: e.target.value })} />
+    </div>
+    <div className="migration-between queue-tools">
+      <div className="migration-inline">
+        {remaining > 0 && (!selected || filtered) && <button className="migration-link" onClick={review}>Show all {remaining} remaining</button>}
+        {decisions > 0 && queue.filter !== "decided" && <button className="migration-link" onClick={() => w.setQueue(startQueue("decided"))}>Your decisions ({decisions})</button>}
+        {filtered && <button className="migration-link" onClick={() => w.setQueue(startQueue(queue.filter))}>Clear filters</button>}
+        {previous && <button className="migration-link" disabled={busy} onClick={revert}><Icon name="undo" size={13} /> Undo {previous.count > 1 ? countLabel(previous.count, "decision") : "last decision"}</button>}
+      </div>
+      {selected && <div className="migration-inline">
+        <DecisionAssist advisor={advisor} questions={questions} disabled={busy} />
+        {pairs.length > 1 && <button className="btn btn-sm" disabled={busy || !!advisor.running} onClick={() => setBulk(true)}>
+          <Icon name="list" size={14} /> Review in bulk ({pairs.length}){suggested ? " · " + suggested + " suggested" : ""}
+        </button>}
+      </div>}
+    </div>
+    {bulk && <BulkDecisions pairs={pairs} remaining={remaining} apply={apply} close={() => setBulk(false)} />}
+    {active ? <div className="match-workspace queue-grid">
+      <aside className="match-sidebar" aria-label="Transaction queue">
+        <div className="migration-between queue-pager">
+          <span>{index + 1} of {rows.length.toLocaleString()}{filtered ? " filtered" : ""}</span>
+          <div className="migration-inline">
+            <button className="btn btn-sm" disabled={!index} aria-label="Previous transaction" onClick={() => visit(index - 1)}>‹</button>
+            <button className="btn btn-sm" aria-label="Next transaction" disabled={index === rows.length - 1} onClick={() => visit(index + 1)}>›</button>
+          </div>
+        </div>
+        <select className="select match-jump" aria-label="Jump to transaction" value={index} onChange={(e) => visit(Number(e.target.value))}>
+          {page.map((row, i) => <option key={row.row_index} value={i + start}>{i + start + 1}. {row.merchant_name} · {row.posted_date}</option>)}
+        </select>
+        <div className="match-list" ref={list}>
+          {page.map((row, i) => <button key={row.row_index} aria-current={row === active}
+            aria-label={"Review " + row.merchant_name + " on " + row.posted_date + ", row " + (row.row_index + 1)}
+            onClick={() => visit(start + i)}>
+            <span><strong>{row.merchant_name}</strong><small>{row.posted_date} · {row.account_name}</small></span>
+            <span><MoneyCell cents={row.amount_cents} /><small>{row.status === "review" ? "" : rowLabel(row)}</small></span>
+          </button>)}
+        </div>
+        {rows.length > pageSize && <div className="migration-between queue-pages">
+          <button className="migration-link" disabled={!start} onClick={() => visit(start - pageSize)}>Previous page</button>
+          <button className="migration-link" disabled={start + pageSize >= rows.length} onClick={() => visit(start + pageSize)}>Next page</button>
+        </div>}
+      </aside>
+      <div className="match-main">
+        <h3 tabIndex={-1} ref={heading} className="match-heading">
+          <span>{active.status === "review" ? "Compare entries" : rowLabel(active)} · {active.account_name}</span>
+        </h3>
+        <Comparison key={active.row_index} row={active} advisor={advisor} linking={linking} busy={busy} apply={(c) => apply([c])} />
+      </div>
+    </div> : <div className="queue-empty">
+      <Icon name={complete ? "check" : "filter"} size={24} />
+      <h3 ref={heading} tabIndex={-1}>{complete ? "All matches reviewed" : "No transactions in this view"}</h3>
+      <p>{complete ? "Your choices are ready for the final review. Nothing has been imported." :
+        remaining ? "There are still " + countLabel(remaining, "match", "matches") + " to review." : "Try another filter to see more entries."}</p>
+      <button className="migration-link" onClick={remaining ? review : () => w.setQueue(startQueue("all"))}>{remaining ? "Return to remaining matches" : "View all transactions"}</button>
+    </div>}
+    <footer className="migration-actions">
+      <button className="btn btn-ghost" disabled={w.saving} onClick={linking ? w.resumeFiles : () => w.setStep(plan.rows.some((row) => row.status !== "excluded" || row.reason === "omitted") ? "categories" : "accounts")}>
+        {linking ? "Cancel merge" : "Back"}
+      </button>
+      <span role="status">{w.checking ? "Checking choices…" : w.stale ? "Refresh the preview first" : remaining ? countLabel(remaining, "decision") + " left" :
+        plan.summary.new_rows.toLocaleString() + " new · " + plan.summary.matched_rows.toLocaleString() + " matched · " + plan.summary.excluded_rows.toLocaleString() + " excluded"}</span>
+      <button className="btn btn-primary" disabled={busy || !!remaining || !!plan.blockers.length} onClick={goToReview}>
+        {linking ? "Review account merge" : "Review import"} <Icon name="chevron-right" />
+      </button>
+    </footer>
+  </section>;
+}
+
+function Comparison({ row, advisor, linking, busy, apply }: {
+  row: MonarchRow; advisor: Advisor; linking: boolean; busy: boolean; apply: (change: RowChange) => void;
+}) {
+  const bank = row.matched;
+  const why = row.reason;
+  const answer = advisor.answer(pairQuestion(row));
+  const suggested = answer && answer.confidence >= (advisor.provider?.minimum ?? 1) && (answer.label === "same" || answer.label === "separate");
+  const compare = bank && !["saved", "saved_changed", "picked", "unavailable"].includes(why);
+  const days = bank ? Math.abs(Date.parse(bank.date) - Date.parse(row.posted_date)) / 86400000 : 0;
+  const question = row.status === "review";
+  const category = row.category_name || (question && row.source_category) || "Uncategorized";
+  const canSkip = !linking && !["repeated", "excluded"].includes(row.status);
+  return <div className="comparison">
+    <div className="entry-pair" data-single={!bank}>
+      <article>
+        <span>{linking ? "Manual history" : "Monarch"}</span>
+        <strong>{row.merchant_name}</strong>
+        <MoneyCell cents={row.amount_cents} colorize />
+        <p>{row.posted_date}</p>
+        <div>{row.source_category && row.source_category !== category && <span>{row.source_category} → </span>}{category}</div>
+        {row.category_reason && <p>{categoryReasons[row.category_reason]}</p>}
+      </article>
+      {bank && <article>
+        <span>{why === "identical" ? "Earlier CSV row" : "In Hearth"}</span>
+        <strong>{bank.merchant}</strong>
+        <MoneyCell cents={bank.amount_cents} colorize />
+        <p>{bank.date}</p>
+        <div>{bank.category || "Uncategorized"}</div>
+      </article>}
+    </div>
+    <div className="comparison-reason">
+      {bank && <strong>{bank.amount_cents === row.amount_cents ? "Same amount" : "Different amounts"} · {days ? countLabel(days, "day") + " apart" : "Same date"}</strong>}
+      <p>{row.resolution === "separate" ? "You chose to keep both." : row.resolution === "match" ? "You confirmed this match." : reasons[why]}</p>
+      {answer && <p className="advisor-result"><Icon name="sparkles" size={14} /> {suggested
+        ? "Decision API suggests “" + (answer.label === "same" ? "Same transaction" : "Keep both") + "” · " + confidence(answer)
+        : "Decision API is unsure. Check this pair yourself."}</p>}
+    </div>
+    {compare && <div className="comparison-choices" role="group" aria-label={"Decide match for " + row.merchant_name}>
+      {why !== "protected_source" && <button className="btn" disabled={busy} aria-label={mergeActions[why] ?? "Same transaction"} aria-pressed={row.resolution === "match"}
+        onClick={() => apply({ row, action: "match" })}>
+        <strong>{mergeActions[why] ?? "Same transaction"}</strong>
+        <small>{why === "identical" ? "Count the earlier row once" : "Keep one entry in Hearth"}</small>
+      </button>}
+      <button className="btn" disabled={busy} aria-label="Keep both" aria-pressed={row.resolution === "separate"} onClick={() => apply({ row, action: "separate" })}>
+        <strong>Keep both</strong><small>Count two separate entries</small>
+      </button>
+    </div>}
+    {why === "new" && !!row.nearby?.length && <>
+      <p>These have the same amount and different names. Link only an entry you recognize.</p>
+      {row.nearby.map((option) => <div className="migration-decision" key={option.id}>
+        <div><strong>In Hearth · {option.merchant}</strong><p>{option.date} · <MoneyCell cents={option.amount_cents} /> · {option.category || "Uncategorized"}</p></div>
+        <button className="btn btn-sm" disabled={busy} onClick={() => apply({ row, action: "pick", id: option.id })}>Link this entry</button>
+      </div>)}
+    </>}
+    <div className="migration-inline comparison-extras">
+      {(hasDecision(row) || why === "unavailable") && <button className="migration-link" disabled={busy}
+        aria-label={why === "omitted" ? "Include " + row.merchant_name + " on " + row.posted_date : undefined}
+        onClick={() => apply({ row, action: "reset" })}>
+        <Icon name="undo" size={13} />{why === "omitted" ? "Include row" : why === "picked" ? "Undo match" : why === "unavailable" ? "Recheck row" : "Reset decision"}
+      </button>}
+      {canSkip && <button className="migration-link" disabled={busy} aria-label={"Skip " + row.merchant_name + " on " + row.posted_date} onClick={() => apply({ row, action: "omit" })}>Skip row</button>}
+    </div>
+  </div>;
+}

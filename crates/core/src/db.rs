@@ -13,6 +13,7 @@ const MIGRATION_0002_SQL: &str = include_str!("../migrations/0002_ai_scores.sql"
 const MIGRATION_0003_SQL: &str = include_str!("../migrations/0003_tx_enrichment.sql");
 const MIGRATION_0004_SQL: &str = include_str!("../migrations/0004_monarch.sql");
 const MIGRATION_0005_SQL: &str = include_str!("../migrations/0005_asset_links.sql");
+const MIGRATION_0006_SQL: &str = include_str!("../migrations/0006_monarch_imports.sql");
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -194,6 +195,14 @@ impl Database {
             self.conn.execute_batch(MIGRATION_0005_SQL)?;
             self.conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (5, ?1);",
+                [Utc::now().to_rfc3339()],
+            )?;
+        }
+
+        if current_version < 6 {
+            self.conn.execute_batch(MIGRATION_0006_SQL)?;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (6, ?1);",
                 [Utc::now().to_rfc3339()],
             )?;
         }
@@ -394,7 +403,7 @@ mod tests {
         let version: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
 
         // Existing transaction is preserved with NULL AI score & provider enrichment columns.
         struct LegacyRow {

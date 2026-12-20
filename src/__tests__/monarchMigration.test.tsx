@@ -88,11 +88,18 @@ describe("Guided Monarch migration", () => {
     await press("Choose categories");
     edit("Category for Trips", "review");
     fireEvent.click(screen.getByLabelText(/Mark new categorized history as reviewed/));
+    await press("Review transactions");
+    expect(await screen.findByRole("heading", { name: "Review transactions" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Import history" })).toBeNull();
+    expect(await button("Review import")).toBeDisabled();
+    expect(within(screen.getByRole("navigation", { name: "Monarch import steps" })).getByRole("button", { name: "Review" })).toBeDisabled();
+    await press("Same transaction");
+    await screen.findByText("All matches reviewed");
+    expect(screen.queryByText("Import Preview")).toBeNull();
     await press("Review import");
     const save = await button("Import history");
-    expect(save).toBeDisabled();
+    expect(screen.queryByText("Same transaction")).toBeNull();
     expect(screen.getByText("1 new transaction will be marked as reviewed.")).toBeVisible();
-    await press("Same transaction");
     await screen.findByText("Review warnings first");
     expect(save).toBeDisabled();
     fireEvent.click(screen.getByLabelText(/reviewed the warnings/));
@@ -208,18 +215,19 @@ describe("Guided Monarch migration", () => {
     await press("Choose categories");
     await press("Review import");
     expect(await screen.findByText(/same amount as a ledger entry/)).toBeVisible();
+    await press("View transactions");
     await press("Skip Cedar Cafe on 2023-08-02");
     await screen.findByText("Skipped for this import");
     await press("Include Cedar Cafe on 2023-08-02");
-    await screen.findByText(/2 new transactions ·/);
+    await screen.findByText(/2 new ·/);
     await press("Skip Cedar Cafe on 2023-08-02");
     await screen.findByText("Skipped for this import");
-    const compare = await screen.findAllByRole("button", { name: "Compare amounts" });
-    fireEvent.click(compare[0]);
+    edit("Filter preview rows", "nearby");
     await screen.findByText(/In Hearth · Whole Foods Market/);
     await press("Link this entry");
     await press("Undo match");
     await press("Link this entry");
+    await press("Review import");
     await press("Save matches");
     await screen.findByText("Import Committed");
     expect(await imported()).toHaveLength(1);
@@ -232,6 +240,7 @@ describe("Guided Monarch migration", () => {
     expect(looksLikeMonarch("Date,Merchant,Amount")).toBe(false);
     expect(looksLikeMonarch('"\uFEFFDate",Merchant,Account,Amount,Original Statement')).toBe(true);
     expect(looksLikeMonarch("Date,Account,Amount")).toBe(true);
+    expect(looksLikeMonarch("Date,Account,Amount,Last Four,Institution Name,Account Subtype,Is Closed,Closed On")).toBe(true);
   });
 
   it("recognizes a renamed account across batches and preserves different purchase IDs in the offline demo", async () => {
@@ -241,7 +250,10 @@ describe("Guided Monarch migration", () => {
     await upload(file(older, "older.csv"), file(withId, "with-id.csv"));
     await press("Choose categories");
     await press("Review import");
+    await press("View transactions");
+    edit("Filter preview rows", "matched");
     expect(await screen.findByText("Already in these files")).toBeVisible();
+    await press("Review import");
     await press("Import history");
     await screen.findByText("Import Committed");
     expect(await imported()).toHaveLength(1);

@@ -1,38 +1,11 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { assetLabels } from "../../contracts/assets";
-import type { MonarchPreview, MonarchReceipt, MonarchRow, Resolution } from "../../contracts/monarch";
+import type { MonarchPreview, MonarchReceipt } from "../../contracts/monarch";
 import { useApp } from "../../state/AppContext";
 import { Icon } from "../shared/Icon";
 import { MoneyCell } from "../shared/MoneyCell";
 import { accountLabel, countLabel, Diagnostics, LinkHistory } from "./shared";
 import type { Wizard } from "./useMonarch";
-
-const reasons: Record<MonarchRow["reason"], string> = {
-  account: "Account skipped", cutoff: "Outside selected dates", new: "No strong match",
-  omitted: "Skipped for this import", picked: "You selected a bank entry",
-  unavailable: "The match changed. Check this transaction again.",
-  saved: "Previously linked", saved_changed: "Saved ID · keeping ledger values",
-  file: "Already in these files", exact: "Same date, amount and merchant or statement",
-  possible: "Similar bank entry", identical: "Identical rows without an ID",
-  protected_source: "These edits can’t be combined safely. Keep both only if they are distinct payments, or cancel and check the ledger.",
-  reviewed_source: "Your reviewed category can move to the bank transaction",
-  bank_category: "Merging keeps the bank category and discards the manual category",
-  split_source: "Move the individual splits to this bank transaction. The total and bank posting date stay intact.",
-  transfer_source: "Keep the transfer linked to its other account and use the bank posting date.",
-};
-const mergeActions: Partial<Record<MonarchRow["reason"], string>> = {
-  split_source: "Merge and keep splits",
-  transfer_source: "Merge and keep transfer",
-  reviewed_source: "Merge with reviewed category",
-  bank_category: "Merge with bank category",
-};
-const categoryReasons: Record<MonarchRow["category_reason"], string> = {
-  "": "", existing: "Existing", protected: "Protected", rule: "Rule", history: "Merchant history",
-  hearth: "Hearth", mapped: "Your mapping", monarch: "Monarch", review: "For review",
-};
-const rowStatus: Record<MonarchRow["status"], string> = {
-  pending: "Bank pending", matched: "Matched", new: "New", repeated: "Repeat", excluded: "Excluded", review: "Check match",
-};
 
 function Totals({ data, linking }: { data: MonarchReceipt; linking?: boolean }) {
   const s = data.summary;
@@ -117,186 +90,17 @@ function AccountTotals({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
   );
 }
 
-const pageSize = 30;
-type Filter = "all" | "review" | "new" | "matched" | "excluded" | "uncategorized" | "changed" | "nearby";
-function Transactions({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
-  const [filter, setFilter] = useState<Filter>(plan.summary.needs_review ? "review" : "all");
-  const [page, setPage] = useState(0);
-  const [search, setSearch] = useState("");
-  const [account, setAccount] = useState("");
-  const [compare, setCompare] = useState<number | null>(null);
-  const differences = useMemo(() => plan.rows.filter((r) => r.reason === "saved_changed").length, [plan.rows]);
-  const nearbyCount = useMemo(() => plan.rows.filter((r) => r.nearby?.length).length, [plan.rows]);
-  const rows = useMemo(() => plan.rows.filter((row) => {
-    if (filter === "review" && row.status !== "review" && !row.resolution) return false;
-    if (filter === "changed" && row.reason !== "saved_changed") return false;
-    if (filter === "nearby" && !row.nearby?.length) return false;
-    if (filter === "matched" && !["matched", "pending", "repeated"].includes(row.status)) return false;
-    if (filter === "uncategorized" && (row.category_name || ["excluded", "repeated", "review"].includes(row.status))) return false;
-    if ((filter === "new" || filter === "excluded") && row.status !== filter) return false;
-    if (account && row.account_name !== account) return false;
-    return [row.merchant_name, row.source_category, row.category_name, row.posted_date].join(" ").toLowerCase().includes(search.trim().toLowerCase());
-  }), [account, filter, plan.rows, search]);
-  const pages = Math.max(1, Math.ceil(rows.length / pageSize));
-  const start = Math.min(page, pages - 1) * pageSize;
-  const shown = rows.slice(start, start + pageSize);
-  const resolve = (selected: MonarchRow[], action: Resolution) => {
-    const resolutions = { ...w.input.resolutions };
-    for (const row of selected) {
-      if (row.matched) resolutions[row.row_index] = { action, match_id: row.matched.id };
-    }
-    w.edit({ resolutions });
-  };
-  const changeRow = (row: MonarchRow, action: "reset" | "omit" | "pick", matchId?: string) => {
-    const resolutions = { ...w.input.resolutions };
-    const omitted = new Set(w.input.omitted_rows);
-    if (action === "pick" && matchId) resolutions[row.row_index] = { action, match_id: matchId };
-    else delete resolutions[row.row_index];
-    if (action === "omit") omitted.add(row.row_index);
-    else omitted.delete(row.row_index);
-    setCompare(null);
-    w.edit({ resolutions, omitted_rows: [...omitted] });
-  };
-  // A bulk decision is limited to the visible page. Tips, similar names,
-  // protected records and identical card swipes need individual decisions.
-  const equal = shown.filter((r) => r.status === "review" && r.reason === "possible" && r.matched &&
-    r.amount_cents === r.matched.amount_cents && r.merchant_name.trim().toLowerCase() === r.matched.merchant.trim().toLowerCase());
-  const s = plan.summary;
-  const review = () => { setFilter("review"); setSearch(""); setAccount(""); setPage(0); };
-  return (
-    <section className="migration-panel">
-      <div className="migration-between">
-        <div>
-          <h3>Transaction details</h3>
-          <p>{s.recategorized.toLocaleString()} recategorized · {s.uncategorized.toLocaleString()} uncategorized · {countLabel(s.transfer_pairs, "transfer pair")}</p>
-        </div>
-        {!w.input.attach && <button className="migration-link" disabled={w.saving} onClick={() => w.setStep("categories")}>Edit categories</button>}
-      </div>
-      {s.needs_review > 0 && (
-        <div className="migration-note warning migration-between" role="status">
-          <span><strong>{s.needs_review} {s.needs_review === 1 ? "match needs" : "matches need"} a decision.</strong> Compare the entries and tell Hearth whether they’re the same payment.</span>
-          <button className="btn btn-sm" onClick={review}>Review matches</button>
-        </div>
-      )}
-      {differences > 0 && (
-        <div className="migration-note migration-between">
-          <span>{countLabel(differences, "linked transaction")} with a different amount or posting date. Hearth keeps the ledger values.</span>
-          <button className="btn btn-sm" onClick={() => { setFilter("changed"); setSearch(""); setAccount(""); setPage(0); }}>Compare values</button>
-        </div>
-      )}
-      {nearbyCount > 0 && (
-        <div className="migration-note migration-between">
-          <span>{countLabel(nearbyCount, "entry", "entries")} with the same amount as a ledger entry within a week. Different merchant names stay separate unless you link them.</span>
-          <button className="btn btn-sm" onClick={() => { setFilter("nearby"); setSearch(""); setAccount(""); setPage(0); }}>Compare amounts</button>
-        </div>
-      )}
-      <div className="migration-filters">
-        <select className="select" value={filter} aria-label="Filter preview rows" onChange={(e) => { setFilter(e.target.value as Filter); setPage(0); }}>
-          <option value="all">All transactions ({plan.rows.length.toLocaleString()})</option>
-          <option value="review">Decisions ({s.needs_review} left)</option>
-          <option value="new">New ({s.new_rows.toLocaleString()})</option>
-          <option value="matched">Duplicates ({(s.matched_rows + s.repeated_rows).toLocaleString()})</option>
-          {differences > 0 && <option value="changed">Different values ({differences})</option>}
-          {nearbyCount > 0 && <option value="nearby">Similar amounts ({nearbyCount})</option>}
-          <option value="excluded">Excluded ({s.excluded_rows.toLocaleString()})</option>
-          <option value="uncategorized">Uncategorized ({s.uncategorized.toLocaleString()})</option>
-        </select>
-        <select className="select" aria-label="Filter preview accounts" value={account} onChange={(e) => { setAccount(e.target.value); setPage(0); }}>
-          <option value="">All accounts</option>
-          {plan.accounts.map((a) => <option key={a.name} value={a.name}>{a.name}</option>)}
-        </select>
-        <input className="input" type="search" aria-label="Search preview" placeholder="Find a merchant, date or category" value={search} onChange={(e) => { setSearch(e.target.value); setPage(0); }} />
-      </div>
-      {equal.length > 1 && filter === "review" && (
-        <div className="migration-note migration-between">
-          <span>{equal.length} pairs on this page have the same merchant and amount, with different dates.</span>
-          <button className="btn btn-sm" disabled={w.saving || w.checking} onClick={() => resolve(equal, "match")}>Match these {equal.length} pairs</button>
-        </div>
-      )}
-      <div className="migration-row migration-head" aria-hidden="true"><span>Merchant / account</span><span>Category</span><span>Reconciliation</span><span>Amount</span></div>
-      {shown.map((row) => (
-        <div className="migration-item" key={row.row_index}>
-          <div className="migration-row">
-            <div>
-              <strong>{row.merchant_name}</strong>
-              <p>{row.posted_date} · {row.account_name}</p>
-            </div>
-            <div>
-              {row.source_category && row.source_category !== row.category_name && <span className="migration-muted">{row.source_category} → </span>}
-              {row.category_name || "Uncategorized"}
-              {row.category_reason && <p>{categoryReasons[row.category_reason]}</p>}
-            </div>
-            <div>
-              <span className={"pill-badge tone-" + (row.status === "new" ? "green" : row.status === "review" ? "amber" : "neutral")}>{rowStatus[row.status]}</span>
-              <p>{row.resolution === "separate" ? "You chose to keep both" : row.resolution === "match" ? "You confirmed this match" : reasons[row.reason]}</p>
-              {row.reason === "exact" && row.matched && !row.resolution && (
-                <button type="button" className="migration-link" aria-expanded={compare === row.row_index}
-                  onClick={() => setCompare(compare === row.row_index ? null : row.row_index)}>
-                  {compare === row.row_index ? "Close comparison" : "Check this match"}
-                </button>
-              )}
-              {row.reason === "unavailable" && <button className="migration-link" disabled={w.saving} onClick={() => changeRow(row, "reset")}>Recheck row</button>}
-              {!!row.nearby?.length && filter !== "nearby" && row.reason === "new" && (
-                <button className="migration-link" aria-expanded={compare === row.row_index}
-                  onClick={() => setCompare(compare === row.row_index ? null : row.row_index)}>
-                  {compare === row.row_index ? "Close comparison" : "Compare amounts"}
-                </button>
-              )}
-            </div>
-            <div className="migration-amount">
-              <MoneyCell cents={row.amount_cents} colorize />
-              {!w.input.attach && !["repeated", "excluded"].includes(row.status) && (
-                <button className="migration-link" disabled={w.saving} aria-label={"Skip " + row.merchant_name + " on " + row.posted_date} onClick={() => changeRow(row, "omit")}>Skip row</button>
-              )}
-              {row.reason === "omitted" && <button className="migration-link" disabled={w.saving}
-                aria-label={"Include " + row.merchant_name + " on " + row.posted_date} onClick={() => changeRow(row, "reset")}>Include row</button>}
-            </div>
-          </div>
-          {(filter === "nearby" || compare === row.row_index) && row.reason === "new" && row.nearby?.map((option) => (
-            <div className="migration-decision" key={option.id}>
-              <div>
-                <strong>In Hearth · {option.merchant}</strong>
-                <p>{option.date} · <MoneyCell cents={option.amount_cents} /> · {option.category || "Uncategorized"}</p>
-              </div>
-              <button className="btn btn-sm" disabled={w.checking || w.saving} onClick={() => changeRow(row, "pick", option.id)}>Link this entry</button>
-            </div>
-          ))}
-          {row.reason !== "unavailable" && (row.status === "review" || row.resolution || compare === row.row_index || row.reason === "saved_changed") && row.matched && (
-            <div className="migration-decision">
-              <div>
-                <strong>{row.reason === "identical" ? "Earlier CSV row" : "In Hearth"} · {row.matched.merchant}</strong>
-                <p>{row.matched.date} · <MoneyCell cents={row.matched.amount_cents} /> · {row.matched.category || "Uncategorized"}</p>
-              </div>
-              {row.reason === "picked" ? <button className="btn btn-sm" disabled={w.saving} onClick={() => changeRow(row, "reset")}>Undo match</button> : row.reason !== "saved_changed" && <div className="migration-inline" role="group" aria-label={"Decide match for " + row.merchant_name}>
-                {row.reason !== "protected_source" && <button className="btn btn-sm" disabled={w.saving}
-                  aria-pressed={w.input.resolutions[row.row_index]?.action === "match"} onClick={() => resolve([row], "match")}>
-                  {mergeActions[row.reason] ?? "Same transaction"}
-                </button>}
-                <button className="btn btn-sm" disabled={w.saving} aria-pressed={w.input.resolutions[row.row_index]?.action === "separate"}
-                  onClick={() => resolve([row], "separate")}>Keep both</button>
-              </div>}
-            </div>
-          )}
-        </div>
-      ))}
-      {!rows.length && <p>No matching transactions. <button className="migration-link" onClick={() => { setFilter("all"); setAccount(""); setSearch(""); }}>Clear filters</button></p>}
-      {pages > 1 && (
-        <div className="migration-between migration-pagination">
-          <span>{start + 1}–{start + shown.length} of {rows.length.toLocaleString()}</span>
-          <div className="migration-inline">
-            <button className="btn btn-sm" disabled={!start} onClick={() => setPage(start / pageSize - 1)}>Previous</button>
-            <button className="btn btn-sm" disabled={start + shown.length >= rows.length} onClick={() => setPage(start / pageSize + 1)}>Next</button>
-          </div>
-        </div>
-      )}
-    </section>
-  );
-}
-
 export function ReviewStep({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
   const s = plan.summary;
   const linking = Boolean(w.input.attach);
   const privateHistory = plan.accounts.some((a) => a.visibility === "private" && a.target && a.target !== "skip");
+  const decisions = plan.rows.filter((row) => row.resolution || row.reason === "omitted").length;
+  const nearby = plan.rows.filter((row) => row.nearby?.length).length;
+  const changed = plan.rows.filter((row) => row.reason === "saved_changed").length;
+  const view = (filter: "all" | "decided" | "nearby" | "changed") => {
+    w.setQueue({ filter, account: "", search: "", row: null });
+    w.setStep("transactions");
+  };
   const canSubmit = w.ready && (!plan.warnings.length || w.acknowledged);
   const changes = [
     s.new_rows > 0 && countLabel(s.new_rows, "new transaction"),
@@ -314,7 +118,7 @@ export function ReviewStep({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
       <section className="migration-panel">
         <div className="migration-between">
           <h2 tabIndex={-1}>{linking ? "Review account merge" : "Import Preview"}</h2>
-          <span className="migration-muted migration-icon-line"><Icon name="shield" /> Nothing saved yet</span>
+          <span className="migration-muted migration-icon-line"><Icon name="shield" /> No ledger changes yet</span>
         </div>
         <Totals data={plan} linking={linking} />
         {linking ? (
@@ -329,7 +133,7 @@ export function ReviewStep({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
         {onlyMatching && !linking && <p>No new history to add. Save these matches so Hearth remembers the accounts and transactions on your next import.</p>}
         {!linking && <details className="migration-cutoff">
           <summary>How does Hearth check for duplicates?</summary>
-          <p>Hearth remembers your account matches. It checks transaction IDs first, then looks for the same date, signed amount and merchant or statement within each account. You can check exact matches below. Similar entries need your decision.</p>
+          <p>Hearth remembers your account matches. It checks transaction IDs first, then looks for the same date, signed amount and merchant or statement within each account. You can check exact matches in Transactions. Similar entries need your decision.</p>
           <p>Hearth fills missing balance dates. A saved bank or manual balance wins when amounts disagree. Importing never changes a bank connection or starts a new sync.</p>
         </details>}
         {s.balance_replaced > 0 && <p className="migration-warning">{countLabel(s.balance_replaced, "previously imported balance")} will be replaced. You can’t undo these changes.</p>}
@@ -347,11 +151,29 @@ export function ReviewStep({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
           <label className="migration-check"><input type="checkbox" name="accept-warnings" checked={w.acknowledged} disabled={w.saving} onChange={(e) => w.setAcknowledged(e.target.checked)} />I’ve reviewed the warnings and want to continue.</label>
         </>}
       </section>
+      {plan.rows.length > 0 && <section className="migration-panel transaction-summary">
+        <div className="migration-between">
+          <div>
+            <h3>Transactions</h3>
+            <p>{s.recategorized.toLocaleString()} recategorized · {s.uncategorized.toLocaleString()} uncategorized · {countLabel(s.transfer_pairs, "transfer pair")}</p>
+          </div>
+          {!linking && <button className="migration-link" disabled={w.saving} onClick={() => w.setStep("categories")}>Edit categories</button>}
+          {!!decisions && <button className="migration-link" disabled={w.saving} onClick={() => view("decided")}>Edit {countLabel(decisions, "decision")}</button>}
+          <button className="btn btn-sm" disabled={w.saving} onClick={() => view("all")}>View transactions <Icon name="chevron-right" size={14} /></button>
+        </div>
+        {changed > 0 && <div className="migration-note migration-between">
+          <span>{countLabel(changed, "linked transaction")} with a different amount or posting date. Hearth keeps the ledger values.</span>
+          <button className="btn btn-sm" disabled={w.saving} onClick={() => view("changed")}>Compare values</button>
+        </div>}
+        {nearby > 0 && <div className="migration-note migration-between">
+          <span>{countLabel(nearby, "entry", "entries")} with the same amount as a ledger entry within a week. Different names stay separate unless you link them.</span>
+          <button className="btn btn-sm" disabled={w.saving} onClick={() => view("nearby")}>Compare amounts</button>
+        </div>}
+      </section>}
       <AccountTotals w={w} plan={plan} />
-      {plan.rows.length > 0 && <Transactions w={w} plan={plan} />}
       <footer className="migration-actions migration-sticky">
         <button className="btn btn-ghost" disabled={w.saving}
-          onClick={linking ? w.resumeFiles : () => w.setStep(plan.rows.some((row) => row.status !== "excluded") ? "categories" : "accounts")}>{linking ? "Cancel merge" : "Back"}</button>
+          onClick={linking ? w.resumeFiles : () => w.setStep(w.queue && plan.rows.length ? "transactions" : plan.rows.some((row) => row.status !== "excluded") ? "categories" : "accounts")}>{linking ? "Cancel merge" : "Back"}</button>
         <span role="status">{w.saving ? "Saving history to your vault…" : w.checking ? "Rechecking choices…" :
           w.stale ? "Refresh your preview first" : s.needs_review ? countLabel(s.needs_review, "decision") + " left" :
           w.noChanges ? (s.excluded_rows || s.balance_excluded ? "No changes in the selected history" : "Everything is already up to date") : plan.warnings.length && !w.acknowledged ? "Review warnings first" :
@@ -387,6 +209,10 @@ export function SuccessStep({ w, receipt, connect }: { w: Wizard; receipt: Monar
           </div>
         </div>
         <Totals data={receipt} linking={w.linked} />
+        {w.options.saved_imports && !w.linked && <div className="migration-note migration-between">
+          <span>Need to fix something? Review this import and check whether it can be safely reversed.</span>
+          <button className="btn btn-sm" onClick={w.reset}>Manage imports</button>
+        </div>}
         <p>{[s.recategorized > 0 && s.recategorized.toLocaleString() + " recategorized", s.marked_reviewed > 0 && s.marked_reviewed.toLocaleString() + " marked as reviewed", receipt.created_categories.length > 0 && countLabel(receipt.created_categories.length, "category", "categories") + " created", s.transfer_pairs > 0 && countLabel(s.transfer_pairs, "transfer pair"), s.invalid_rows > 0 && countLabel(s.invalid_rows, "invalid row") + " skipped"].filter(Boolean).join(" · ")}</p>
         <div className="migration-actions">
           {w.resume && <button className="btn btn-primary" onClick={w.resumeFiles}>Continue importing files</button>}

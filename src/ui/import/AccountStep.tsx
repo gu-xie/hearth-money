@@ -6,12 +6,24 @@ import { Icon } from "../shared/Icon";
 import { MoneyCell } from "../shared/MoneyCell";
 import { accountLabel, countLabel, Diagnostics, evidence } from "./shared";
 import type { Wizard } from "./useMonarch";
+import { accountQuestions, confidence, DecisionAssist, useDecisionAssist, type Advisor } from "./DecisionAssist";
 import "./accountReview.css";
 
 const accountTypes: Record<AccountType, string> = {
   checking: "Checking", savings: "Savings", credit: "Credit card", cash: "Cash",
   investment: "Investment", loan: "Loan", mortgage: "Mortgage", other: "Other",
 };
+
+function typeChoice(value: string): Partial<AccountMapping> {
+  return isAssetKind(value) ? { account_type: "other", asset_kind: value }
+    : { account_type: value as AccountType, asset_kind: null };
+}
+
+const typeLabel = (value: string) => isAssetKind(value) ? assetLabels[value] : Object.hasOwn(accountTypes, value) ? accountTypes[value as AccountType] : null;
+function typeHint(account: MonarchAccount, advisor: Advisor) {
+  const answer = advisor.answer(accountQuestions(account).find((q) => q.kind === "account"));
+  return answer && typeLabel(answer.label) && answer.confidence >= (advisor.provider?.minimum ?? 1) ? answer : null;
+}
 
 function shortDestination(row: MonarchAccount, accounts: Map<string, Account>) {
   if (!row.target) return "Choose a destination";
@@ -24,11 +36,25 @@ function shortDestination(row: MonarchAccount, accounts: Map<string, Account>) {
 
 export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPreview; connect: () => void }) {
   const rows = plan.accounts;
-  const [current, setCurrent] = useState(() => rows.find((a) => !w.isReviewed(a))?.name ?? rows[0]?.name);
+  const advisor = useDecisionAssist(!w.example && w.isWritable ? w.options.decision_review : undefined);
+  const hints = rows.flatMap((account) => {
+    const hint = typeHint(account, advisor);
+    if (account.target !== "new" || w.isReviewed(account) || w.input.mappings[account.name]?.account_type ||
+        !hint || hint.label === (account.asset_kind ?? account.account_type)) return [];
+    return [{ account, hint }];
+  });
+  const applyTypes = () => {
+    const mappings = new Map(Object.entries(w.input.mappings));
+    for (const { account, hint } of hints) {
+      mappings.set(account.name, { ...mappings.get(account.name), target: "new", ...typeChoice(hint.label) });
+    }
+    w.edit({ mappings: Object.fromEntries(mappings) });
+  };
+  const { currentAccount: current, setCurrentAccount: setCurrent } = w;
   const [filter, setFilter] = useState("");
   const heading = useRef<HTMLHeadingElement>(null);
   const list = useRef<HTMLDivElement>(null);
-  const active = rows.find((a) => a.name === current) ?? rows[0];
+  const active = rows.find((a) => a.name === current) ?? rows.find((a) => !w.isReviewed(a)) ?? rows[0];
   const index = rows.indexOf(active);
   const accounts = new Map(w.options.accounts.map((a) => [a.id, a]));
   const matched = rows.filter((a) => a.target && accounts.has(a.target)).length;
@@ -77,10 +103,17 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
       <header className="migration-between">
         <div>
           <h2 tabIndex={-1}>Match your accounts</h2>
-          <p>{matched ? matched + " of " + rows.length + " matched to existing accounts. " : ""}Review each destination. Nothing is saved yet.</p>
+          <p>{matched ? matched + " of " + rows.length + " matched to existing accounts. " : ""}Review each destination before importing.</p>
         </div>
+        <DecisionAssist advisor={advisor} accounts questions={rows.flatMap(accountQuestions)} disabled={w.stale || w.checking} />
         <button className="btn btn-sm" disabled={w.checking || !w.isWritable} onClick={connect}><Icon name="plus" size={13} /> Connect a bank</button>
       </header>
+      {hints.length > 1 && <details className="migration-cutoff account-hints">
+        <summary>{countLabel(hints.length, "suggested account type")} · Review together</summary>
+        {hints.map(({ account, hint }) => <p key={account.name}><strong>{account.name}</strong> · {typeLabel(account.asset_kind ?? account.account_type)} → {typeLabel(hint.label)} · {confidence(hint)}</p>)}
+        <button className="btn btn-sm" disabled={w.stale || w.checking || !!advisor.running} onClick={applyTypes}>Use {hints.length} suggested types</button>
+        <p>You’ll still confirm each account. Closing dates and existing accounts stay unchanged.</p>
+      </details>}
       <div className="match-workspace" data-single={rows.length === 1}>
         {rows.length > 1 && <aside className="match-sidebar" aria-label="Account review">
           <div className="match-progress">
@@ -99,7 +132,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
                 data-state={w.isReviewed(a) ? "reviewed" : !a.target || a.issues?.length ? "attention" : "open"}
                 onClick={() => setCurrent(a.name)}>
                 <span className="match-index">{w.isReviewed(a) ? <Icon name="check" size={15} /> : !a.target || a.issues?.length ? "!" : index + 1}</span>
-                <span><strong>{a.name}</strong><small>{shortDestination(a, accounts)}</small></span>
+                <span><strong>{a.name}</strong><small>{typeHint(a, advisor) && a.target === "new" ? "Suggested · " + typeLabel(typeHint(a, advisor)!.label) : shortDestination(a, accounts)}</small></span>
               </button>
             ))}
             {!shown.length && <p>No matching accounts.</p>}
@@ -110,7 +143,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
             <span>Monarch · Account {index + 1} of {rows.length}</span>
             {w.isReviewed(active) && <span className="match-done"><Icon name="check" size={14} /> Reviewed</span>}
           </h3>
-          <AccountRow key={active.name} w={w} account={active} plan={plan} />
+          <AccountRow key={active.name} advisor={advisor} w={w} account={active} plan={plan} />
           {issues.length > 0 && <div className="migration-note warning" role="alert">{issues.join(" ")}</div>}
           {plan.warnings.length > 0 && <Diagnostics plan={plan} />}
           <footer className="migration-actions">
@@ -128,7 +161,12 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
   );
 }
 
-function AccountRow({ w, account: a, plan }: { w: Wizard; account: MonarchAccount; plan: MonarchPreview }) {
+function AccountRow({ w, account: a, plan, advisor }: { w: Wizard; account: MonarchAccount; plan: MonarchPreview; advisor: Advisor }) {
+  const meta = a.metadata;
+  const hint = typeHint(a, advisor);
+  const status = advisor.answer(accountQuestions(a).find((q) => q.kind === "closure"));
+  const likelyClosed = status?.label === "closed" && status.confidence >= (advisor.provider?.minimum ?? 1);
+  const closure = meta?.status === "closed" || meta?.closed_label || likelyClosed;
   const local = Object.hasOwn(w.input.mappings, a.name) ? w.input.mappings[a.name] : undefined;
   const target = (!w.stale && !w.checking ? a.target : local?.target ?? a.target) ?? "";
   const joinable = plan.accounts.filter((other) => other.name !== a.name && other.target === "new");
@@ -140,7 +178,7 @@ function AccountRow({ w, account: a, plan }: { w: Wizard; account: MonarchAccoun
   const active = target && target !== "skip";
   const multiple = selected && plan.accounts.some((other) => other.name !== a.name && other.target === selected.id);
   const type = local?.account_type ?? a.account_type;
-  const asset = local?.asset_kind !== undefined ? local.asset_kind : a.asset_kind;
+  const asset = local?.account_type ? local.asset_kind ?? null : a.asset_kind;
   const inverted = local?.invert_balances ?? a.invert_balances;
   const skipBalances = local?.skip_balances ?? a.skip_balances;
   const positiveDebt = ["credit", "loan", "mortgage"].includes(a.account_type) && (a.latest_balance ?? 0) > 0;
@@ -148,8 +186,11 @@ function AccountRow({ w, account: a, plan }: { w: Wizard; account: MonarchAccoun
     const updated = changes.target !== undefined
       ? { target: changes.target }
       : { ...local, target, ...changes };
-    w.edit({ mappings: { ...w.input.mappings, [a.name]: updated },
-      ...(changes.target !== undefined || changes.before !== undefined ? { resolutions: {} } : {}) });
+    const resolutions = { ...w.input.resolutions };
+    if (changes.target !== undefined || changes.before !== undefined) {
+      for (const row of plan.rows) if (row.account_name === a.name) delete resolutions[row.row_index];
+    }
+    w.edit({ mappings: { ...w.input.mappings, [a.name]: updated }, resolutions });
   };
   const candidates = a.candidates ?? [];
   const selectedHint = candidates.find((c) => c.id === target);
@@ -174,6 +215,7 @@ function AccountRow({ w, account: a, plan }: { w: Wizard; account: MonarchAccoun
           <strong>{a.name}{a.source_mask && !a.name.includes(a.source_mask) && " · ••" + a.source_mask}</strong>
           <p>{countLabel(a.transactions, "transaction")} · {countLabel(a.balances, "balance")}</p>
           <p>{a.from}{a.to !== a.from && " – " + a.to}</p>
+          {meta && <p>{[meta.institution, meta.kind, meta.subtype, meta.status === "open" && "Marked open"].filter(Boolean).join(" · ")}</p>}
         </div>
         {a.latest_balance !== null && <div className="match-balance"><span>{inverted ? "Adjusted balance" : "Latest CSV balance"}</span><MoneyCell cents={a.latest_balance} /></div>}
       </div>
@@ -219,14 +261,25 @@ function AccountRow({ w, account: a, plan }: { w: Wizard; account: MonarchAccoun
             ))}
           </div>
         )}
+        {active && meta?.status === "conflict" && <div className="migration-note warning">The account status or closing date conflicts with this history. Verify the date before recording a closing balance.</div>}
+        {active && meta?.status !== "conflict" && closure && <div className="migration-note warning">
+          <strong>{meta?.status === "closed" ? "Marked closed in the export" : "Possibly closed"}</strong>
+          {meta?.closed_on && " · " + meta.closed_on}
+          {likelyClosed && " · Decision API " + confidence(status!)}
+          <p>{meta?.closed_label ? "The account name suggests closure. " : likelyClosed ? "The balance ended at zero at least 90 days before the rest of this export. " : ""}
+            {target === "new" ? a.balances && !skipBalances ? "Check the closing date below." : "This account will start at zero." : "Check that this is the right destination. Hearth won’t close an existing account."}</p>
+        </div>}
         {target === "new" && (
           <>
+            {hint && <div className="migration-note migration-between">
+              <span className="migration-icon-line"><Icon name="sparkles" size={14} /> Decision API suggests {typeLabel(hint.label)} · {confidence(hint)}</span>
+              {hint.label !== (asset ?? type) && <button className="btn btn-sm" disabled={w.checking || w.stale} onClick={() => patch(typeChoice(hint.label))}>Use {typeLabel(hint.label)}</button>}
+            </div>}
             <div className="migration-field-pair">
               <label>Account type
                 <select className="select" aria-label={"Type for " + a.name} value={asset ?? type} onChange={(e) => {
                   const val = e.target.value;
-                  patch(isAssetKind(val) ? { account_type: "other", asset_kind: val }
-                    : { account_type: val as AccountType, asset_kind: null });
+                  patch(typeChoice(val));
                 }}>
                   {Object.entries(accountTypes).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
                   {a.asset_kind !== undefined && <optgroup label="Assets">
@@ -243,13 +296,14 @@ function AccountRow({ w, account: a, plan }: { w: Wizard; account: MonarchAccoun
             </div>
             <p>{a.closed_on ? "Ends with a $0 balance." : a.balances && !skipBalances ? "Starts at the newest balance in the file." : "Starts at $0 until you add a balance."} {asset ? "Update its value in Accounts after import." : "Link a bank later for automatic updates."}</p>
             {a.balances > 0 && !skipBalances && (
-              <details className="migration-cutoff">
+              <details className="migration-cutoff" open={closure || undefined}>
                 <summary>{a.closed_on ? "Closed on " + a.closed_on : "Was this account closed?"}</summary>
                 <p>Set a closing date to record a $0 balance and stop carrying the last amount into net worth. Leave blank for an active account.</p>
                 <div className="migration-inline">
                   <input type="date" aria-label={"Closing date for " + a.name} className="input" min={a.to}
                     max={new Date().toISOString().slice(0, 10)} value={local?.closed_on ?? ""}
                     onChange={(e) => patch({ closed_on: e.target.value || null })} />
+                  {meta?.closed_on && meta.closed_on !== local?.closed_on && <button className="btn btn-sm" disabled={w.checking || w.stale} onClick={() => patch({ closed_on: meta.closed_on })}>Use {meta.closed_on}</button>}
                   {local?.closed_on && <button className="migration-link" onClick={() => patch({ closed_on: null })}>Clear</button>}
                 </div>
               </details>

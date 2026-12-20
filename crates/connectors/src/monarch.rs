@@ -58,6 +58,9 @@ pub struct MonarchFile {
 pub struct AccountDetails {
     pub institution: Option<String>,
     pub kind: Option<String>,
+    pub subtype: Option<String>,
+    pub closed: Option<bool>,
+    pub closed_on: Option<String>,
     pub mask: Option<String>,
 }
 
@@ -162,6 +165,16 @@ pub fn parse_monarch_export<R: Read>(
     let account_id = column(&["account id"])?;
     let institution = column(&["institution", "institution name", "financial institution"])?;
     let account_type = column(&["account type"])?;
+    let subtype = column(&["account subtype", "account sub-type", "account sub type"])?;
+    let status = column(&["account status", "account state"])?;
+    let is_closed = column(&["closed", "is closed", "account closed", "is account closed"])?;
+    let closure = column(&[
+        "closed on",
+        "closed date",
+        "date closed",
+        "closure date",
+        "account closed date",
+    ])?;
     let mask = column(&["account mask", "last four", "last 4"])?;
     let currency = column(&["currency"])?;
     let balance = column(&["balance", "account balance"])?;
@@ -182,6 +195,20 @@ pub fn parse_monarch_export<R: Read>(
                         | "institution name"
                         | "financial institution"
                         | "account type"
+                        | "account subtype"
+                        | "account sub-type"
+                        | "account sub type"
+                        | "account status"
+                        | "account state"
+                        | "is closed"
+                        | "closed"
+                        | "account closed"
+                        | "is account closed"
+                        | "closed on"
+                        | "closed date"
+                        | "date closed"
+                        | "closure date"
+                        | "account closed date"
                         | "account mask"
                         | "last four"
                         | "last 4"
@@ -254,15 +281,49 @@ pub fn parse_monarch_export<R: Read>(
         if let Some(id) = field(account_id) {
             file.account_ids.insert((account_name.into(), id.into()));
         }
-        if institution.is_some() || account_type.is_some() || mask.is_some() {
+        if [
+            institution,
+            account_type,
+            subtype,
+            mask,
+            status,
+            is_closed,
+            closure,
+        ]
+        .iter()
+        .any(Option::is_some)
+        {
+            // Never interpret a transaction's generic Status (e.g. settled)
+            // as account status. Preserve conflicting account hints for review.
+            let parse_status = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
+                "closed" | "cancelled" | "canceled" | "paid off" | "true" | "yes" | "1" => {
+                    Some(true)
+                }
+                "open" | "active" | "false" | "no" | "0" => Some(false),
+                _ => None,
+            };
+            let flag = field(is_closed).and_then(parse_status);
+            let state = field(status).and_then(parse_status);
             let details = AccountDetails {
                 institution: field(institution).map(str::to_owned),
                 kind: field(account_type).map(str::to_owned),
+                subtype: field(subtype).map(str::to_owned),
+                closed: flag.or(state),
+                closed_on: field(closure).and_then(export_date),
                 mask: field(mask)
                     .map(|s| s.trim_start_matches(['*', '•', 'X', 'x', ' ']))
                     .filter(|s| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()))
                     .map(str::to_owned),
             };
+            if state.is_some() && flag.is_some() && state != flag {
+                file.details.insert((
+                    account_name.into(),
+                    AccountDetails {
+                        closed: state,
+                        ..Default::default()
+                    },
+                ));
+            }
             file.details.insert((account_name.into(), details));
         }
         if kind == Balances {

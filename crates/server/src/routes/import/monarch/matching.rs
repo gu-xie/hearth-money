@@ -75,7 +75,11 @@ impl<'a> Index<'a> {
             .min_by_key(|t| (t.is_pending, key(&t.raw_name) != key(&inc.raw_name)))
     }
 
-    fn possible(&self, item: &Candidate, inc: &ConnectorTransaction) -> Option<&'a Transaction> {
+    fn possible(
+        &self,
+        item: &Candidate,
+        inc: &ConnectorTransaction,
+    ) -> Option<(&'a Transaction, bool)> {
         let mut candidates = Vec::new();
         for diff in -3..=3 {
             let Some(day) = item.day.checked_add_signed(chrono::Duration::days(diff)) else {
@@ -117,10 +121,13 @@ impl<'a> Index<'a> {
                 }
             }
         }
+        let unique = candidates
+            .first()
+            .is_some_and(|first| candidates.iter().all(|c| c.0.id == first.0.id));
         candidates
             .into_iter()
             .max_by(|a, b| a.1.total_cmp(&b.1).then(b.2.cmp(&a.2)))
-            .map(|(t, _, _)| t)
+            .map(|(t, _, _)| (t, unique))
     }
 
     // Renamed merchants sometimes share no text with a bank statement. An
@@ -149,9 +156,26 @@ impl<'a> Index<'a> {
     }
 }
 
+// Nearby options and accepted comparisons use the same revision. A saved
+// explicit pick must be rechecked after settlement or another ledger edit.
+fn bind_comparison(
+    matched: &mut MatchedRow,
+    tx: Option<&Transaction>,
+    ledger: &Ledger,
+    reason: &str,
+) -> ApiResult<()> {
+    matched.revision = Some(hex::encode(Sha256::digest(serde_json::to_vec(&(
+        &*matched,
+        tx.map(|t| (t.is_pending, protected(t, ledger))),
+        reason,
+    ))?)));
+    Ok(())
+}
+
 fn comparison(tx: &Transaction, classifier: &Classifier<'_>) -> MatchedRow {
     MatchedRow {
         id: tx.id.clone(),
+        revision: None,
         date: tx.posted_date.clone(),
         merchant: tx.merchant_name.clone(),
         amount_cents: tx.amount_cents,
@@ -525,6 +549,26 @@ impl Plan {
                 item.found = Some((tx, "exact"));
             }
         }
+        // Count possible contenders before a choice reserves a bank entry.
+        // A one-sided unique match isn't safe for bulk handling if another
+        // incoming payment could also claim that entry.
+        let mut contenders: HashMap<&str, usize> = HashMap::new();
+        if !index.by_day.is_empty() {
+            for item in candidates.iter().filter(|item| item.found.is_none()) {
+                let cents = sources[item.index].tx.amount_cents;
+                for diff in -3..=3 {
+                    let Some(day) = item.day.checked_add_signed(chrono::Duration::days(diff))
+                    else {
+                        continue;
+                    };
+                    if let Some(rows) = index.by_day.get(&(item.account.clone(), day, cents)) {
+                        for t in rows.iter().filter(|t| index.eligible(item, t)) {
+                            *contenders.entry(t.id.as_str()).or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
         let mut write_by_row: HashMap<usize, usize> = HashMap::new();
         for item in candidates {
             let i = item.index;
@@ -545,7 +589,13 @@ impl Plan {
             let mut reason = item.found.map(|(_, why)| why).unwrap_or("new");
             let mut review = false;
             if found.is_none() {
-                if let Some(t) = index.possible(&item, inc) {
+                if let Some((t, unique)) = index.possible(&item, inc) {
+                    row.bulk_eligible = unique
+                        && contenders.get(t.id.as_str()) == Some(&1)
+                        && original.is_none()
+                        && !t.is_pending
+                        && inc.amount_cents == t.amount_cents
+                        && !protected(t, ledger);
                     found = Some(t);
                     reason = "possible";
                     review = true;
@@ -553,6 +603,7 @@ impl Plan {
                     let prev = &sources[previous].tx;
                     row.matched = Some(MatchedRow {
                         id: format!("row-{previous}"),
+                        revision: None,
                         date: prev.posted_date.clone(),
                         merchant: prev.merchant_name.clone(),
                         amount_cents: prev.amount_cents,
@@ -565,7 +616,11 @@ impl Plan {
             let decision = input.resolutions.get(&i);
             if found.is_none() && !review && original.is_none() {
                 let nearby = index.nearby(&item, inc.amount_cents);
-                row.nearby = nearby.iter().map(|t| comparison(t, &classifier)).collect();
+                for t in &nearby {
+                    let mut option = comparison(t, &classifier);
+                    bind_comparison(&mut option, Some(t), ledger, "picked")?;
+                    row.nearby.push(option);
+                }
                 if let Some(choice) = decision.filter(|d| d.action == Resolution::Pick) {
                     found = nearby.into_iter().find(|t| t.id == choice.match_id);
                     if found.is_some() {
@@ -588,13 +643,23 @@ impl Plan {
                     reason = choice;
                 }
             }
+            if let Some(matched) = &mut row.matched {
+                // Bind a long-lived draft decision to the comparison the user
+                // saw, even when a bank keeps the same ID through settlement.
+                if !matches!(reason, "saved" | "saved_changed") {
+                    bind_comparison(matched, found, ledger, reason)?;
+                }
+            }
             if !matches!(reason, "saved" | "saved_changed")
                 && decision.is_some_and(|d| {
-                    (d.action == Resolution::Pick && reason != "picked")
+                    d.match_revision.as_ref().is_some_and(|expected| {
+                        row.matched.as_ref().and_then(|m| m.revision.as_ref()) != Some(expected)
+                    }) || (d.action == Resolution::Pick && reason != "picked")
                         || (d.action == Resolution::Match && row.matched.is_none())
                 })
             {
                 row.reason = "unavailable";
+                row.resolution = None;
                 row.status = "review";
                 self.preview.summary.needs_review += 1;
                 self.preview.rows[i] = row;

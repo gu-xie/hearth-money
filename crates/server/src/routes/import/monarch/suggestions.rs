@@ -134,6 +134,7 @@ pub(super) struct Candidate {
 struct Rank {
     saved: bool,
     strong_signals: u8,
+    corroborated: bool,
     linked: bool,
     exact: bool,
     suffix: bool,
@@ -227,7 +228,9 @@ pub(super) fn suggest(
     details: Option<&BTreeSet<AccountDetails>>,
 ) -> Suggestion {
     let items = || details.into_iter().flatten();
-    let kind_text = single(items().filter_map(|d| d.kind.as_deref()))
+    let kind_text = single(items().filter_map(|d| d.subtype.as_deref()))
+        .filter(|s| monarch_type_hint(s).is_some())
+        .or_else(|| single(items().filter_map(|d| d.kind.as_deref())))
         .filter(|s| monarch_type_hint(s).is_some())
         .unwrap_or(label);
     let asset = monarch_asset_kind(kind_text);
@@ -238,7 +241,8 @@ pub(super) fn suggest(
     // identity or historical evidence before suggesting a destination.
     let closed = ["closed", "canceled", "cancelled", "retired"]
         .iter()
-        .any(|s| tokens.contains(*s));
+        .any(|s| tokens.contains(*s))
+        || items().any(|d| d.closed == Some(true) || d.closed_on.is_some());
     let issuer = institution.map(words);
     let mask = single(items().filter_map(|d| d.mask.as_deref())).or_else(|| {
         if asset.is_some() {
@@ -319,6 +323,7 @@ pub(super) fn suggest(
         let overlap = transactions >= 2 || varied || (transactions > 0 && balances > 0);
         let rank = Rank {
             saved,
+            corroborated: linked || suffix || overlap,
             strong_signals: [linked, exact, suffix, overlap]
                 .into_iter()
                 .map(u8::from)
@@ -352,7 +357,7 @@ pub(super) fn suggest(
             "ambiguous"
         }
     } else if let Some(top) =
-        first.filter(|c| c.rank.recommendable() && (!closed || c.rank.strong_signals > 0))
+        first.filter(|c| c.rank.recommendable() && (!closed || c.rank.corroborated))
     {
         let ambiguous = candidates.iter().skip(1).any(|other| {
             // A duplicated name or suffix can be separated by more evidence.
@@ -432,7 +437,7 @@ pub(super) async fn bank_match(
     let metadata = BTreeSet::from([AccountDetails {
         kind: Some(source.account_type.as_str().to_string()),
         mask: source.mask,
-        institution: None,
+        ..Default::default()
     }]);
     let matches = suggest(&ledger, &label, history.get(&label), None, Some(&metadata));
     let selection = matches.suggested_id.or(matches.target);

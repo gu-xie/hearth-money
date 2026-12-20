@@ -18,6 +18,72 @@ struct SourceSummary {
     latest: Option<(String, i64)>,
 }
 
+#[derive(Debug, Serialize)]
+pub(super) struct Metadata {
+    institution: Option<String>,
+    kind: Option<String>,
+    subtype: Option<String>,
+    status: &'static str,
+    closed_on: Option<String>,
+    closed_label: bool,
+    ended_early: bool,
+}
+
+fn metadata(
+    group: &SourceSummary,
+    details: Option<&BTreeSet<AccountDetails>>,
+    horizon: &str,
+) -> Metadata {
+    let rows = || details.into_iter().flatten();
+    let one = |field: fn(&AccountDetails) -> Option<&str>| {
+        let mut values = rows().filter_map(field);
+        let first = values.next()?;
+        values
+            .all(|v| v.eq_ignore_ascii_case(first))
+            .then(|| first.chars().take(120).collect())
+    };
+    let closed_label = key(&group.name)
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| matches!(word, "closed" | "cancelled" | "canceled" | "retired"));
+    let open = rows().any(|r| r.closed == Some(false));
+    let closed = rows().any(|r| r.closed == Some(true) || r.closed_on.is_some());
+    let date = one(|d| d.closed_on.as_deref());
+    let invalid_date = rows().any(|d| d.closed_on.is_some())
+        && date.as_ref().is_none_or(|d: &String| {
+            d < &group.last
+                || d > &Utc::now().date_naive().to_string()
+                || group
+                    .latest
+                    .as_ref()
+                    .is_some_and(|(day, value)| day == d && *value != 0)
+        });
+    let status = if invalid_date || (open && (closed || closed_label)) {
+        "conflict"
+    } else if open {
+        "open"
+    } else if closed {
+        "closed"
+    } else {
+        "unknown"
+    };
+    // Compare against the export coverage, not the wall clock. An old
+    // download by itself says nothing about whether the account is closed.
+    let ended_early = horizon
+        .parse::<NaiveDate>()
+        .ok()
+        .zip(group.last.parse::<NaiveDate>().ok())
+        .is_some_and(|(end, last)| (end - last).num_days() >= 90);
+    Metadata {
+        institution: one(|d| d.institution.as_deref()),
+        kind: one(|d| d.kind.as_deref()),
+        subtype: one(|d| d.subtype.as_deref()),
+        closed_on: date.filter(|_| status == "closed"),
+        status,
+        closed_label,
+        ended_early,
+    }
+}
+
 fn summarize(sources: &Sources) -> BTreeMap<String, SourceSummary> {
     let mut groups = BTreeMap::new();
     let mut add = |name: &str, date: &str, balance: Option<i64>| {
@@ -157,7 +223,14 @@ impl Plan {
         };
         let mut grouped = Vec::new();
         let mut source_labels = HashMap::new();
-        for (label, group) in summarize(sources) {
+        let groups = summarize(sources);
+        let horizon = groups
+            .values()
+            .map(|g| g.last.as_str())
+            .max()
+            .unwrap_or_default()
+            .to_string();
+        for (label, group) in groups {
             let saved_name = ledger
                 .aliases
                 .get(&label)
@@ -304,6 +377,7 @@ impl Plan {
                 .and_then(|m| m.visibility)
                 .unwrap_or(AccountVisibility::Shared);
             let mut info = AccountPlan {
+                metadata: metadata(&group, sources.details.get(&label), &horizon),
                 name: group.name.clone(),
                 source_mask: source_mask.clone(),
                 target: selected.clone(),
