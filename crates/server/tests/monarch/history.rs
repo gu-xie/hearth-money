@@ -1905,8 +1905,18 @@ async fn pending_density_does_not_hide_valid_tipped_match() {
                  VALUES (?1, 'acct-checking', ?1, ?2, ?3, ?4, ?4, 1, ?2, ?2)",
             )
             .unwrap();
-        // 64 unrelated -$1.00 authorizations on the posting date (within the $50
-        // absolute tip cap, but outside the 25% tip tolerance for -$12.00!).
+        // 64 unrelated -$9.59 authorizations on the posting date (1 cent below
+        // the exact 25% tip boundary -$9.60 for a -$12.00 posting) and 64
+        // unrelated -$1.00 authorizations must consume zero scan budget.
+        for i in 0..64usize {
+            stmt.execute(rusqlite::params![
+                format!("unrelated-boundary-{i}"),
+                "2025-04-02",
+                -959_i64,
+                format!("Boundary Store {i}"),
+            ])
+            .unwrap();
+        }
         for i in 0..64usize {
             stmt.execute(rusqlite::params![
                 format!("unrelated-dollar-{i}"),

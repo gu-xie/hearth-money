@@ -23,10 +23,13 @@ fn pending_amount_bounds(posted_cents: i64, cfg: &ReconcileConfig) -> (i64, i64)
         } else {
             posted_abs
         };
-        let min_abs = posted_abs
+        let mut min_abs = posted_abs
             .saturating_sub(cfg.tip_tolerance_max_cents)
             .max(pct_floor.saturating_sub(1))
             .max(1);
+        while min_abs < posted_abs && !amount_matches_pending(-min_abs, posted_cents, cfg) {
+            min_abs += 1;
+        }
         (posted_cents, -min_abs)
     } else {
         (posted_cents, posted_cents)
