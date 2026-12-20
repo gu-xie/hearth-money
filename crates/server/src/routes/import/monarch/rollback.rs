@@ -49,6 +49,7 @@ const TABLES: &[Table] = &[
         &[],
     ),
     Table::new("monarch_pending_history", "transaction_id", None, &[]),
+    Table::new("monarch_statement_merchants", "transaction_id", None, &[]),
     Table::new("transaction_tags", "transaction_id", Some("tag_id"), &[]),
     Table::new(
         "monarch_account_links",
@@ -364,7 +365,7 @@ fn lost_access(conn: &Connection, id: &str, user: &str) -> ApiResult<bool> {
         "WITH touched(account_id) AS (
             SELECT key1 FROM monarch_import_changes WHERE import_id=?1 AND entity IN ('accounts','monarch_manual_accounts','monarch_transaction_links')
             UNION SELECT t.account_id FROM monarch_import_changes c JOIN transactions t ON t.id=c.key1
-              WHERE c.import_id=?1 AND c.entity IN ('transactions','transaction_tags','monarch_pending_history')
+              WHERE c.import_id=?1 AND c.entity IN ('transactions','transaction_tags','monarch_pending_history','monarch_statement_merchants')
             UNION SELECT b.account_id FROM monarch_import_changes c JOIN account_balances b ON b.id=c.key1
               WHERE c.import_id=?1 AND c.entity='account_balances'
             UNION SELECT l.account_id FROM monarch_import_changes c JOIN monarch_account_links l ON l.user_id=c.key1 AND l.source_name=c.key2
@@ -395,9 +396,16 @@ pub(super) fn preview(
     let mut blockers = vec![];
     let expected: BTreeMap<String, String> = serde_json::from_str(digest)?;
     let current = digests(conn, id)?;
+    let legacy_missing_snapshots = !expected.contains_key("manual_balance_snapshots")
+        && current.contains_key("manual_balance_snapshots");
+    let expected_matches_current = expected.iter().all(|(k, v)| current.get(k) == Some(v))
+        && current.keys().all(|k| {
+            expected.contains_key(k)
+                || (legacy_missing_snapshots && k == "manual_balance_snapshots")
+        });
     if effects.is_empty() {
         blockers.push("This import did not change any ledger data.".into());
-    } else if expected != current || lost_access(conn, id, user)? {
+    } else if !expected_matches_current || lost_access(conn, id, user)? {
         let mut changed_keys: Vec<_> = expected
             .iter()
             .filter(|(k, v)| current.get(*k) != Some(*v))
@@ -429,10 +437,7 @@ pub(super) fn preview(
                 format!("Later changes affect {changed}. Hearth can’t undo this batch without risking those changes.")
             });
         }
-    } else if !expected.contains_key("manual_balance_snapshots")
-        && current.contains_key("manual_balance_snapshots")
-        && has_legacy_manual_balance_conflict(conn, id)?
-    {
+    } else if legacy_missing_snapshots && has_legacy_manual_balance_conflict(conn, id)? {
         blockers.push(
             "Later balance snapshots affect a manual account whose current balance this import updated. Undo the newer import or remove those snapshots first.".into(),
         );

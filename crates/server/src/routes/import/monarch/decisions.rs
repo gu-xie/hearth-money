@@ -295,13 +295,18 @@ pub(super) async fn review(
             })
         })
         .collect::<Vec<_>>();
+    let permits_needed: u32 = if config.mode == DecisionRouterMode::Compare && !info.demo {
+        2
+    } else {
+        1
+    };
     let semaphore = Arc::clone(&state.decision_semaphore);
     let answers: BTreeMap<_, _> = stream::iter(unique)
         .map(|(key, request)| {
             let provider = router.clone();
             let semaphore = Arc::clone(&semaphore);
             async move {
-                let Ok(_permit) = semaphore.acquire_owned().await else {
+                let Ok(_permit) = semaphore.acquire_many_owned(permits_needed).await else {
                     return (key, None);
                 };
                 let answer = provider

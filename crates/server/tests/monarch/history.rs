@@ -1221,3 +1221,409 @@ async fn scale_benchmark_10k_rows_and_500_pending() {
     println!("BENCHMARK: 10k rows + 500 pending -> cold_preview={cold_ms}ms, cached_token_preview={cached_ms}ms");
     assert!(cold_ms < 5_000, "cold preview too slow: {cold_ms}ms");
 }
+
+#[tokio::test]
+async fn m1_two_session_identical_idless_merge_surfaces_saved_separate_conflict() {
+    let (state, app) = fixture();
+    let two_rows = json!({
+        "files":[csv("Date,Account,Merchant,Amount\n2025-03-10,Spending,Corner Cafe,-7.50\n2025-03-10,Spending,Corner Cafe,-7.50")],
+        "mappings":{"Spending":{"target":"acct-checking"}}
+    });
+    let initial = preview(&app, &two_rows).await;
+    assert_eq!(initial["rows"][1]["reason"], "identical");
+    let first_match = &initial["rows"][1]["matched"];
+
+    // Session B saves Separate for the second identical ID-less row.
+    let mut session_b = two_rows.clone();
+    session_b["resolutions"] = json!({
+        "1": {"action": "separate", "match_id": first_match["id"]}
+    });
+    let p_b = preview(&app, &session_b).await;
+    assert_eq!(p_b["summary"]["needs_review"], 0, "{p_b}");
+
+    // Session A merges both identical rows into a single transaction.
+    let mut session_a = two_rows.clone();
+    session_a["resolutions"] = json!({
+        "1": {"action": "match", "match_id": first_match["id"]}
+    });
+    let p_a = preview(&app, &session_a).await;
+    assert_eq!(p_a["summary"]["needs_review"], 0, "{p_a}");
+    commit(&app, &session_a, &p_a, StatusCode::OK).await;
+    assert_eq!(
+        count(
+            &state,
+            "SELECT count(*) FROM monarch_transaction_links WHERE account_id='acct-checking'"
+        ),
+        2
+    );
+
+    // Reopening Session B must surface saved_changed instead of silently returning repeated.
+    let reopened = preview(&app, &session_b).await;
+    assert_eq!(reopened["rows"][1]["status"], "review", "{reopened}");
+    assert_eq!(reopened["rows"][1]["reason"], "saved_changed", "{reopened}");
+    assert!(reopened["summary"]["needs_review"].as_u64().unwrap() >= 1);
+    commit(&app, &session_b, &reopened, StatusCode::BAD_REQUEST).await;
+
+    // Acknowledging (clearing the superseded resolution) succeeds cleanly.
+    let mut ack = session_b.clone();
+    ack["resolutions"] = json!({});
+    let p_ack = preview(&app, &ack).await;
+    assert_eq!(p_ack["summary"]["needs_review"], 0, "{p_ack}");
+    commit(&app, &ack, &p_ack, StatusCode::OK).await;
+}
+
+#[tokio::test]
+async fn m3_hearth_side_merchant_from_statement_persists_across_imports_and_purges_cleanly() {
+    let (state, app) = fixture();
+    // Import 1: sparse Original-Statement-only transaction.
+    let import1 = json!({
+        "files":[csv("Date,Account,Original Statement,Amount,Merchant\n2025-02-10,Spending,RAW POS COFFEE #12,-4.50,")],
+        "mappings":{"Spending":{"target":"acct-checking"}}
+    });
+    let p1 = preview(&app, &import1).await;
+    assert_eq!(p1["rows"][0]["merchant_from_statement"], true);
+    commit(&app, &import1, &p1, StatusCode::OK).await;
+    assert_eq!(count(&state, "SELECT count(*) FROM monarch_statement_merchants"), 1);
+
+    // Import 2: a second file with a real Merchant matching Import 1 on a close date.
+    let import2 = json!({
+        "files":[csv("Date,Account,Merchant,Amount,ID\n2025-02-11,Spending,Raw Pos Coffee,-4.50,real-2")],
+        "mappings":{"Spending":{"target":"acct-checking"}}
+    });
+    let p2 = preview(&app, &import2).await;
+    assert_eq!(p2["rows"][0]["status"], "review", "{p2}");
+    assert_eq!(p2["rows"][0]["reason"], "possible", "{p2}");
+    assert_eq!(
+        p2["rows"][0]["matched"]["merchant_from_statement"], true,
+        "{p2}"
+    );
+
+    // Purging Import 1 cleanly removes the provenance row without FK violations.
+    let batch = list(&app).await[0].clone();
+    let pp = purge(&app, &batch, None, StatusCode::OK).await;
+    assert_eq!(pp["blockers"], json!([]), "{pp}");
+    purge(&app, &batch, Some(&pp["revision"]), StatusCode::OK).await;
+    assert_eq!(count(&state, "SELECT count(*) FROM monarch_statement_merchants"), 0);
+    assert_eq!(
+        count(&state, "SELECT count(*) FROM pragma_foreign_key_check"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn m7_m8_dense_same_day_bucket_and_pending_scan_stay_bounded() {
+    let (state, app) = fixture();
+    {
+        let mut db = state.lock_db().unwrap();
+        let tx = db.conn_mut().transaction().unwrap();
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, raw_name, merchant_name, is_pending, created_at, updated_at)
+                 VALUES (?1, 'acct-checking', ?1, '2025-04-01', ?2, ?3, ?3, ?4, '2025-04-01', '2025-04-01')",
+            )
+            .unwrap();
+        for i in 0..500usize {
+            stmt.execute(rusqlite::params![
+                format!("same-{i}"),
+                -1500_i64,
+                format!("Merchant {i}"),
+                0_i64
+            ])
+            .unwrap();
+        }
+        // 200 pending rows ALL on the same date, mostly non-matching amounts.
+        for i in 0..200usize {
+            stmt.execute(rusqlite::params![
+                format!("dpend-{i}"),
+                -(2000 + i as i64 * 10),
+                format!("Pending {i}"),
+                1_i64
+            ])
+            .unwrap();
+        }
+        drop(stmt);
+        tx.commit().unwrap();
+    }
+
+    let mut csv_data = String::from("Date,Account,Merchant,Amount,ID\n");
+    for i in 0..100usize {
+        csv_data.push_str(&format!(
+            "2025-04-01,Spending,Incoming {i},-15.00,inc-{i}\n"
+        ));
+    }
+    let mut input = json!({
+        "files":[csv(&csv_data)],
+        "mappings":{"Spending":{"target":"acct-checking"}}
+    });
+
+    let t0 = std::time::Instant::now();
+    let p = preview(&app, &input).await;
+    let cold_ms = t0.elapsed().as_millis();
+    assert_eq!(p["rows"][0]["reason"], "ambiguous", "{p}");
+
+    // Repeated single-row edits must remain fast.
+    let t1 = std::time::Instant::now();
+    for i in 0..5usize {
+        input["resolutions"] = json!({
+            i.to_string(): {"action": "separate", "match_id": "ambiguous"}
+        });
+        let _ = preview(&app, &input).await;
+    }
+    let edits_ms = t1.elapsed().as_millis();
+    println!("DENSE BENCHMARK: 500 same-day + 200 same-day pending -> cold={cold_ms}ms, 5_edits={edits_ms}ms");
+    assert!(cold_ms < 2_000, "dense cold preview too slow: {cold_ms}ms");
+    assert!(edits_ms < 2_000, "dense edits too slow: {edits_ms}ms");
+}
+
+#[tokio::test]
+async fn m6_posted_date_validated_on_create_and_neutralized_on_csv_export() {
+    let (state, app) = fixture();
+    // POST /api/v1/transactions must reject invalid/formula-prefixed posted_date.
+    let bad_req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/transactions")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "account_id": "acct-checking",
+                "posted_date": "=1+1",
+                "amount_cents": -100,
+                "merchant_name": "Evil"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Direct SQLite insert with formula-prefixed posted_date must be neutralized on export.
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute_batch(
+            "DELETE FROM transactions;
+             INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, raw_name, merchant_name, notes, created_at, updated_at)
+             VALUES ('pd1', 'acct-checking', 'fppd1', '=1+1', -4250, 'Store', 'Store', 'ok', '2025-03-01', '2025-03-01');",
+        )
+        .unwrap();
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/v1/export/csv")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(to_bytes(resp.into_body(), 1024 * 1024).await.unwrap().to_vec())
+        .unwrap();
+    assert!(body.contains("'=1+1,"), "{body}");
+    assert!(body.contains(",-42.50,"), "{body}");
+}
+
+#[tokio::test]
+async fn preview_reports_uncapped_invalid_rows_while_capping_warnings() {
+    let (_state, app) = fixture();
+    let mut content = String::from("Date,Account,Merchant,Amount\n");
+    for i in 0..1_000usize {
+        content.push_str(&format!("bad-date-{i},Spending,Store,-10.00\n"));
+    }
+    content.push_str("2025-03-01,Spending,Valid Coffee,-5.00\n");
+    let input = json!({
+        "files":[csv(&content)],
+        "mappings":{"Spending":{"target":"acct-checking"}}
+    });
+    let p = preview(&app, &input).await;
+    assert_eq!(p["summary"]["invalid_rows"], 1_000, "{p}");
+    assert_eq!(p["summary"]["new_rows"], 1, "{p}");
+    assert!(
+        p["warnings"].as_array().unwrap().len() <= 101,
+        "warnings not bounded: {}",
+        p["warnings"].as_array().unwrap().len()
+    );
+}
+
+#[tokio::test]
+async fn legacy_digest_without_manual_balance_snapshots_allows_clean_purge_and_blocks_conflict() {
+    let setup = |backfill: bool| async move {
+        let (state, app) = fixture();
+        state
+            .lock_db()
+            .unwrap()
+            .conn()
+            .execute_batch(
+                "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, created_at, updated_at)
+                 VALUES ('manual-leg', 'user-alex', 'shared', 'Legacy Cash', 'Manual', 'cash', 'USD', 5000, 1, '2025-01-01', '2025-01-01');
+                 INSERT INTO account_balances VALUES ('leg-init', 'manual-leg', '2025-01-01', 5000, 'manual');",
+            )
+            .unwrap();
+        let import_a = json!({
+            "files":[csv("Date,Account,Balance\n2025-01-31,Legacy Cash,100.00")],
+            "mappings":{"Legacy Cash":{"target":"manual-leg"}}
+        });
+        let p_a = preview(&app, &import_a).await;
+        commit(&app, &import_a, &p_a, StatusCode::OK).await;
+        let batch_a = list(&app).await[0].clone();
+
+        // Strip manual_balance_snapshots from stored digest to simulate a legacy journal.
+        let id = batch_a["id"].as_str().unwrap();
+        let stored: String = state
+            .lock_db()
+            .unwrap()
+            .conn()
+            .query_row("SELECT digest FROM monarch_imports WHERE id=?1", [id], |r| r.get(0))
+            .unwrap();
+        let mut parsed: serde_json::Map<String, Value> = serde_json::from_str(&stored).unwrap();
+        assert!(parsed.remove("manual_balance_snapshots").is_some());
+        state
+            .lock_db()
+            .unwrap()
+            .conn()
+            .execute(
+                "UPDATE monarch_imports SET digest=?1 WHERE id=?2",
+                rusqlite::params![serde_json::to_string(&parsed).unwrap(), id],
+            )
+            .unwrap();
+
+        if backfill {
+            state
+                .lock_db()
+                .unwrap()
+                .conn()
+                .execute(
+                    "INSERT INTO account_balances VALUES ('leg-mid', 'manual-leg', '2025-01-15', 7000, 'manual')",
+                    [],
+                )
+                .unwrap();
+        }
+        (state, app, batch_a)
+    };
+
+    // (a) Clean legacy journal -> purge SUCCEEDS.
+    let (state_ok, app_ok, batch_ok) = setup(false).await;
+    let clean = purge(&app_ok, &batch_ok, None, StatusCode::OK).await;
+    assert_eq!(clean["blockers"], json!([]), "{clean}");
+    purge(&app_ok, &batch_ok, Some(&clean["revision"]), StatusCode::OK).await;
+    assert_eq!(
+        count(
+            &state_ok,
+            "SELECT current_balance_cents FROM accounts WHERE id='manual-leg'"
+        ),
+        5000
+    );
+
+    // (b) Legacy journal with backfilled manual snapshot -> purge BLOCKED.
+    let (_state_blk, app_blk, batch_blk) = setup(true).await;
+    let blocked = purge(&app_blk, &batch_blk, None, StatusCode::OK).await;
+    assert_ne!(blocked["blockers"], json!([]), "{blocked}");
+    let msg = blocked["blockers"][0].as_str().unwrap_or_default();
+    assert!(msg.to_lowercase().contains("balance snapshot"), "{blocked}");
+}
+
+#[tokio::test]
+async fn draft_quota_counts_utf8_bytes_not_characters() {
+    let (state, app) = fixture();
+    // Seed a draft whose choices_json has ~16.8M chars of 4-byte emoji (~67.2 MiB UTF-8 > 64 MiB),
+    // which would pass if SQLite length() counted characters instead of bytes.
+    let emojis = "\u{1F980}".repeat(16_800_000);
+    assert!(emojis.chars().count() < 64 * 1024 * 1024);
+    assert!(emojis.len() > 64 * 1024 * 1024);
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute(
+            "INSERT INTO monarch_imports (id, user_id, version, updated_at, name, file_count, choices_json, progress_json)
+             VALUES ('big-utf8', 'user-alex', 1, '2025-03-01T00:00:00Z', 'utf8', 1, ?1, '{}')",
+            [&emojis],
+        )
+        .unwrap();
+    let input = json!({
+        "files":[csv("Date,Account,Balance\n2025-03-01,Spending,100")]
+    });
+    let err = call(
+        &app,
+        HISTORY,
+        Some(json!({"input": input, "progress": {"step": "accounts"}})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let msg = err.to_string();
+    assert!(msg.contains("64 MB"), "{err}");
+}
+
+#[tokio::test]
+async fn compare_mode_respects_eight_request_concurrency_budget() {
+    use axum::routing::post;
+    use hearth_core::config::{DecisionEndpointConfig, DecisionRouterMode};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let (state, app) = fixture();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let in_flight_srv = Arc::clone(&in_flight);
+    let peak_srv = Arc::clone(&peak);
+    let service = Router::new().route(
+        "/decide",
+        post(move || {
+            let in_flight_srv = Arc::clone(&in_flight_srv);
+            let peak_srv = Arc::clone(&peak_srv);
+            async move {
+                let now = in_flight_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                peak_srv.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                in_flight_srv.fetch_sub(1, Ordering::SeqCst);
+                axum::Json(json!({"label": "same", "confidence": 0.95}))
+            }
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/decide", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(socket, service).await.unwrap();
+    });
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.privacy.local_only_mode = true;
+        cfg.ai.decision.mode = DecisionRouterMode::Compare;
+        cfg.ai.decision.primary = Some(DecisionEndpointConfig {
+            provider_id: "cmp-primary".into(),
+            kind: DecisionRouterMode::JevCompatible,
+            endpoint: endpoint.clone(),
+            model: "p".into(),
+            secret_key_name: None,
+        });
+        cfg.ai.decision.shadow = Some(DecisionEndpointConfig {
+            provider_id: "cmp-shadow".into(),
+            kind: DecisionRouterMode::JevCompatible,
+            endpoint,
+            model: "s".into(),
+            secret_key_name: None,
+        });
+    }
+    let disclosure =
+        call(&app, "import/monarch", None, StatusCode::OK).await["decision_review"].clone();
+    assert_eq!(disclosure["mode"], "compare");
+    let questions: Vec<_> = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel"]
+        .iter()
+        .map(|name| json!({"kind": "pair", "monarch": name, "hearth": "Store", "days_apart": 1}))
+        .collect();
+    let res = call(
+        &app,
+        "import/monarch/decisions",
+        Some(json!({"consent": disclosure["revision"], "questions": questions})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(res.as_array().unwrap().len(), 8);
+    let observed_peak = peak.load(Ordering::SeqCst);
+    assert!(
+        observed_peak <= 8,
+        "compare mode exceeded 8 concurrent HTTP calls: peak={observed_peak}"
+    );
+    assert!(
+        observed_peak >= 2,
+        "expected concurrent compare requests, got peak={observed_peak}"
+    );
+    server.abort();
+}

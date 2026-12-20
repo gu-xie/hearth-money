@@ -220,6 +220,7 @@ async fn export_csv(
             let abs = tx.amount_cents.unsigned_abs();
             let amount_str = format!("{sign}{}.{:02}", abs / 100, abs % 100);
 
+            let posted_date = neutralize_csv_cell(&tx.posted_date);
             let merchant = neutralize_csv_cell(&tx.merchant_name);
             let category = neutralize_csv_cell(&cat_name);
             let account = neutralize_csv_cell(&acct_name);
@@ -227,7 +228,7 @@ async fn export_csv(
             let notes = neutralize_csv_cell(&tx.notes);
 
             wtr.write_record([
-                tx.posted_date.as_str(),
+                posted_date.as_ref(),
                 merchant.as_ref(),
                 category.as_ref(),
                 account.as_ref(),

@@ -60,6 +60,8 @@ pub struct MonarchFile {
     pub merchant_from_statement: Vec<bool>,
     pub balances: Vec<MonarchBalanceRow>,
     pub warnings: Vec<String>,
+    /// Total count of rejected/invalid rows, independent of warning truncation.
+    pub invalid_rows: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -246,9 +248,11 @@ pub fn parse_monarch_export<R: Read>(
         merchant_from_statement: Vec::new(),
         balances: Vec::new(),
         warnings: Vec::new(),
+        invalid_rows: 0,
     };
     let mut warnings_truncated = false;
-    let mut push_warning = |warnings: &mut Vec<String>, msg: String| {
+    let mut push_warning = |warnings: &mut Vec<String>, invalid_rows: &mut usize, msg: String| {
+        *invalid_rows += 1;
         if warnings.len() < MAX_MONARCH_WARNINGS {
             warnings.push(msg);
         } else if !warnings_truncated {
@@ -271,6 +275,7 @@ pub fn parse_monarch_export<R: Read>(
         let Ok(record) = record else {
             push_warning(
                 &mut file.warnings,
+                &mut file.invalid_rows,
                 format!("Row {row} has invalid CSV or a different column count."),
             );
             continue;
@@ -285,12 +290,17 @@ pub fn parse_monarch_export<R: Read>(
             name
         } else {
             missing_names = true;
-            push_warning(&mut file.warnings, format!("Row {row} has no account name."));
+            push_warning(
+                &mut file.warnings,
+                &mut file.invalid_rows,
+                format!("Row {row} has no account name."),
+            );
             continue;
         };
         if account_name.len() > MAX_MONARCH_FIELD_BYTES {
             push_warning(
                 &mut file.warnings,
+                &mut file.invalid_rows,
                 format!("Row {row} has an account name that is too long."),
             );
             continue;
@@ -298,6 +308,7 @@ pub fn parse_monarch_export<R: Read>(
         let Some(posted_date) = export_date(&record[date]) else {
             push_warning(
                 &mut file.warnings,
+                &mut file.invalid_rows,
                 format!("Row {row} has an invalid date."),
             );
             continue;
@@ -306,12 +317,17 @@ pub fn parse_monarch_export<R: Read>(
         if field(currency).is_some_and(|s| !s.eq_ignore_ascii_case("USD"))
             || raw.contains(['€', '£'])
         {
-            push_warning(&mut file.warnings, format!("Row {row} is not in USD."));
+            push_warning(
+                &mut file.warnings,
+                &mut file.invalid_rows,
+                format!("Row {row} is not in USD."),
+            );
             continue;
         }
         let Some(cents) = parse_export_amount(raw) else {
             push_warning(
                 &mut file.warnings,
+                &mut file.invalid_rows,
                 format!("Row {row} has an invalid amount."),
             );
             continue;
@@ -376,6 +392,7 @@ pub fn parse_monarch_export<R: Read>(
         let Some(merchant_name) = field(merchant).or_else(|| field(original)) else {
             push_warning(
                 &mut file.warnings,
+                &mut file.invalid_rows,
                 format!("Row {row} has no merchant or original statement."),
             );
             continue;
@@ -387,6 +404,7 @@ pub fn parse_monarch_export<R: Read>(
         {
             push_warning(
                 &mut file.warnings,
+                &mut file.invalid_rows,
                 format!("Row {row} has a text field that exceeds the maximum allowed length."),
             );
             continue;
@@ -671,5 +689,22 @@ mod tests {
         );
         let parsed = parse_monarch_export(csv.as_bytes(), Some("Wallet")).unwrap();
         assert_eq!(parsed.balances[0].account_name, "Wallet");
+    }
+
+    #[test]
+    fn invalid_rows_counter_is_uncapped_while_warnings_stay_bounded() {
+        let mut content = String::from("Date,Account,Merchant,Amount\n");
+        for i in 0..1_000 {
+            content.push_str(&format!("not-a-date-{i},Checking,Store,-10.00\n"));
+        }
+        content.push_str("2025-03-01,Checking,Valid Store,-12.34\n");
+        let parsed = parse_monarch_export(content.as_bytes(), None).unwrap();
+        assert_eq!(parsed.transactions.len(), 1);
+        assert_eq!(parsed.invalid_rows, 1_000);
+        assert!(
+            parsed.warnings.len() <= MAX_MONARCH_WARNINGS + 1,
+            "warnings not bounded: {}",
+            parsed.warnings.len()
+        );
     }
 }

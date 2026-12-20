@@ -180,7 +180,7 @@ impl Plan {
                 },
                 file: 0,
                 original_id: Some(tx.id.clone()),
-                merchant_from_statement: false,
+                merchant_from_statement: ledger.statement_merchants.contains(&tx.id),
             });
         }
         let mut stmt = conn.prepare("SELECT as_of_date, balance_cents FROM account_balances WHERE account_id = ?1 ORDER BY as_of_date")?;

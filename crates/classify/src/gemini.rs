@@ -255,7 +255,7 @@ impl DecisionProvider for GeminiDecisionProvider {
         };
         let wire_req = build_wire_payload(model, req)?;
 
-        let classified = enforce_outbound_policy(
+        let _ = enforce_outbound_policy(
             &self.config.endpoint,
             (self.local_only_check)(),
             &self.config.provider_id,
@@ -276,6 +276,17 @@ impl DecisionProvider for GeminiDecisionProvider {
         if let Some(key) = self.resolve_api_key()? {
             http_req = http_req.header("x-goog-api-key", key.as_str());
         }
+
+        // Re-check live local_only_mode immediately before dispatch in case it
+        // flipped on while credential retrieval blocked on the vault mutex.
+        let classified = enforce_outbound_policy(
+            &self.config.endpoint,
+            (self.local_only_check)(),
+            &self.config.provider_id,
+            "POST",
+            NetworkPurpose::AiDecision,
+            self.audit.as_ref(),
+        )?;
 
         let started = Instant::now();
         let resp = match http_req.send().await {
@@ -379,12 +390,21 @@ impl DecisionProvider for GeminiDecisionProvider {
             self.audit.as_ref(),
         )?;
 
-        let started = Instant::now();
         let mut http_req = self.client.get(&self.config.endpoint);
         if let Some(key) = self.resolve_api_key()? {
             http_req = http_req.header("x-goog-api-key", key.as_str());
         }
 
+        let _ = enforce_outbound_policy(
+            &self.config.endpoint,
+            (self.local_only_check)(),
+            &self.config.provider_id,
+            "GET",
+            NetworkPurpose::HealthCheck,
+            self.audit.as_ref(),
+        )?;
+
+        let started = Instant::now();
         let resp = http_req.send().await?;
         let status = resp.status();
         if let Some(sink) = self.audit.as_ref() {

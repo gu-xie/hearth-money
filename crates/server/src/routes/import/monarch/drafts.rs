@@ -316,7 +316,7 @@ async fn checkpoint(
         ));
     }
     let total_bytes: i64 = tx.query_row(
-        "SELECT COALESCE(SUM(COALESCE(f.bytes,0) + COALESCE(length(i.choices_json),0) + COALESCE(length(i.progress_json),0)), 0)
+        "SELECT COALESCE(SUM(COALESCE(f.bytes,0) + COALESCE(length(CAST(i.choices_json AS BLOB)),0) + COALESCE(length(CAST(i.progress_json AS BLOB)),0)), 0)
          FROM monarch_imports i
          LEFT JOIN monarch_import_files f ON f.import_id=i.id
          WHERE i.user_id=?1 AND i.choices_json IS NOT NULL",

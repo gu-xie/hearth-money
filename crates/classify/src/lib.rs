@@ -251,3 +251,151 @@ pub(crate) fn enforce_outbound_policy(
         Err(err) => Err(ClassifyError::Privacy(err)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hearth_core::config::{DecisionEndpointConfig, DecisionRouterMode};
+    use hearth_core::db::{Database, MasterKey};
+    use hearth_core::privacy::{NetworkLogFilter, NetworkLogger};
+    use hearth_core::types::DecisionKind;
+    use hearth_core::vault::{SecretStore, VaultError};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use zeroize::Zeroizing;
+
+    struct BlockingSecretStore {
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl SecretStore for BlockingSecretStore {
+        fn get(&self, _key: &str) -> Result<Option<Zeroizing<String>>, VaultError> {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            Ok(Some(Zeroizing::new("dummy-secret-key".to_string())))
+        }
+        fn set(&self, _key: &str, _value: &str) -> Result<(), VaultError> {
+            Ok(())
+        }
+        fn delete(&self, _key: &str) -> Result<bool, VaultError> {
+            Ok(false)
+        }
+        fn list_keys(&self) -> Result<Vec<String>, VaultError> {
+            Ok(vec![])
+        }
+    }
+
+    async fn assert_blocked_after_secret_wait(
+        kind: DecisionRouterMode,
+        endpoint: &str,
+        call_health: bool,
+    ) {
+        let db = Arc::new(Mutex::new(
+            Database::open_in_memory(&MasterKey::from_bytes([0x77; 32])).unwrap(),
+        ));
+        let audit: Arc<dyn NetworkAuditSink> = Arc::new(DbNetworkAuditSink::new(Arc::clone(&db)));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let secrets: Arc<dyn SecretStore> = Arc::new(BlockingSecretStore {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let local_only = Arc::new(AtomicBool::new(false));
+        let local_only_check = {
+            let flag = Arc::clone(&local_only);
+            Arc::new(move || flag.load(Ordering::SeqCst))
+        };
+        let cfg = DecisionEndpointConfig {
+            provider_id: format!("test-{kind:?}"),
+            kind,
+            endpoint: endpoint.to_string(),
+            model: "test-model".to_string(),
+            secret_key_name: Some("ai.decision.key".to_string()),
+        };
+        let provider: Arc<dyn DecisionProvider> = match kind {
+            DecisionRouterMode::Jev | DecisionRouterMode::JevCompatible => Arc::new(
+                JevProvider::new(cfg, 3000, false, Some(secrets), Some(audit))
+                    .unwrap()
+                    .with_local_only_check(local_only_check),
+            ),
+            DecisionRouterMode::Gemini => Arc::new(
+                GeminiDecisionProvider::new(cfg, 3000, false, Some(secrets), Some(audit))
+                    .unwrap()
+                    .with_local_only_check(local_only_check),
+            ),
+            DecisionRouterMode::Logprob => Arc::new(
+                LogprobProvider::new(cfg, 3000, false, Some(secrets), Some(audit))
+                    .unwrap()
+                    .with_local_only_check(local_only_check),
+            ),
+            _ => unreachable!(),
+        };
+        let req = DecisionRequest {
+            task: "categorize_transaction".to_string(),
+            kind: DecisionKind::Choice,
+            prompt: "Coffee shop -$5.00".to_string(),
+            labels: vec!["Coffee".to_string(), "Dining".to_string()],
+            context: serde_json::json!({}),
+        };
+        let task = tokio::spawn(async move {
+            if call_health {
+                provider.health_check().await.map(|_| ())
+            } else {
+                provider.decide(&req).await.map(|_| ())
+            }
+        });
+
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("timed out waiting for SecretStore::get entry")
+        })
+        .await
+        .unwrap();
+        local_only.store(true, Ordering::SeqCst);
+        release_tx.send(()).unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("timed out waiting for provider call")
+            .unwrap()
+            .expect_err("must block when local_only_mode flips during secret lookup");
+        assert!(
+            matches!(err, ClassifyError::BlockedByLocalOnly { ref host } if host == "blocked.example.invalid"),
+            "unexpected error for {kind:?} (health={call_health}): {err:?}"
+        );
+        let guard = db.lock().unwrap();
+        let logs = NetworkLogger::list(guard.conn(), &NetworkLogFilter::default()).unwrap();
+        assert_eq!(logs.len(), 1, "expected 1 blocked audit entry for {kind:?} (health={call_health})");
+        assert_eq!(logs[0].privacy_scope, PrivacyScope::Blocked);
+        assert_eq!(logs[0].host, "blocked.example.invalid");
+        assert_eq!(logs[0].bytes_sent, 0);
+        assert_eq!(logs[0].bytes_received, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn h5_all_providers_recheck_local_only_after_secret_retrieval() {
+        for (kind, endpoint) in [
+            (
+                DecisionRouterMode::JevCompatible,
+                "https://blocked.example.invalid/v1/decide",
+            ),
+            (
+                DecisionRouterMode::Gemini,
+                "https://blocked.example.invalid/v1beta/decisions",
+            ),
+            (
+                DecisionRouterMode::Logprob,
+                "https://blocked.example.invalid/v1",
+            ),
+        ] {
+            assert_blocked_after_secret_wait(kind, endpoint, false).await;
+            assert_blocked_after_secret_wait(kind, endpoint, true).await;
+        }
+    }
+}

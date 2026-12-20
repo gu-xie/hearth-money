@@ -23,7 +23,14 @@ export function accountQuestions(a: MonarchAccount): ReviewQuestion[] {
 }
 
 export function pairQuestion(row: MonarchRow): ReviewQuestion | undefined {
-  if (row.bulk_eligible !== true || row.merchant_from_statement === true || row.reason !== "possible" || !row.matched || row.matched.amount_cents !== row.amount_cents) return;
+  if (
+    row.bulk_eligible !== true ||
+    row.merchant_from_statement === true ||
+    row.matched?.merchant_from_statement === true ||
+    row.reason !== "possible" ||
+    !row.matched ||
+    row.matched.amount_cents !== row.amount_cents
+  ) return;
   const days_apart = Math.abs(Date.parse(row.posted_date) - Date.parse(row.matched.date)) / 86400000;
   if (days_apart <= 3) return { kind: "pair", monarch: row.merchant_name, hearth: row.matched.merchant, days_apart };
 }

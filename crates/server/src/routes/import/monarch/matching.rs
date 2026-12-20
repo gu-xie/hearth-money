@@ -9,7 +9,8 @@ use hearth_connectors::reconcile::{
 };
 use uuid::Uuid;
 
-const MAX_BUCKET_CANDIDATES: usize = 32;
+pub(super) const MAX_BUCKET_CANDIDATES: usize = 32;
+const MAX_PENDING_SCAN: usize = 64;
 
 struct NormNames {
     raw_norm: String,
@@ -48,6 +49,23 @@ impl NormNames {
         }
         false
     }
+    fn exact_keys(&self) -> Vec<String> {
+        let mut keys = Vec::with_capacity(4);
+        for (prefix, val) in [
+            ("n:", &self.raw_norm),
+            ("n:", &self.merchant_norm),
+            ("k:", &self.raw_key),
+            ("k:", &self.merchant_key),
+        ] {
+            if !val.is_empty() {
+                let candidate = format!("{prefix}{val}");
+                if !keys.contains(&candidate) {
+                    keys.push(candidate);
+                }
+            }
+        }
+        keys
+    }
 }
 
 struct Candidate<'a> {
@@ -76,6 +94,7 @@ struct Index<'a> {
     account_ids: HashMap<&'a str, usize>,
     by_id: HashMap<&'a str, &'a Transaction>,
     by_day: HashMap<(usize, NaiveDate, i64), Vec<LedgerEntry<'a>>>,
+    by_exact: HashMap<(usize, NaiveDate, i64, String), Vec<usize>>,
     pending: HashMap<usize, Vec<(NaiveDate, LedgerEntry<'a>)>>,
     identified: HashSet<&'a str>,
     used: HashSet<&'a str>,
@@ -92,6 +111,7 @@ impl<'a> Index<'a> {
             account_ids: HashMap::new(),
             by_id: HashMap::new(),
             by_day: HashMap::new(),
+            by_exact: HashMap::new(),
             pending: HashMap::new(),
             used: HashSet::new(),
             identified: ledger
@@ -109,14 +129,20 @@ impl<'a> Index<'a> {
             let acct_idx = Self::intern_account(&mut index.account_ids, t.account_id.as_str());
             let parsed_day = NaiveDate::parse_from_str(&t.posted_date, "%Y-%m-%d").ok();
             if let Some(day) = parsed_day {
-                index
+                let entries = index
                     .by_day
                     .entry((acct_idx, day, t.amount_cents))
-                    .or_default()
-                    .push(LedgerEntry {
-                        tx: t,
-                        names: NormNames::new(&t.raw_name, &t.merchant_name),
-                    });
+                    .or_default();
+                let entry_idx = entries.len();
+                let names = NormNames::new(&t.raw_name, &t.merchant_name);
+                for k in names.exact_keys() {
+                    index
+                        .by_exact
+                        .entry((acct_idx, day, t.amount_cents, k))
+                        .or_default()
+                        .push(entry_idx);
+                }
+                entries.push(LedgerEntry { tx: t, names });
                 if t.is_pending {
                     index.pending.entry(acct_idx).or_default().push((
                         day,
@@ -143,11 +169,33 @@ impl<'a> Index<'a> {
         let same_day = self
             .by_day
             .get(&(item.account_idx, item.day, inc.amount_cents))?;
-        same_day
-            .iter()
-            .filter(|e| self.eligible(item, e.tx) && e.names.matches(&item.names))
-            .min_by_key(|e| (e.tx.is_pending, e.names.raw_key != item.names.raw_key))
-            .map(|e| e.tx)
+        let mut best: Option<(usize, &'a Transaction, bool, bool)> = None;
+        for k in item.names.exact_keys() {
+            let Some(bucket) = self
+                .by_exact
+                .get(&(item.account_idx, item.day, inc.amount_cents, k))
+            else {
+                continue;
+            };
+            if bucket.len() > MAX_BUCKET_CANDIDATES {
+                return None;
+            }
+            for &entry_idx in bucket {
+                let e = &same_day[entry_idx];
+                if !self.eligible(item, e.tx) {
+                    continue;
+                }
+                let rank = (
+                    e.tx.is_pending,
+                    e.names.raw_key != item.names.raw_key,
+                    entry_idx,
+                );
+                if best.is_none_or(|(b_idx, _, b_pend, b_raw)| rank < (b_pend, b_raw, b_idx)) {
+                    best = Some((entry_idx, e.tx, rank.0, rank.1));
+                }
+            }
+        }
+        best.map(|(_, tx, _, _)| tx)
     }
 
     fn possible(&self, item: &Candidate, inc: &ConnectorTransaction) -> Possible<'a> {
@@ -187,10 +235,15 @@ impl<'a> Index<'a> {
             item.day.checked_add_signed(chrono::Duration::days(window)),
         ) {
             let start = rows.partition_point(|(d, _)| *d < min_day);
+            let mut pending_scanned = 0usize;
             let mut pending_eligible = 0usize;
             for (day, e) in &rows[start..] {
                 if *day > max_day {
                     break;
+                }
+                pending_scanned += 1;
+                if pending_scanned > MAX_PENDING_SCAN {
+                    return Possible::Dense;
                 }
                 if !self.eligible(item, e.tx)
                     || !amount_matches_pending(e.tx.amount_cents, inc.amount_cents, &cfg)
@@ -312,7 +365,7 @@ fn bind_comparison(
     Ok(())
 }
 
-fn comparison(tx: &Transaction, classifier: &Classifier<'_>) -> MatchedRow {
+fn comparison(tx: &Transaction, classifier: &Classifier<'_>, ledger: &Ledger) -> MatchedRow {
     MatchedRow {
         id: tx.id.clone(),
         revision: None,
@@ -320,6 +373,7 @@ fn comparison(tx: &Transaction, classifier: &Classifier<'_>) -> MatchedRow {
         merchant: tx.merchant_name.clone(),
         amount_cents: tx.amount_cents,
         category: classifier.name(tx),
+        merchant_from_statement: ledger.statement_merchants.contains(&tx.id),
     }
 }
 
@@ -670,6 +724,29 @@ impl Plan {
                 .filter(|t| t.account_id == *id);
             if let Some(t) = durable {
                 if !index.used.insert(&t.id) {
+                    if let Some(decision) = input.resolutions.get(&i) {
+                        if decision.action == Resolution::Separate || decision.match_id != t.id {
+                            let original = incoming
+                                .original_id
+                                .as_deref()
+                                .and_then(|oid| index.by_id.get(oid).copied());
+                            let mut matched = comparison(t, &classifier, ledger);
+                            bind_comparison(
+                                &mut matched,
+                                Some(t),
+                                original,
+                                ledger,
+                                "saved_changed",
+                            )?;
+                            row.matched = Some(matched);
+                            row.reason = "saved_changed";
+                            row.resolution = None;
+                            row.status = "review";
+                            self.preview.summary.needs_review += 1;
+                            self.preview.rows.push(row);
+                            continue;
+                        }
+                    }
                     row.status = "repeated";
                     row.reason = "file";
                     self.preview.summary.repeated_rows += 1;
@@ -776,6 +853,7 @@ impl Plan {
                                 merchant: prev.merchant_name.clone(),
                                 amount_cents: prev.amount_cents,
                                 category: prev.category_hint.clone(),
+                                merchant_from_statement: sources[previous].merchant_from_statement,
                             });
                             reason = "identical";
                             review = true;
@@ -787,7 +865,7 @@ impl Plan {
             if found.is_none() && (!review || reason == "ambiguous") && original.is_none() {
                 let nearby = index.nearby(&item, inc.amount_cents);
                 for t in &nearby {
-                    let mut option = comparison(t, &classifier);
+                    let mut option = comparison(t, &classifier, ledger);
                     bind_comparison(&mut option, Some(t), original, ledger, "picked")?;
                     row.nearby.push(option);
                 }
@@ -801,7 +879,7 @@ impl Plan {
                 }
             }
             if let Some(t) = found {
-                row.matched = Some(comparison(t, &classifier));
+                row.matched = Some(comparison(t, &classifier, ledger));
                 if reason == "saved"
                     && (inc.amount_cents != t.amount_cents || inc.posted_date != t.posted_date)
                 {
@@ -991,6 +1069,7 @@ impl Plan {
                 tx,
                 insert: found.is_none() && original.is_none(),
                 changed,
+                merchant_from_statement: incoming.merchant_from_statement,
                 source_key: item.key,
                 original_id: incoming.original_id.clone(),
                 confirmed_merge,

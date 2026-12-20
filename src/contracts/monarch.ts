@@ -98,6 +98,7 @@ export interface MonarchComparison {
   merchant: string;
   amount_cents: number;
   category: string | null;
+  merchant_from_statement?: boolean;
 }
 
 export interface MonarchRow {

@@ -231,6 +231,8 @@ struct MatchedRow {
     merchant: String,
     amount_cents: i64,
     category: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    merchant_from_statement: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -382,7 +384,7 @@ pub(super) fn parse_source_files(files: &[SourceFile]) -> ApiResult<Vec<CachedFi
         let parsed = parse_monarch_export(src.content.as_bytes(), src.account.as_deref())
             .map_err(|e| ApiError::bad_request(format!("{} · {e}", src.name)))?;
         let count = parsed.transactions.len() + parsed.balances.len();
-        let invalid_rows = parsed.warnings.len();
+        let invalid_rows = parsed.invalid_rows;
         let warnings = parsed
             .warnings
             .into_iter()
@@ -445,6 +447,7 @@ struct Ledger {
     options: Options,
     existing: Vec<Transaction>,
     links: HashMap<(String, String), String>,
+    statement_merchants: HashSet<String>,
     aliases: BTreeMap<String, AccountAlias>,
     split_totals: HashMap<String, i128>,
     tag_names: HashMap<String, String>,
@@ -465,6 +468,12 @@ impl Ledger {
             "SELECT l.account_id, l.source_key, l.transaction_id FROM monarch_transaction_links l
              JOIN accounts a ON l.account_id = a.id WHERE a.visibility = 'shared' OR a.owner_user_id = ?1"
         )?.query_map([user_id], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?.collect::<Result<_, _>>()?;
+        let statement_merchants = conn.prepare(
+            "SELECT s.transaction_id FROM monarch_statement_merchants s
+             JOIN transactions t ON t.id = s.transaction_id
+             JOIN accounts a ON a.id = t.account_id
+             WHERE a.visibility = 'shared' OR a.owner_user_id = ?1"
+        )?.query_map([user_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
         let aliases = conn.prepare(
             "SELECT l.source_name, l.account_id, l.invert_balances, l.source_id_hash FROM monarch_account_links l JOIN accounts a ON a.id = l.account_id
              WHERE l.user_id = ?1 AND (a.visibility = 'shared' OR a.owner_user_id = ?1)"
@@ -479,6 +488,7 @@ impl Ledger {
             options,
             existing,
             links,
+            statement_merchants,
             aliases,
             split_totals,
             tag_names,
@@ -511,6 +521,7 @@ struct Write {
     tx: Transaction,
     insert: bool,
     changed: bool,
+    merchant_from_statement: bool,
     source_key: String,
     original_id: Option<String>,
     confirmed_merge: Option<HistoryMerge>,

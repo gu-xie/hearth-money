@@ -37,7 +37,7 @@ export function TransactionStep({ w, plan }: { w: Wizard; plan: MonarchPreview }
   const suggested = pairs.filter((p) => p.suggested).length;
   const questions = pairs.flatMap(({ row }) => pairQuestion(row) ?? []);
   const skippedStatementCount = linking || !selected ? 0 : pairs.filter(({ row }) =>
-    row.merchant_from_statement === true &&
+    (row.merchant_from_statement === true || row.matched?.merchant_from_statement === true) &&
     row.reason === "possible" &&
     row.matched &&
     Math.abs(Date.parse(row.posted_date) - Date.parse(row.matched.date)) / 86400000 <= 3,

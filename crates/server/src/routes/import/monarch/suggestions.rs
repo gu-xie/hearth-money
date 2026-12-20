@@ -65,15 +65,17 @@ pub(super) fn history(conn: &Connection, ledger: &Ledger, sources: &Sources) -> 
             }
             let slot = (tx.posted_date.as_str(), tx.amount_cents);
             if let Some(candidates) = days.get(&slot) {
-                for &t in candidates {
-                    if matching::same_name(t, tx) {
-                        result
-                            .entry(label.clone())
-                            .or_default()
-                            .entry(t.account_id.clone())
-                            .or_default()
-                            .purchases
-                            .insert((tx.posted_date.clone(), tx.amount_cents));
+                if candidates.len() <= matching::MAX_BUCKET_CANDIDATES {
+                    for &t in candidates {
+                        if matching::same_name(t, tx) {
+                            result
+                                .entry(label.clone())
+                                .or_default()
+                                .entry(t.account_id.clone())
+                                .or_default()
+                                .purchases
+                                .insert((tx.posted_date.clone(), tx.amount_cents));
+                        }
                     }
                 }
             }

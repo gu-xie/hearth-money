@@ -490,6 +490,13 @@ async fn create_transaction(
     if merchant_name.is_empty() {
         return Err(ApiError::bad_request("merchant_name is required"));
     }
+    if req.posted_date.len() != 10
+        || chrono::NaiveDate::parse_from_str(&req.posted_date, "%Y-%m-%d").is_err()
+    {
+        return Err(ApiError::bad_request(
+            "posted_date must be a valid YYYY-MM-DD date",
+        ));
+    }
 
     let db = state.lock_db()?;
     if !is_account_visible(db.conn(), &req.account_id, &user.id)? {

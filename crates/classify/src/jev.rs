@@ -141,7 +141,7 @@ impl DecisionProvider for JevProvider {
             ));
         }
 
-        let classified = enforce_outbound_policy(
+        let _ = enforce_outbound_policy(
             &self.config.endpoint,
             (self.local_only_check)(),
             &self.config.provider_id,
@@ -183,6 +183,17 @@ impl DecisionProvider for JevProvider {
         if let Some(token) = self.resolve_bearer_token()? {
             http_req = http_req.bearer_auth(token.as_str());
         }
+
+        // Re-check live local_only_mode immediately before dispatch in case it
+        // flipped on while credential retrieval blocked on the vault mutex.
+        let classified = enforce_outbound_policy(
+            &self.config.endpoint,
+            (self.local_only_check)(),
+            &self.config.provider_id,
+            "POST",
+            NetworkPurpose::AiDecision,
+            self.audit.as_ref(),
+        )?;
 
         let started = Instant::now();
         let resp = match http_req.send().await {
@@ -302,12 +313,21 @@ impl DecisionProvider for JevProvider {
             self.audit.as_ref(),
         )?;
 
-        let started = Instant::now();
         let mut http_req = self.client.get(&self.config.endpoint);
         if let Some(token) = self.resolve_bearer_token()? {
             http_req = http_req.bearer_auth(token.as_str());
         }
 
+        let _ = enforce_outbound_policy(
+            &self.config.endpoint,
+            (self.local_only_check)(),
+            &self.config.provider_id,
+            "GET",
+            NetworkPurpose::HealthCheck,
+            self.audit.as_ref(),
+        )?;
+
+        let started = Instant::now();
         let resp = http_req.send().await?;
         let status = resp.status();
         let elapsed_ms = started.elapsed().as_millis() as i64;

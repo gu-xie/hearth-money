@@ -682,4 +682,75 @@ describe("Monarch audit fixes — Drafts, conflict recovery & UX", () => {
       omitted_rows: [],
     });
   });
+
+  it("M3: excludes pairs when Hearth-side matched.merchant_from_statement is true and sends zero requests with statement text", async () => {
+    const hearthStmtRow = makeRow({
+      row_index: 0,
+      bulk_eligible: true,
+      merchant_from_statement: false,
+      merchant_name: "Clean Coffee Co",
+      matched: {
+        id: "tx-stmt",
+        date: "2023-08-03",
+        merchant: "RAW POS SECRET STATEMENT #999",
+        amount_cents: -1250,
+        category: "Dining",
+        merchant_from_statement: true,
+      },
+    });
+    expect(pairQuestion(hearthStmtRow)).toBeUndefined();
+
+    const reviewSpy = vi.spyOn(api, "reviewMonarch");
+    const plan: MonarchPreview = {
+      revision: "rev-m3-hearth",
+      created_categories: [],
+      created_tags: [],
+      files: [],
+      accounts: [],
+      categories: {},
+      rows: [hearthStmtRow],
+      balance_conflicts: [],
+      warnings: [],
+      blockers: [],
+      summary: {
+        new_rows: 0, matched_rows: 0, repeated_rows: 0, pending_rows: 0, excluded_rows: 0,
+        needs_review: 1, updated_rows: 0, linked_rows: 0, balance_new: 0, balance_duplicates: 0,
+        balance_conflicts: 0, balance_replaced: 0, balance_excluded: 0, recategorized: 0,
+        marked_reviewed: 0, uncategorized: 0, tags_added: 0, notes_added: 0, transfer_pairs: 0,
+        accounts_created: 0, account_links_changed: 0, connected_accounts: 0, manual_accounts: 0, invalid_rows: 0,
+      },
+    };
+    const w = {
+      options: {
+        accounts: [],
+        categories: [],
+        manual_ids: [],
+        saved_imports: true,
+        decision_review: {
+          revision: "dr-m3",
+          providers: ["Local"],
+          mode: "single" as const,
+          minimum: 0.7,
+          demo: false,
+        },
+      },
+      input: baseInput,
+      queue: { filter: "review" as const, account: "", search: "", row: 0 },
+      setQueue: vi.fn(),
+      setStep: vi.fn(),
+      editRows: vi.fn(),
+      refreshOptions: vi.fn(),
+      resumeFiles: vi.fn(),
+      isWritable: true,
+      example: false,
+      stale: false,
+      checking: false,
+      saving: false,
+    } as unknown as Wizard;
+
+    render(<AppProvider><TransactionStep w={w} plan={plan} /></AppProvider>);
+    expect(screen.getByText(/1 row using Original Statement text is excluded/i)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Ask Decision API/i })).not.toBeInTheDocument();
+    expect(reviewSpy).not.toHaveBeenCalled();
+  });
 });
