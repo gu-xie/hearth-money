@@ -241,11 +241,16 @@ export function createPlaidRouter(plaidFetch: PlaidFetch = fetch) {
       payload?: string,
     ): Promise<Response | null> => {
       const h = makeVaultHeaders(targetPath, method);
-      if (session.household.storage_mode === "cloud_vault" && env.CLOUD_VAULT_ORIGIN?.trim()) {
-        return plaidFetch(
-          `${env.CLOUD_VAULT_ORIGIN.trim().replace(/\/+$/, "")}${targetPath}`,
-          { method, headers: h, body: payload },
-        );
+      if (session.household.storage_mode === "cloud_vault") {
+        // H98: Managed Cloud Vault MUST fail closed when CLOUD_VAULT_ORIGIN is unavailable
+        // and must NEVER fall through to a legacy Privacy Vault relay.
+        const origin = env.CLOUD_VAULT_ORIGIN?.trim().replace(/\/+$/, "");
+        if (!origin) return null;
+        return plaidFetch(`${origin}${targetPath}`, {
+          method,
+          headers: h,
+          body: payload,
+        });
       }
       if (!env.VAULT_RELAY) return null;
       const stub = env.VAULT_RELAY.get(env.VAULT_RELAY.idFromName(session.household.id));
@@ -352,7 +357,16 @@ export function createPlaidRouter(plaidFetch: PlaidFetch = fetch) {
 
     const saveRes = await callVault("/api/v1/connections", "POST", connectionPayload);
     if (!saveRes) {
-      return c.json({ error: "Privacy Vault relay is unavailable", code: "vault_offline" }, 503);
+      return c.json(
+        {
+          error:
+            session.household.storage_mode === "cloud_vault"
+              ? "Managed Cloud Vault is unavailable"
+              : "Privacy Vault relay is unavailable",
+          code: "vault_offline",
+        },
+        503,
+      );
     }
     if (saveRes.status === 409) {
       const errBody = (await saveRes.json().catch(() => null)) as { error?: string } | null;

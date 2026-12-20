@@ -2,7 +2,11 @@ import { describe, expect, it } from "vitest";
 import { createApp } from "../app";
 import { sha256Hex } from "../crypto";
 import { SESSION_COOKIE_NAME } from "../routes/auth";
-import { InMemoryControlPlaneStore } from "../store";
+import {
+  CloudVaultPairingForbiddenError,
+  InMemoryControlPlaneStore,
+  PostgresControlPlaneStore,
+} from "../store";
 import { base64ToBytes, bytesToBase64, normalizePairingCode } from "../tunnelProtocol";
 import type { Env } from "../types";
 
@@ -662,5 +666,30 @@ describe("Vault Pairing, Relay Proxy & Managed AI Proxy", () => {
       env,
     );
     expect(cloudBlocked.status).toBe(409);
+
+    // 5. H97: PostgresControlPlaneStore locks household row (`FOR UPDATE`) and checks live
+    //    `storage_mode` BEFORE reading/revoking vaults or consuming the pairing code.
+    const seenSql: string[] = [];
+    const pgStore = new PostgresControlPlaneStore({
+      async query<T extends Record<string, unknown>>(sql: string) {
+        seenSql.push(sql.replace(/\s+/g, " ").trim());
+        if (sql.includes("FROM households WHERE id = $1 FOR UPDATE")) {
+          return { rows: [{ storage_mode: "cloud_vault" } as unknown as T], rowCount: 1 };
+        }
+        return { rows: [] as T[], rowCount: 0 };
+      },
+    });
+    await expect(
+      pgStore.confirmPairingCode({
+        codeHash: "hash-h97",
+        householdId: "hh-h97",
+        userId: "u-h97",
+        replacePrimary: false,
+        nowIso: new Date().toISOString(),
+      }),
+    ).rejects.toBeInstanceOf(CloudVaultPairingForbiddenError);
+    expect(seenSql[0]).toBe("BEGIN");
+    expect(seenSql[1]).toContain("SELECT storage_mode FROM households WHERE id = $1 FOR UPDATE");
+    expect(seenSql[2]).toBe("ROLLBACK");
   });
 });

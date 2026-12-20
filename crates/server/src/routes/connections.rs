@@ -1181,16 +1181,26 @@ fn normalize_institution_key(raw: &str) -> String {
     let all_tokens: Vec<&str> = cleaned.split_whitespace().collect();
     let all_joined = all_tokens.join(" ");
     match all_joined.as_str() {
-        // H91: Exclude synthetic display fallback placeholders from institution identity so
-        // unrelated feeds with missing org metadata never falsely auto-deduplicate.
+        // H91/H95: Exclude synthetic display fallback placeholders from institution identity so
+        // unrelated feeds with missing org/institution metadata never falsely auto-deduplicate.
         ""
         | "simplefin"
+        | "simplefin bridge"
+        | "simplefin connection"
         | "simplefin institution"
         | "plaid"
+        | "plaid bank"
+        | "plaid bank connection"
+        | "plaid connection"
         | "plaid institution"
         | "teller"
+        | "teller bank"
+        | "teller bank connection"
+        | "teller connection"
         | "teller institution"
+        | "bank connection"
         | "unknown"
+        | "unknown bank"
         | "unknown institution"
         | "institution"
         | "imported"
@@ -1543,12 +1553,14 @@ fn find_cross_connection_duplicate(
         if !type_matches && !is_own_private {
             continue;
         }
-        let inst_ok = if same_conn && is_own_private {
-            same_connection_privacy_inst_matches(&cand.institution_name, &acct.institution_name)
-        } else {
-            institutions_match(&cand.institution_name, &acct.institution_name)
-        };
-        if !inst_ok {
+        let inst_matches = institutions_match(&cand.institution_name, &acct.institution_name);
+        // H82/H90/H94: Separate cross-connection automatic linking (which ALWAYS requires
+        // affirmative `inst_matches`) from conservative same-owner privacy preservation
+        // (which also checks detached or same-connection private accounts when either side
+        // lacks a non-placeholder institution identity).
+        let privacy_inst_ok = is_own_private
+            && same_connection_privacy_inst_matches(&cand.institution_name, &acct.institution_name);
+        if !inst_matches && !privacy_inst_ok {
             continue;
         }
 
@@ -1574,15 +1586,26 @@ fn find_cross_connection_duplicate(
             0
         };
 
-        // H51/H55: Conservative same-owner privacy evidence is calculated independently of strict
-        // automatic-linking criteria (e.g. maskless account whose inferred type changed on
-        // balance-sign flip or short provider label like `HSA`/`IRA`).
-        if is_own_private && (mask_matches || privacy_name_matches || tx_overlap >= 2) {
+        // H51/H55/H90/H94: Conservative same-owner privacy evidence is evaluated independently
+        // of strict automatic-linking eligibility (including detached/reconnected private accounts
+        // with missing/placeholder institution metadata).
+        let private_evidence = if !is_own_private {
+            false
+        } else if same_conn || inst_matches {
+            mask_matches || privacy_name_matches || tx_overlap >= 2
+        } else {
+            tx_overlap >= 2
+                || (mask_matches && privacy_name_matches)
+                || (cand.connection_id.is_none() && (mask_matches || privacy_name_matches))
+        };
+        if private_evidence {
             any_matched_private = true;
             private_matches += 1;
         }
 
-        let reason = if mask_matches && tx_overlap >= 1 {
+        let reason = if !inst_matches {
+            None
+        } else if mask_matches && tx_overlap >= 1 {
             Some("mask+transactions")
         } else if mask_matches && name_matches {
             Some("mask+name")
@@ -1630,15 +1653,14 @@ fn find_cross_connection_duplicate(
             })?
             .collect::<Result<Vec<_>, _>>()?;
         for (marker_conn_id, src_name, src_inst, src_mask) in markers {
+            let inst_str = src_inst.as_deref().unwrap_or("");
+            let inst_matches = institutions_match(inst_str, &acct.institution_name);
             let inst_ok = if marker_conn_id == record.id {
-                same_connection_privacy_inst_matches(
-                    src_inst.as_deref().unwrap_or(""),
-                    &acct.institution_name,
-                )
+                same_connection_privacy_inst_matches(inst_str, &acct.institution_name)
             } else {
-                src_inst
-                    .as_deref()
-                    .is_some_and(|si| institutions_match(si, &acct.institution_name))
+                inst_matches
+                    || normalize_institution_key(inst_str).is_empty()
+                    || normalize_institution_key(&acct.institution_name).is_empty()
             };
             if !inst_ok {
                 continue;
@@ -1655,7 +1677,12 @@ fn find_cross_connection_duplicate(
             let marker_label = normalize_account_label(src_name.as_deref().unwrap_or(""));
             let mask_ok = matches!((&inc_mask, &marker_mask), (Some(a), Some(b)) if a == b);
             let name_ok = !inc_label.is_empty() && inc_label == marker_label;
-            if mask_ok || name_ok {
+            let evidence = if marker_conn_id == record.id || inst_matches {
+                mask_ok || name_ok
+            } else {
+                mask_ok && name_ok
+            };
+            if evidence {
                 any_matched_private = true;
                 break;
             }

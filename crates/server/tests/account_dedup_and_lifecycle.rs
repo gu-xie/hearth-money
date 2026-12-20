@@ -9067,7 +9067,7 @@ async fn test_astra_round17_h81_to_h86() {
             .unwrap();
         assert_eq!(coffee_ext.as_deref(), Some("h84-ext-coffee"), "H84: Metro Coffee must bind even with 147 bucket edges");
         assert_eq!(transit_ext.as_deref(), Some("h84-ext-metro"), "H84: Metro Transit must bind even with 147 bucket edges");
-        assert_eq!(bound_bakeries, 0, "H84: interchangeable Bakery purchases must remain safely unbound");
+        assert_eq!(bound_bakeries, 12, "H84/H96: all 12 consumed Bakery purchases must bind 1-to-1 so a 13th purchase inserts cleanly");
     }
 
     // --- H85: Distinct bound active provider IDs are NOT suppressed by fuzzy Stage 3b ---
@@ -9717,6 +9717,526 @@ async fn test_astra_round18_h87_to_h92() {
             "H92 ({suffix}): complete 2-to-2 assignment must leave zero stale pending rows: {rows:?}"
         );
     }
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_astra_round19_h94_to_h100() {
+    use hearth_connectors::reconcile::{apply_reconciliation_to_db, ReconcileConfig};
+    use hearth_connectors::ConnectorTransaction;
+
+    let (state, app, cookie_admin, cookie_member) = setup_household_with_two_users().await;
+    let feeds: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_fake_simplefin(Arc::clone(&feeds)).await;
+
+    // --- H94: Reconnecting a detached private account with missing org metadata stays Private ---
+    feeds.lock().unwrap().insert(
+        "h94_feed_1".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h94-old",
+                "name": "Checking 9494",
+                "currency": "USD",
+                "balance": "1500.00",
+                "balance-date": 1739577600,
+                "org": { "name": "", "domain": "" },
+                "transactions": [
+                    { "id": "h94-tx-1", "posted": 1739491200, "amount": "-30.00", "description": "H94 PRIVATE CLINIC" },
+                    { "id": "h94-tx-2", "posted": 1739404800, "amount": "-15.00", "description": "H94 PRIVATE PHARMACY" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h94_1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H94 Feed 1",
+            "credentials": { "access_url": format!("{base_url}/feed/h94_feed_1") }
+        })),
+    )
+    .await;
+    let h94_conn1 = c_h94_1["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h94_conn1}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h94_acct1: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h94_conn1], |r| r.get(0))
+        .unwrap();
+    // Mark account Private, then disconnect Feed 1 without purging (leaves detached private account)
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h94_acct1}"),
+        Some(&cookie_admin),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/connections/{h94_conn1}"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Reconnect via a NEW SimpleFIN feed still missing organization metadata
+    feeds.lock().unwrap().insert(
+        "h94_feed_2".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h94-new",
+                "name": "Checking 9494",
+                "currency": "USD",
+                "balance": "1475.00",
+                "balance-date": 1739577600,
+                "org": { "name": "", "domain": "" },
+                "transactions": [
+                    { "id": "h94-tx-1b", "posted": 1739491200, "amount": "-30.00", "description": "H94 PRIVATE CLINIC" },
+                    { "id": "h94-tx-2b", "posted": 1739404800, "amount": "-15.00", "description": "H94 PRIVATE PHARMACY" },
+                    { "id": "h94-tx-3b", "posted": 1739577600, "amount": "-25.00", "description": "H94 NEW SECRET" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h94_2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H94 Feed 2",
+            "credentials": { "access_url": format!("{base_url}/feed/h94_feed_2") }
+        })),
+    )
+    .await;
+    let h94_conn2 = c_h94_2["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h94_conn2}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h94_new_vis: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT visibility FROM accounts WHERE connection_id = ?1", [&h94_conn2], |r| r.get(0))
+        .unwrap();
+    assert_eq!(h94_new_vis, "private", "H94: reconnected account matching detached blank-org private account must stay Private");
+    let (_, _, member_txs_h94) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_member), None).await;
+    assert!(!member_txs_h94.to_string().contains("H94 NEW SECRET"));
+
+    // --- H95: Plaid's fallback institution ("Plaid Bank Connection" / "Plaid Bank") never auto-deduplicates unrelated feeds ---
+    feeds.lock().unwrap().insert(
+        "h95_feed_a".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h95-a",
+                "name": "Checking 1234",
+                "currency": "USD",
+                "balance": "1100.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Plaid Bank Connection", "domain": "" },
+                "transactions": [
+                    { "id": "h95-tx-a", "posted": 1739491200, "amount": "-12.00", "description": "H95 PLAID FALLBACK A" }
+                ]
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "h95_feed_b".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h95-b",
+                "name": "Checking 1234",
+                "currency": "USD",
+                "balance": "8900.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Plaid Bank Connection", "domain": "" },
+                "transactions": [
+                    { "id": "h95-tx-b", "posted": 1739491200, "amount": "-77.00", "description": "H95 PLAID FALLBACK B" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h95a) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Plaid Bank Connection",
+            "credentials": { "access_url": format!("{base_url}/feed/h95_feed_a") }
+        })),
+    )
+    .await;
+    let (_, _, c_h95b) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Plaid Bank Connection",
+            "credentials": { "access_url": format!("{base_url}/feed/h95_feed_b") }
+        })),
+    )
+    .await;
+    let h95a_conn = c_h95a["id"].as_str().unwrap().to_string();
+    let h95b_conn = c_h95b["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h95a_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, sync_h95b) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h95b_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        sync_h95b["deduplicated_accounts"].as_u64(),
+        Some(0),
+        "H95: Plaid Bank Connection fallback must never auto-deduplicate unrelated feeds: {sync_h95b}"
+    );
+    let (_, _, admin_txs_h95) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_admin), None).await;
+    let h95_str = admin_txs_h95.to_string();
+    assert!(h95_str.contains("H95 PLAID FALLBACK A"));
+    assert!(h95_str.contains("H95 PLAID FALLBACK B"));
+
+    // --- H96: Identical historical backfill binds A & B 1-to-1 so incremental C inserts AND A modification updates in place ---
+    {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let admin_id: String = conn.query_row("SELECT id FROM users WHERE role = 'admin' LIMIT 1", [], |r| r.get(0)).unwrap();
+        let now = "2026-04-01T00:00:00Z";
+        conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, created_at, updated_at)
+             VALUES ('a-h96', ?1, 'shared', 'H96 Card', 'Chase', 'credit', 'USD', -1450, 0, 0, 0, ?2, ?2)",
+            rusqlite::params![&admin_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, is_pending, is_reviewed, is_hidden, is_transfer, user_locked_category, created_at, updated_at)
+             VALUES ('t-h96-1', 'a-h96', NULL, 'fp-h96-1', '2026-04-01', -725, 'USD', 'METRO COFFEE', 'Metro Coffee', '', 0, 0, 0, 0, 0, ?1, ?1),
+                    ('t-h96-2', 'a-h96', NULL, 'fp-h96-2', '2026-04-01', -725, 'USD', 'METRO COFFEE', 'Metro Coffee', '', 0, 0, 0, 0, 0, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+
+        // Backfill delivers A and B matching the two identical historical rows
+        let backfill = vec![
+            ConnectorTransaction {
+                external_id: Some("plaid-h96-a".to_string()),
+                account_external_id: "plaid-acct-h96".to_string(),
+                posted_date: "2026-04-01".to_string(),
+                authorized_date: None,
+                amount_cents: -725,
+                currency: "USD".to_string(),
+                raw_name: "METRO COFFEE".to_string(),
+                merchant_name: "Metro Coffee".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            },
+            ConnectorTransaction {
+                external_id: Some("plaid-h96-b".to_string()),
+                account_external_id: "plaid-acct-h96".to_string(),
+                posted_date: "2026-04-01".to_string(),
+                authorized_date: None,
+                amount_cents: -725,
+                currency: "USD".to_string(),
+                raw_name: "METRO COFFEE".to_string(),
+                merchant_name: "Metro Coffee".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            },
+        ];
+        let s1 = apply_reconciliation_to_db(conn, "a-h96", &backfill, &[], &ReconcileConfig::default()).unwrap();
+        assert_eq!(s1.inserted, 0);
+        assert_eq!(s1.skipped_duplicates, 2);
+
+        // Incremental sync 1: genuinely new 3rd identical purchase C MUST insert (not disappear!)
+        let inc_c = vec![ConnectorTransaction {
+            external_id: Some("plaid-h96-c".to_string()),
+            account_external_id: "plaid-acct-h96".to_string(),
+            posted_date: "2026-04-01".to_string(),
+            authorized_date: None,
+            amount_cents: -725,
+            currency: "USD".to_string(),
+            raw_name: "METRO COFFEE".to_string(),
+            merchant_name: "Metro Coffee".to_string(),
+            is_pending: false,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        }];
+        let s2 = apply_reconciliation_to_db(conn, "a-h96", &inc_c, &[], &ReconcileConfig::default()).unwrap();
+        assert_eq!(s2.inserted, 1, "H96: genuinely new identical purchase C must insert: {s2:?}");
+
+        // Incremental sync 2: bank modifies A's amount -725 -> -800 -> MUST update in place, NOT insert 4th row!
+        let mod_a = vec![ConnectorTransaction {
+            external_id: Some("plaid-h96-a".to_string()),
+            account_external_id: "plaid-acct-h96".to_string(),
+            posted_date: "2026-04-01".to_string(),
+            authorized_date: None,
+            amount_cents: -800,
+            currency: "USD".to_string(),
+            raw_name: "METRO COFFEE".to_string(),
+            merchant_name: "Metro Coffee".to_string(),
+            is_pending: false,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        }];
+        let s3 = apply_reconciliation_to_db(conn, "a-h96", &mod_a, &[], &ReconcileConfig::default()).unwrap();
+        assert_eq!(s3.updated_in_place, 1, "H96: modification to A must update in place: {s3:?}");
+        assert_eq!(s3.inserted, 0);
+        let total_h96: i64 = conn.query_row("SELECT COUNT(*) FROM transactions WHERE account_id = 'a-h96'", [], |r| r.get(0)).unwrap();
+        assert_eq!(total_h96, 3);
+    }
+
+    // --- H99: Undo revalidates current account visibility across create, update, bulk_update, and split ---
+    let (st, _, h99_acct_json) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts",
+        Some(&cookie_admin),
+        Some(json!({
+            "name": "H99 Shared->Private",
+            "institution_name": "H99Bank",
+            "account_type": "checking",
+            "visibility": "shared",
+            "current_balance_cents": 50000
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let h99_acct_id = h99_acct_json["id"].as_str().unwrap().to_string();
+
+    // Member creates a manual tx, edits it, bulk-updates it, and splits another tx while account is Shared
+    let (st, _, m_tx1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/transactions",
+        Some(&cookie_member),
+        Some(json!({
+            "account_id": h99_acct_id,
+            "posted_date": "2026-04-02",
+            "amount_cents": -2000,
+            "merchant_name": "H99 Member Tx1"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let m_tx1_id = m_tx1["id"].as_str().unwrap().to_string();
+
+    let (st, _, m_tx2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/transactions",
+        Some(&cookie_member),
+        Some(json!({
+            "account_id": h99_acct_id,
+            "posted_date": "2026-04-02",
+            "amount_cents": -4000,
+            "merchant_name": "H99 Member Tx2"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let m_tx2_id = m_tx2["id"].as_str().unwrap().to_string();
+
+    // Member edits tx1 (records `update` op)
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/transactions/{m_tx1_id}"),
+        Some(&cookie_member),
+        Some(json!({ "notes": "member note" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Member splits tx2 (records `split` op)
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/transactions/{m_tx2_id}/split"),
+        Some(&cookie_member),
+        Some(json!({
+            "splits": [
+                { "amount_cents": -1500, "notes": "part 1", "tag_ids": [] },
+                { "amount_cents": -2500, "notes": "part 2", "tag_ids": [] }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Admin makes account Private
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h99_acct_id}"),
+        Some(&cookie_admin),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Member attempts Undo (split is latest) -> MUST fail 403 and preserve split children!
+    let (st, _, _) = send_json(&app, Method::POST, "/api/v1/undo", Some(&cookie_member), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "H99: split Undo on newly private account must return 403");
+    let split_children_left: i64 = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT COUNT(*) FROM transactions WHERE parent_transaction_id = ?1", [&m_tx2_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(split_children_left, 2);
+
+    // Mark split op undone manually in DB to test `update` op next -> MUST fail 403 and preserve notes!
+    state.lock_db().unwrap().conn().execute(
+        "UPDATE op_log SET undone_at = '2026-04-02T00:00:00Z' WHERE op_kind = 'split' AND entity_id = ?1",
+        [&m_tx2_id],
+    ).unwrap();
+    let (st, _, _) = send_json(&app, Method::POST, "/api/v1/undo", Some(&cookie_member), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "H99: update Undo on newly private account must return 403");
+    let note_after_update_undo: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT notes FROM transactions WHERE id = ?1", [&m_tx1_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(note_after_update_undo, "member note");
+
+    // Mark update op undone to test `create` op -> MUST fail 403 and NOT delete tx2!
+    state.lock_db().unwrap().conn().execute(
+        "UPDATE op_log SET undone_at = '2026-04-02T00:00:00Z' WHERE op_kind = 'update' AND entity_id = ?1",
+        [&m_tx1_id],
+    ).unwrap();
+    let (st, _, _) = send_json(&app, Method::POST, "/api/v1/undo", Some(&cookie_member), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "H99: create Undo on newly private account must return 403");
+    let tx2_still_exists: i64 = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT COUNT(*) FROM transactions WHERE id = ?1", [&m_tx2_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tx2_still_exists, 1);
+
+    // --- H100: OFX preview plans once per account so 2 identical purchases against 1 existing keep 1 duplicate + 1 new ---
+    let (st, _, h100_acct_json) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts",
+        Some(&cookie_admin),
+        Some(json!({
+            "name": "H100 Checking",
+            "institution_name": "H100Bank",
+            "account_type": "checking",
+            "visibility": "shared",
+            "current_balance_cents": 100000
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let h100_acct_id = h100_acct_json["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/transactions",
+        Some(&cookie_admin),
+        Some(json!({
+            "account_id": h100_acct_id,
+            "posted_date": "2026-04-03",
+            "amount_cents": -725,
+            "merchant_name": "METRO COFFEE"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let ofx_body = r#"OFXHEADER:100
+DATA:OFXSGML
+VERSION:102
+<OFX>
+<BANKMSGSRSV1>
+<STMTTRNRS>
+<STMTRS>
+<CURDEF>USD
+<BANKACCTFROM>
+<ACCTID>H100 Checking
+</BANKACCTFROM>
+<BANKTRANLIST>
+<STMTTRN>
+<TRNTYPE>DEBIT
+<DTPOSTED>20260403
+<TRNAMT>-7.25
+<FITID>FIT-H100-1
+<NAME>METRO COFFEE
+</STMTTRN>
+<STMTTRN>
+<TRNTYPE>DEBIT
+<DTPOSTED>20260403
+<TRNAMT>-7.25
+<FITID>FIT-H100-2
+<NAME>METRO COFFEE
+</STMTTRN>
+</BANKTRANLIST>
+</STMTRS>
+</STMTTRNRS>
+</BANKMSGSRSV1>
+</OFX>"#;
+    let (st, _, preview_h100) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/import/preview",
+        Some(&cookie_admin),
+        Some(json!({
+            "format": "ofx",
+            "content": ofx_body,
+            "default_account_name": "H100 Checking"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "H100 preview failed: {preview_h100}");
+    assert_eq!(
+        preview_h100["duplicate_rows"].as_u64(),
+        Some(1),
+        "H100: exactly 1 of the 2 identical OFX rows should be duplicate: {preview_h100}"
+    );
+    assert_eq!(
+        preview_h100["new_rows"].as_u64(),
+        Some(1),
+        "H100: the 2nd identical OFX purchase must be marked new: {preview_h100}"
+    );
+    let (st, _, commit_h100) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/import/commit",
+        Some(&cookie_admin),
+        Some(preview_h100),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "H100 commit failed: {commit_h100}");
+    let total_h100: i64 = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT COUNT(*) FROM transactions WHERE account_id = ?1", [&h100_acct_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(total_h100, 2, "H100: committing OFX preview must preserve both purchases");
 
     server_handle.abort();
 }

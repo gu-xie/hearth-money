@@ -1113,7 +1113,8 @@ async fn undo_last_operation(
         ("transaction", "update") => {
             if let Some(raw) = before_json {
                 let prev: Transaction = serde_json::from_str(&raw)?;
-                restore_transaction_fields(conn, &prev)?;
+                ensure_transaction_undo_authorized(conn, &prev.id, &user.id)?;
+                restore_transaction_fields(conn, &prev, &user.id)?;
                 format!("Reverted edit on {}", prev.merchant_name)
             } else {
                 "Reverted transaction edit".to_string()
@@ -1122,9 +1123,14 @@ async fn undo_last_operation(
         ("transaction", "bulk_update") | ("transaction", "rule_apply") => {
             if let Some(raw) = before_json {
                 let prev_list: Vec<Transaction> = serde_json::from_str(&raw)?;
+                // H99: Revalidate current account visibility across all surviving rows BEFORE
+                // applying any mutation so a newly private account is never partially mutated.
+                for prev in &prev_list {
+                    ensure_transaction_undo_authorized(conn, &prev.id, &user.id)?;
+                }
                 let mut n = 0;
                 for prev in &prev_list {
-                    n += usize::from(restore_transaction_fields(conn, prev)?);
+                    n += usize::from(restore_transaction_fields(conn, prev, &user.id)?);
                 }
                 match n {
                     0 => "No remaining transactions to restore".to_owned(),
@@ -1136,22 +1142,43 @@ async fn undo_last_operation(
             }
         }
         ("transaction", "split") => {
-            if let Some(raw_children) = after_json {
-                if let Ok(child_ids) = serde_json::from_str::<Vec<String>>(&raw_children) {
-                    for cid in child_ids {
-                        conn.execute("DELETE FROM transactions WHERE id = ?1", [&cid])?;
-                    }
-                }
+            let child_ids: Vec<String> = after_json
+                .as_deref()
+                .and_then(|raw_children| serde_json::from_str::<Vec<String>>(raw_children).ok())
+                .unwrap_or_default();
+            let parent_opt: Option<Transaction> = before_json
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?;
+            // H99: Revalidate current account visibility for parent and all split children
+            // before deleting any child rows or restoring the parent.
+            ensure_transaction_undo_authorized(conn, &entity_id, &user.id)?;
+            if let Some(ref parent) = parent_opt {
+                ensure_transaction_undo_authorized(conn, &parent.id, &user.id)?;
             }
-            if let Some(raw_parent) = before_json {
-                let parent: Transaction = serde_json::from_str(&raw_parent)?;
-                restore_transaction_fields(conn, &parent)?;
+            for cid in &child_ids {
+                ensure_transaction_undo_authorized(conn, cid, &user.id)?;
+            }
+            for cid in &child_ids {
+                conn.execute(
+                    "DELETE FROM transactions
+                     WHERE id = ?1
+                       AND account_id IN (
+                           SELECT id FROM accounts WHERE visibility = 'shared' OR owner_user_id = ?2
+                       )",
+                    rusqlite::params![cid, &user.id],
+                )?;
+            }
+            if let Some(parent) = parent_opt {
+                restore_transaction_fields(conn, &parent, &user.id)?;
                 format!("Reverted split on {}", parent.merchant_name)
             } else {
                 "Reverted transaction split".to_string()
             }
         }
         ("transaction", "create") => {
+            // H99: Revalidate current account visibility before deleting a created transaction.
+            ensure_transaction_undo_authorized(conn, &entity_id, &user.id)?;
             // H87: Never delete a transaction via manual-create Undo once a bank feed has
             // bound a provider external_id onto that row (e.g. via pending promotion or rebind).
             let bound_ext_id: Option<Option<String>> = conn
@@ -1170,7 +1197,14 @@ async fn undo_last_operation(
                     "Cannot undo manual creation because this transaction is now linked to a bank feed.",
                 ));
             }
-            conn.execute("DELETE FROM transactions WHERE id = ?1", [&entity_id])?;
+            conn.execute(
+                "DELETE FROM transactions
+                 WHERE id = ?1
+                   AND account_id IN (
+                       SELECT id FROM accounts WHERE visibility = 'shared' OR owner_user_id = ?2
+                   )",
+                rusqlite::params![&entity_id, &user.id],
+            )?;
             "Deleted newly created transaction".to_string()
         }
         ("transaction", "delete") => {
@@ -1376,7 +1410,7 @@ async fn undo_last_operation(
 
                             let mut target = prev.clone();
                             target.id = existing_id;
-                            restore_transaction_fields(conn, &target)?;
+                            restore_transaction_fields(conn, &target, &user.id)?;
                             format!("Reconciled restored edits onto {}", prev.merchant_name)
                     } else {
                         if !same_feed || existing_same_ext_id.is_some() {
@@ -1421,19 +1455,55 @@ fn replace_transaction_tags(conn: &Connection, tx_id: &str, tag_ids: &[String]) 
     Ok(())
 }
 
-fn restore_transaction_fields(conn: &Connection, tx: &Transaction) -> ApiResult<bool> {
+fn ensure_transaction_undo_authorized(
+    conn: &Connection,
+    tx_id: &str,
+    user_id: &str,
+) -> ApiResult<()> {
+    let owner_vis: Option<(String, String)> = conn
+        .query_row(
+            "SELECT a.visibility, a.owner_user_id
+             FROM transactions t
+             JOIN accounts a ON a.id = t.account_id
+             WHERE t.id = ?1",
+            [tx_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((vis, owner_id)) = owner_vis {
+        if vis == "private" && owner_id != user_id {
+            return Err(ApiError::forbidden(
+                "Cannot undo an operation on another household member's private account.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn restore_transaction_fields(
+    conn: &Connection,
+    tx: &Transaction,
+    user_id: &str,
+) -> ApiResult<bool> {
     // A bulk edit can outlive an account merge. Leave retired duplicates and
     // newly split bank parents alone while still undoing the rest of the edit.
     // Restore manual `is_transfer` when the row is not currently linked via `transfer_pair_id` (M48).
+    // H99: Always enforce current account visibility inside the UPDATE itself.
     let changed = conn.execute(
         "UPDATE transactions
          SET category_id = ?1, merchant_name = ?2, notes = ?3,
              is_reviewed = ?4, is_hidden = ?5, user_locked_category = ?6,
              is_transfer = CASE WHEN transfer_pair_id IS NULL THEN ?7 ELSE is_transfer END,
              updated_at = ?8
-         WHERE id = ?9 AND (?5 OR NOT EXISTS (
-             SELECT 1 FROM transactions child WHERE child.parent_transaction_id = ?9
-         ))",
+         WHERE id = ?9
+           AND EXISTS (
+               SELECT 1 FROM accounts a
+               WHERE a.id = transactions.account_id
+                 AND (a.visibility = 'shared' OR a.owner_user_id = ?10)
+           )
+           AND (?5 OR NOT EXISTS (
+               SELECT 1 FROM transactions child WHERE child.parent_transaction_id = ?9
+           ))",
         rusqlite::params![
             tx.category_id,
             tx.merchant_name,
@@ -1444,6 +1514,7 @@ fn restore_transaction_fields(conn: &Connection, tx: &Transaction) -> ApiResult<
             i32::from(tx.is_transfer),
             Utc::now().to_rfc3339(),
             tx.id,
+            user_id,
         ],
     )?;
     if changed > 0 {

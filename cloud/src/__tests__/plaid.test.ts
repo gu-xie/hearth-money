@@ -968,4 +968,50 @@ describe("Managed Plaid Vault Proxy (/api/v1/plaid-vault) & CSP", () => {
       connection_id: "conn-new-42",
     });
   });
+
+  it("H98: Managed Cloud household fails closed without exchanging public_token when CLOUD_VAULT_ORIGIN is missing even if VAULT_RELAY is connected", async () => {
+    const store = new InMemoryControlPlaneStore();
+    await createSessionForPlan(store, "pro_managed_sync", "sess-h98-cloud", "cloud_vault");
+
+    let relayCalls = 0;
+    const { namespace: fakeRelay } = makeFakeRelay(async () => {
+      relayCalls += 1;
+      return Response.json({ vault_generation: 0, vault_instance_id: "stale-privacy-vault" });
+    });
+
+    let plaidExchangeCalls = 0;
+    const app = createApp({
+      store,
+      plaidFetch: async (url) => {
+        if (url.includes("/item/public_token/exchange")) {
+          plaidExchangeCalls += 1;
+        }
+        return Response.json({ access_token: "access-should-never-issue", item_id: "item-nope" });
+      },
+    });
+    const env = makeEnv({
+      MANAGED_PLAID_ENABLED: "true",
+      VAULT_RELAY: fakeRelay,
+      CLOUD_VAULT_ORIGIN: undefined,
+    });
+    const headers = {
+      host: "hearthmoney.app",
+      origin: "https://hearthmoney.app",
+      cookie: `${SESSION_COOKIE_NAME}=sess-h98-cloud`,
+      "content-type": "application/json",
+    };
+
+    const res = await app.request(
+      "https://hearthmoney.app/api/v1/plaid/exchange",
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ public_token: "pub-h98-single-use", institution_name: "Chase" }),
+      },
+      env,
+    );
+    expect(res.status).toBe(503);
+    expect(relayCalls).toBe(0);
+    expect(plaidExchangeCalls).toBe(0);
+  });
 });

@@ -180,15 +180,13 @@ async fn preview_import(
         })?
         .collect::<Result<HashMap<_, _>, _>>()?;
 
-    // Group incoming transactions by account name to run reconciliation planning.
-    let mut existing_by_acct: HashMap<String, Vec<hearth_core::types::Transaction>> =
-        HashMap::new();
+    // H100: Group incoming transactions by resolved account_id and plan reconciliation ONCE per
+    // account with 1-to-1 assignments so duplicate multiplicity in preview matches commit_import.
     let rec_cfg = ReconcileConfig::default();
 
-    let mut rows = Vec::with_capacity(parsed_txs.len());
-    let mut new_rows = 0usize;
-    let mut duplicate_rows = 0usize;
     let mut missing_cats_set: BTreeSet<String> = BTreeSet::new();
+    let mut row_meta: Vec<(String, String)> = Vec::with_capacity(parsed_txs.len());
+    let mut grouped_by_acct: HashMap<String, Vec<(usize, ConnectorTransaction)>> = HashMap::new();
 
     for (idx, tx) in parsed_txs.iter().enumerate() {
         let acct_name = if tx.account_external_id.trim().is_empty() {
@@ -206,51 +204,57 @@ async fn preview_import(
         {
             missing_cats_set.insert(cat_name.clone());
         }
-
-        let (status, reason) = if let Some(acct_id) = acct_map.get(&acct_name.to_ascii_lowercase())
-        {
-            let existing = existing_by_acct
-                .entry(acct_id.clone())
-                .or_insert_with(|| load_account_transactions(conn, acct_id).unwrap_or_default());
+        if let Some(acct_id) = acct_map.get(&acct_name.to_ascii_lowercase()) {
             let mut preview_tx = tx.clone();
             preview_tx.external_id = None;
-            let plan = plan_reconciliation(
-                acct_id,
-                existing,
-                std::slice::from_ref(&preview_tx),
-                &rec_cfg,
-            );
-            match plan.decisions.first().map(|d| &d.action) {
-                Some(ReconcileAction::SkipDuplicate { stage, .. }) => {
-                    duplicate_rows += 1;
-                    (
-                        "duplicate".to_string(),
-                        Some(format!("Matched existing transaction ({stage:?})")),
-                    )
-                }
-                Some(ReconcileAction::PromotePending { .. }) => {
-                    new_rows += 1;
-                    (
-                        "pending_match".to_string(),
-                        Some("Will promote pending charge to posted".to_string()),
-                    )
-                }
-                Some(ReconcileAction::UpdateInPlace { .. }) => {
-                    duplicate_rows += 1;
-                    (
-                        "duplicate".to_string(),
-                        Some("Exact external ID already imported".to_string()),
-                    )
-                }
-                _ => {
-                    new_rows += 1;
-                    ("new".to_string(), None)
-                }
-            }
+            grouped_by_acct
+                .entry(acct_id.clone())
+                .or_default()
+                .push((idx, preview_tx));
+        }
+        row_meta.push((acct_name, cat_name));
+    }
+
+    let mut row_status: Vec<(String, Option<String>)> =
+        vec![("new".to_string(), None); parsed_txs.len()];
+    for (acct_id, items) in grouped_by_acct {
+        let existing = load_account_transactions(conn, &acct_id).unwrap_or_default();
+        let batch: Vec<ConnectorTransaction> = items.iter().map(|(_, t)| t.clone()).collect();
+        let plan = plan_reconciliation(&acct_id, &existing, &batch, &rec_cfg);
+        for ((row_idx, _), decision) in items.into_iter().zip(plan.decisions) {
+            row_status[row_idx] = match decision.action {
+                ReconcileAction::SkipDuplicate { stage, .. } => (
+                    "duplicate".to_string(),
+                    Some(format!("Matched existing transaction ({stage:?})")),
+                ),
+                ReconcileAction::PromotePending { .. } => (
+                    "pending_match".to_string(),
+                    Some("Will promote pending charge to posted".to_string()),
+                ),
+                ReconcileAction::UpdateInPlace { .. } => (
+                    "duplicate".to_string(),
+                    Some("Exact external ID already imported".to_string()),
+                ),
+                ReconcileAction::Insert { .. } => ("new".to_string(), None),
+            };
+        }
+    }
+
+    let mut rows = Vec::with_capacity(parsed_txs.len());
+    let mut new_rows = 0usize;
+    let mut duplicate_rows = 0usize;
+
+    for (idx, ((tx, (acct_name, cat_name)), (status, reason))) in parsed_txs
+        .iter()
+        .zip(row_meta)
+        .zip(row_status)
+        .enumerate()
+    {
+        if status == "duplicate" {
+            duplicate_rows += 1;
         } else {
             new_rows += 1;
-            ("new".to_string(), None)
-        };
+        }
 
         rows.push(ImportPreviewRow {
             row_index: idx,
@@ -319,15 +323,15 @@ async fn commit_import(
     }
 
     // 2. Group rows by account_name and resolve/create local accounts.
-    let mut by_acct_id: HashMap<String, Vec<(ConnectorTransaction, Option<String>)>> =
+    // H100: Keep duplicate rows belonging to existing accounts in the per-account reconciliation
+    // batch so 1-to-1 duplicate multiplicity matches preview (e.g., 2 identical OFX rows against
+    // 1 existing purchase consume the 1 existing row and still insert the 2nd purchase).
+    let mut by_acct_id: HashMap<String, Vec<(ConnectorTransaction, Option<String>, bool)>> =
         HashMap::new();
     let mut skipped_duplicates = 0usize;
 
     for row in &preview.rows {
-        if row.status == "duplicate" {
-            skipped_duplicates += 1;
-            continue;
-        }
+        let is_preview_dup = row.status == "duplicate";
         let acct_name = if row.account_name.trim().is_empty() {
             "Imported Account".to_string()
         } else {
@@ -346,6 +350,9 @@ async fn commit_import(
 
         let acct_id = if let Some(id) = existing_acct_id {
             id
+        } else if is_preview_dup {
+            skipped_duplicates += 1;
+            continue;
         } else {
             let id = format!("acct-{}", Uuid::new_v4());
             conn.execute(
@@ -388,20 +395,24 @@ async fn commit_import(
         by_acct_id
             .entry(acct_id)
             .or_default()
-            .push((conn_tx, cat_id));
+            .push((conn_tx, cat_id, is_preview_dup));
     }
 
     let rec_cfg = ReconcileConfig::default();
     let mut imported_count = 0usize;
 
     for (acct_id, items) in by_acct_id {
-        let incoming: Vec<ConnectorTransaction> = items.iter().map(|(t, _)| t.clone()).collect();
+        let incoming: Vec<ConnectorTransaction> =
+            items.iter().map(|(t, _, _)| t.clone()).collect();
         let summary = apply_reconciliation_to_db(conn, &acct_id, &incoming, &[], &rec_cfg)?;
         imported_count += summary.inserted + summary.promoted_pending;
         skipped_duplicates += summary.skipped_duplicates;
 
         // Apply category hints to newly inserted rows.
-        for (tx, cat_opt) in &items {
+        for (tx, cat_opt, is_preview_dup) in &items {
+            if *is_preview_dup {
+                continue;
+            }
             if let Some(cid) = cat_opt {
                 let _ = conn.execute(
                     "UPDATE transactions

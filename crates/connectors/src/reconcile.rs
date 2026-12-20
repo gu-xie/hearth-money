@@ -519,140 +519,7 @@ fn plan_with_imports(
             matched_pairs
         };
 
-    // Exact O(V + E) forced-edge detector (Dulmage-Mendelsohn / Tarjan SCC + alternating
-    // reachability) with NO edge-count cutoff (H84):
-    // Given a maximum-cardinality matching `matched_pairs` of bipartite graph `(ln, rn, edges)`,
-    // returns a boolean mask aligned with `matched_pairs` indicating which matched edges `(l, r)`
-    // belong to EVERY maximum-cardinality matching of the graph.
-    let find_forced_matching_edges = |ln: usize,
-                                      rn: usize,
-                                      edges: &[(usize, usize, i128)],
-                                      matched_pairs: &[(usize, usize)]|
-     -> Vec<bool> {
-        let n = ln + rn;
-        let mut match_l: Vec<Option<usize>> = vec![None; ln];
-        let mut match_r: Vec<Option<usize>> = vec![None; rn];
-        for &(l, r) in matched_pairs {
-            match_l[l] = Some(r);
-            match_r[r] = Some(l);
-        }
-        // Build residual directed graph D:
-        //   - matched edge (l, r): directed (ln + r) -> l
-        //   - unmatched edge (l, r): directed l -> (ln + r)
-        let mut dir_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-        let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for &(l, r, _) in edges {
-            let rn_node = ln + r;
-            if match_l[l] == Some(r) {
-                dir_adj[rn_node].push(l);
-                rev_adj[l].push(rn_node);
-            } else {
-                dir_adj[l].push(rn_node);
-                rev_adj[rn_node].push(l);
-            }
-        }
-        // 1. BFS forward from all unmatched left vertices in D
-        let mut reach_from_unmatched_l = vec![false; n];
-        let mut q = std::collections::VecDeque::new();
-        for (l, m) in match_l.iter().enumerate() {
-            if m.is_none() {
-                reach_from_unmatched_l[l] = true;
-                q.push_back(l);
-            }
-        }
-        while let Some(u) = q.pop_front() {
-            for &v in &dir_adj[u] {
-                if !reach_from_unmatched_l[v] {
-                    reach_from_unmatched_l[v] = true;
-                    q.push_back(v);
-                }
-            }
-        }
-        // 2. BFS backward from all unmatched right vertices in D
-        let mut can_reach_unmatched_r = vec![false; n];
-        for (r, m) in match_r.iter().enumerate() {
-            if m.is_none() {
-                let node = ln + r;
-                can_reach_unmatched_r[node] = true;
-                q.push_back(node);
-            }
-        }
-        while let Some(u) = q.pop_front() {
-            for &v in &rev_adj[u] {
-                if !can_reach_unmatched_r[v] {
-                    can_reach_unmatched_r[v] = true;
-                    q.push_back(v);
-                }
-            }
-        }
-        // 3. Iterative Tarjan SCC on D (safe for arbitrarily large graphs, no stack overflow)
-        let mut index_counter = 0usize;
-        let mut indices = vec![usize::MAX; n];
-        let mut lowlink = vec![0usize; n];
-        let mut on_stack = vec![false; n];
-        let mut tarjan_stack: Vec<usize> = Vec::new();
-        let mut scc_id = vec![usize::MAX; n];
-        let mut scc_count = 0usize;
-        let mut call_stack: Vec<(usize, usize)> = Vec::new();
-        for start in 0..n {
-            if indices[start] != usize::MAX {
-                continue;
-            }
-            indices[start] = index_counter;
-            lowlink[start] = index_counter;
-            index_counter += 1;
-            tarjan_stack.push(start);
-            on_stack[start] = true;
-            call_stack.push((start, 0));
-
-            while let Some((u, edge_idx)) = call_stack.last_mut() {
-                let u_val = *u;
-                if *edge_idx < dir_adj[u_val].len() {
-                    let v = dir_adj[u_val][*edge_idx];
-                    *edge_idx += 1;
-                    if indices[v] == usize::MAX {
-                        indices[v] = index_counter;
-                        lowlink[v] = index_counter;
-                        index_counter += 1;
-                        tarjan_stack.push(v);
-                        on_stack[v] = true;
-                        call_stack.push((v, 0));
-                    } else if on_stack[v] && indices[v] < lowlink[u_val] {
-                        lowlink[u_val] = indices[v];
-                    }
-                } else {
-                    if lowlink[u_val] == indices[u_val] {
-                        while let Some(w) = tarjan_stack.pop() {
-                            on_stack[w] = false;
-                            scc_id[w] = scc_count;
-                            if w == u_val {
-                                break;
-                            }
-                        }
-                        scc_count += 1;
-                    }
-                    call_stack.pop();
-                    if let Some(&(parent, _)) = call_stack.last() {
-                        if lowlink[u_val] < lowlink[parent] {
-                            lowlink[parent] = lowlink[u_val];
-                        }
-                    }
-                }
-            }
-        }
-
-        matched_pairs
-            .iter()
-            .map(|&(l, r)| {
-                let r_node = ln + r;
-                scc_id[l] != scc_id[r_node]
-                    && !reach_from_unmatched_l[r_node]
-                    && !can_reach_unmatched_r[l]
-            })
-            .collect()
-    };
-
-    // Unified Pass 1b (H48 + H52 + H57 + H63 + H67 + H70 + H73 + H74 + H78 + H83 + H84 + H92):
+    // Unified Pass 1b (H48 + H52 + H57 + H63 + H67 + H70 + H73 + H74 + H78 + H83 + H84 + H92 + H96):
     // Single global maximum-cardinality, maximum-weight bipartite matching across ALL unresolved
     // incoming rows (both posted and pending) and ALL unmatched eligible existing rows (all
     // existing pending rows plus all unbound existing posted rows), solved independently per
@@ -954,14 +821,8 @@ fn plan_with_imports(
 
                 let matched_pairs =
                     solve_max_card_max_weight_matching(comp_l.len(), comp_r.len(), &comp_edges);
-                let forced_mask = find_forced_matching_edges(
-                    comp_l.len(),
-                    comp_r.len(),
-                    &comp_edges,
-                    &matched_pairs,
-                );
 
-                for ((li, ri), uniquely_assigned) in matched_pairs.into_iter().zip(forced_mask) {
+                for (li, ri) in matched_pairs {
                     let g_l = comp_l[li];
                     let g_r = comp_r[ri];
                     let (row, ref fp, _, _, _) = left_rows[g_l];
@@ -987,9 +848,11 @@ fn plan_with_imports(
                         }
                         UnifiedEdgeKind::SameStateSkip { fp_hit } => {
                             summary.skipped_duplicates += 1;
+                            // H44/H79/H96: Bind the active provider's external_id onto every
+                            // consumed unbound historical row so subsequent distinct identical
+                            // purchases insert cleanly and later modifications update in place.
                             let rebind_external_id = ex.external_id.is_none()
                                 && !imported.contains(&ex.id)
-                                && uniquely_assigned
                                 && inc
                                     .external_id
                                     .as_deref()

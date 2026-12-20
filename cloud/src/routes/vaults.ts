@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { randomHex, sha256Hex } from "../crypto";
-import { ExistingPrimaryVaultError } from "../store";
+import { CloudVaultPairingForbiddenError, ExistingPrimaryVaultError } from "../store";
 import { generatePairingCode, normalizePairingCode } from "../tunnelProtocol";
 import type { VaultAuthContext, VaultOs } from "../types";
 import {
@@ -177,7 +177,10 @@ export function createVaultsRouter(releaseFetch?: ReleaseFetch) {
         nowIso: new Date().toISOString(),
       });
     } catch (err) {
-      if (err instanceof ExistingPrimaryVaultError) {
+      if (
+        err instanceof ExistingPrimaryVaultError ||
+        err instanceof CloudVaultPairingForbiddenError
+      ) {
         return c.json({ error: err.message }, 409);
       }
       throw err;

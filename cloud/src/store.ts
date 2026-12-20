@@ -33,6 +33,13 @@ export class ExistingPrimaryVaultError extends Error {
   }
 }
 
+export class CloudVaultPairingForbiddenError extends Error {
+  constructor() {
+    super("Managed Cloud Vault households do not pair local Privacy Vault devices.");
+    this.name = "CloudVaultPairingForbiddenError";
+  }
+}
+
 export interface ControlPlaneStore {
   // Users & Sessions
   findUserByGoogleSub(sub: string): Promise<CloudUser | null>;
@@ -882,6 +889,22 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }): Promise<VaultRecord | null> {
     await this.db.query("BEGIN");
     try {
+      // H97: Lock the household row first to serialize concurrent pairing confirmations
+      // under READ COMMITTED isolation AND verify live storage_mode atomically.
+      const hhRes = await this.db.query(
+        `SELECT storage_mode FROM households WHERE id = $1 FOR UPDATE`,
+        [params.householdId],
+      );
+      const hhRow = hhRes.rows[0];
+      if (!hhRow) {
+        await this.db.query("ROLLBACK");
+        return null;
+      }
+      if (String(hhRow.storage_mode) === "cloud_vault") {
+        await this.db.query("ROLLBACK");
+        throw new CloudVaultPairingForbiddenError();
+      }
+
       const codeRes = await this.db.query(
         `SELECT * FROM vault_pairing_codes
          WHERE code_hash = $1 AND expires_at > $2 AND issued_vault_id IS NULL
@@ -1672,6 +1695,11 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
     replacePrimary?: boolean;
     nowIso: string;
   }): Promise<VaultRecord | null> {
+    const hh = this.households.get(params.householdId);
+    if (!hh) return null;
+    if (hh.storage_mode === "cloud_vault") {
+      throw new CloudVaultPairingForbiddenError();
+    }
     let target = null;
     for (const pc of this.pairingCodes.values()) {
       if (pc.code_hash === params.codeHash && pc.expires_at > params.nowIso && !pc.issued_vault_id) {
