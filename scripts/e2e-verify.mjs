@@ -1868,7 +1868,7 @@ async function runProductionE2E(chromeBin) {
     await verifyAssetPersistence(cdp, true);
     logOk("Private asset history and encrypted provider settings persisted across restart without requesting a quote");
     await verifyMonarchPersistence(cdp, true);
-    logOk("Private Monarch history and review decisions survived restart without duplicate rows");
+    logOk("Private Monarch history and a partially reviewed draft survived restart without duplicate rows");
 
     // 7. Verify raw hearth.db on disk is SQLCipher-encrypted
     await cdp.clickSelector('[aria-label="Sign Out"]');
@@ -1889,7 +1889,7 @@ async function runProductionE2E(chromeBin) {
     for (const file of files) {
       const data = file === dbHostPath ? dbBytes : fs.readFileSync(file);
       bytesChecked += data.length;
-      for (const value of [accountName, adminEmail, "Copper Canyon Books", "Quiet library", "Copper Valley coupe", "TESTCAR0000000000", "synthetic-no-network"]) {
+      for (const value of [accountName, adminEmail, "Copper Canyon Books", "Quiet library", "Maple Weekend", "Pier Ferry", "Copper Valley coupe", "TESTCAR0000000000", "synthetic-no-network"]) {
         assert.equal(data.includes(Buffer.from(value)), false, "Unexpected plaintext in " + path.basename(file));
       }
     }

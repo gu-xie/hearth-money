@@ -199,7 +199,42 @@ async fn private_monarch_import_stays_scoped_to_the_verified_household_member() 
     .await;
     assert_eq!(plan["summary"]["new_rows"], 1);
     assert_eq!(plan["summary"]["balance_new"], 1);
-    let commit = json!({"input":input, "revision":plan["revision"]});
+    let stamp = dispatch(
+        &router,
+        "first",
+        "import/monarch/history",
+        Some(json!({"input":input,"progress":{"step":"review"}})),
+        200,
+    )
+    .await;
+    let mut patch = input.clone();
+    patch["files"] = json!([]);
+    patch["saved_source"] = stamp["source_token"].clone();
+    let rechecked = dispatch(
+        &router,
+        "first",
+        "import/monarch/preview",
+        Some(patch.clone()),
+        200,
+    )
+    .await;
+    assert_eq!(rechecked, plan);
+    assert_eq!(
+        dispatch(&router, "second", "import/monarch/history", None, 200).await,
+        json!([])
+    );
+    let path = format!("import/monarch/history/{}", stamp["id"].as_str().unwrap());
+    let missing = dispatch(&router, "second", &path, None, 404).await;
+    assert!(!missing.to_string().contains("Bicycle Shop"));
+    dispatch(
+        &router,
+        "second",
+        "import/monarch/preview",
+        Some(patch),
+        409,
+    )
+    .await;
+    let commit = json!({"input":input, "revision":plan["revision"],"draft":stamp});
     dispatch(
         &router,
         "second",
@@ -238,4 +273,14 @@ async fn private_monarch_import_stays_scoped_to_the_verified_household_member() 
     assert_eq!(replay["summary"]["new_rows"], 0);
     assert_eq!(replay["summary"]["balance_new"], 0);
     assert_eq!(replay["summary"]["matched_rows"], 1);
+    let purger = format!("{path}/purge");
+    let check = dispatch(&router, "first", &purger, Some(json!({"version":2})), 200).await;
+    assert_eq!(check["blockers"], json!([]));
+    let action = json!({"version":2,"revision":check["revision"]});
+    dispatch(&router, "second", &purger, Some(action.clone()), 404).await;
+    dispatch(&router, "first", &purger, Some(action), 200).await;
+    assert_eq!(
+        dispatch(&router, "first", "import/monarch/history", None, 200).await,
+        json!([])
+    );
 }

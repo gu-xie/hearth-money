@@ -7,8 +7,10 @@ import type { Wizard } from "./useMonarch";
 export const countLabel = (count: number, singular: string, plural = singular + "s") =>
   count.toLocaleString() + " " + (count === 1 ? singular : plural);
 
-export const accountLabel = (a: Account) =>
-  [a.name, a.mask && "••" + a.mask, a.institution_name, a.is_hidden && "Hidden", a.visibility === "private" && "Private"].filter(Boolean).join(" · ");
+export const accountLabel = (a: Account, visibility?: Account["visibility"]) => {
+  const effective = visibility ?? a.visibility;
+  return [a.name, a.mask && "••" + a.mask, a.institution_name, a.is_hidden && "Hidden", effective === "private" && "Private"].filter(Boolean).join(" · ");
+};
 
 export function evidence(candidate: AccountCandidate) {
   const signals: Record<AccountCandidate["signals"][number], string> = {

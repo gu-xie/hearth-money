@@ -80,7 +80,18 @@
   letter-spacing: 0;
   scroll-margin-block: 24px;
 }
-.match-heading:focus { outline: none; }
+.match-heading:focus:not(:focus-visible) { outline: none; }
+.match-heading:focus-visible { outline: 2px solid var(--green); outline-offset: 3px; border-radius: var(--radius-sm); }
+.match-confirm-group { justify-content: flex-end; }
+.match-shortcut { font-size: var(--text-xs); color: var(--text-muted); }
+.match-shortcut kbd {
+  font-family: var(--font-mono, monospace);
+  font-size: 0.92em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+}
 .match-done, .match-alternatives button > span:last-child { display: inline-flex; align-items: center; gap: 4px; color: var(--green); }
 .match-panel .migration-account { grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 8px 0 0; }
 .match-panel .migration-source { align-items: center; }

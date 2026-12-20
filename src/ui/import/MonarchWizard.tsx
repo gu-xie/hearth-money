@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Diagnostics, LinkHistory } from "./shared";
 import { useApp } from "../../state/AppContext";
 import { ConnectAccountModal } from "../accounts/ConnectAccountModal";
@@ -6,23 +6,112 @@ import { Icon } from "../shared/Icon";
 import { fileAccountHint } from "./accountReview";
 import { AccountStep } from "./AccountStep";
 import { CategoryStep } from "./MappingSteps";
+import { TransactionStep } from "./TransactionStep";
+import { DraftBar, SavedImports } from "./SavedImports";
 import { ReviewStep, SuccessStep } from "./ReviewStep";
 import { useMonarch, type Step, type Wizard, type WizardProps } from "./useMonarch";
+import type { MonarchFile } from "../../contracts/monarch";
 
 const steps = [
-  ["files", "Files"], ["accounts", "Accounts"], ["categories", "Categories"], ["review", "Review"],
+  ["files", "Files"], ["accounts", "Accounts"], ["categories", "Categories"], ["transactions", "Transactions"], ["review", "Review"],
 ] as const;
 
 export const MonarchWizard: React.FC<WizardProps> = (props) => {
   const w = useMonarch(props);
-  const { openManualAccountModal, pushToast } = useApp();
+  const { openManualAccountModal, pushToast, setNavigationGuard } = useApp();
   const [connect, setConnect] = useState(false);
+  const [pendingLeave, setPendingLeave] = useState<{ reason: string; proceed: () => void } | null>(null);
+  const [leavingSave, setLeavingSave] = useState(false);
   const section = useRef<HTMLDivElement>(null);
   const lastStep = useRef<Step>("files");
-  const activeSteps = w.preview && w.step !== "categories" && !w.preview.rows.some((row) => row.status !== "excluded") && !w.preview.blockers.length
-    ? steps.filter(([id]) => id !== "categories") : steps;
+  const hasActiveWork = w.step !== "done" && !w.example && (w.input.files.length > 0 || !!w.input.attach);
+  const needsLeaveGuard = hasActiveWork && (
+    w.checking ||
+    w.draft.pending ||
+    Boolean(w.draft.error) ||
+    !w.draft.enabled ||
+    !w.draft.stamp ||
+    w.draft.dirty
+  );
+  const canSaveBeforeLeave = Boolean(w.draft.enabled && !w.draft.error && !w.checking && !w.stale && w.preview && !w.saving);
+
+  const requestLeave = useCallback((reason: string, proceed: () => void) => {
+    if (!needsLeaveGuard) {
+      proceed();
+      return;
+    }
+    setPendingLeave({ reason, proceed });
+  }, [needsLeaveGuard]);
+
+  useEffect(() => {
+    const ref = props.leaveGuardRef;
+    if (!ref) return;
+    ref.current = {
+      needsGuard: needsLeaveGuard,
+      canSave: canSaveBeforeLeave,
+      reason: w.draft.error
+        ? "Your latest changes could not be saved."
+        : w.draft.pending
+          ? "A draft save is still in progress."
+          : w.checking
+            ? "A preview check is still in progress."
+            : "Switching formats clears unsaved choices. Saved drafts stay in your vault.",
+      save: () => w.draft.save(),
+    };
+    return () => { ref.current = null; };
+  }, [props.leaveGuardRef, needsLeaveGuard, canSaveBeforeLeave, w.draft, w.checking]);
+
+  useEffect(() => {
+    if (!needsLeaveGuard) {
+      setNavigationGuard(null);
+      setPendingLeave(null);
+      return;
+    }
+    const guard = (proceed: () => void) => {
+      setPendingLeave({
+        reason: w.draft.error
+          ? "Your latest changes could not be saved."
+          : w.draft.pending
+            ? "A draft save is still in progress."
+            : w.checking
+              ? "A preview check is still in progress."
+              : "You have unsaved import changes.",
+        proceed,
+      });
+      return true;
+    };
+    setNavigationGuard(guard);
+    return () => setNavigationGuard(null);
+  }, [needsLeaveGuard, w.draft.error, w.draft.pending, w.checking, setNavigationGuard]);
+
+  const confirmDiscardLeave = () => {
+    const action = pendingLeave;
+    setPendingLeave(null);
+    setNavigationGuard(null);
+    action?.proceed();
+  };
+
+  const confirmSaveAndLeave = async () => {
+    const action = pendingLeave;
+    if (!action || !canSaveBeforeLeave) return;
+    setLeavingSave(true);
+    const ok = await w.draft.save();
+    setLeavingSave(false);
+    if (ok) {
+      setPendingLeave(null);
+      setNavigationGuard(null);
+      action.proceed();
+    }
+  };
+
+  const needsAssignment = Boolean(w.preview?.files.some((f) => !f.count || f.needs_account));
+  const activeSteps = steps.filter(([id]) => {
+    if (!w.preview || needsAssignment) return true;
+    if (id === "transactions") return w.step === "transactions" || w.preview.rows.length > 0;
+    if (id === "categories") return w.step === "categories" || w.preview.rows.some((row) => row.status !== "excluded");
+    return true;
+  });
   const position = activeSteps.findIndex(([id]) => id === w.step);
-  const needsAssignment = w.preview?.files.some((f) => !f.count || f.needs_account);
   const linked = Boolean(w.input.attach);
 
   useEffect(() => {
@@ -39,18 +128,36 @@ export const MonarchWizard: React.FC<WizardProps> = (props) => {
 
   return (
     <div className="migration" ref={section} aria-busy={w.checking || w.saving}>
+      {pendingLeave && (
+        <div className="migration-note warning migration-between" role="alertdialog" aria-label="Unsaved import changes">
+          <span>{pendingLeave.reason} Save or discard before leaving?</span>
+          <div className="migration-inline">
+            <button type="button" className="btn btn-sm" disabled={leavingSave} onClick={() => setPendingLeave(null)}>Keep editing</button>
+            {canSaveBeforeLeave && (
+              <button type="button" className="btn btn-sm btn-primary" disabled={leavingSave} onClick={() => void confirmSaveAndLeave()}>
+                {leavingSave ? "Saving…" : "Save & exit"}
+              </button>
+            )}
+            <button type="button" className="btn btn-sm btn-ghost" disabled={leavingSave} onClick={confirmDiscardLeave}>Discard changes</button>
+          </div>
+        </div>
+      )}
       {w.step !== "done" && !linked && (
         <nav aria-label="Monarch import steps" className="migration-steps" style={{ "--step-count": activeSteps.length } as React.CSSProperties}>
           {activeSteps.map(([id, label], index) => (
-            <button type="button" key={id} aria-current={position === index ? "step" : undefined}
-              disabled={w.saving || (index > 0 && (!w.preview || needsAssignment ||
+            <button type="button" key={id} aria-label={label} aria-current={position === index ? "step" : undefined}
+              disabled={w.saving || (id === "review" && !!w.preview?.summary.needs_review) || (index > 0 && (!w.preview || needsAssignment ||
                 (index > 1 && (!w.accountsReviewed || w.preview.blockers.length > 0)) || ((w.checking || w.stale) && position < index)))}
               onClick={() => w.setStep(id)}>
-              <span>{index < position ? <Icon name="check" size={14} /> : index + 1}</span>{label}
+              <span>{index < position ? <Icon name="check" size={14} /> : index + 1}</span><b style={{ fontWeight: 550 }}>{label}</b>
             </button>
           ))}
         </nav>
       )}
+      {w.step !== "done" && !linked && <DraftBar w={w} />}
+      {w.notice && <div className="migration-note migration-between" role="status">
+        <span>{w.notice}</span><button className="btn btn-ghost btn-icon" aria-label="Dismiss import notice" onClick={() => w.setNotice("")}><Icon name="x" /></button>
+      </div>}
       {w.optionsError && (
         <div className="migration-note danger migration-between" role="alert">
           <span>{w.optionsError}</span>
@@ -79,9 +186,10 @@ export const MonarchWizard: React.FC<WizardProps> = (props) => {
         </div>
       )}
       {linked && w.step === "files" && w.checking && <div role="status" className="migration-note">Comparing your manual history with the bank…</div>}
-      {w.step === "files" && !linked && <FileStep w={w} connect={() => setConnect(true)} />}
+      {w.step === "files" && !linked && <FileStep w={w} connect={() => setConnect(true)} requestLeave={requestLeave} />}
       {w.step === "accounts" && w.preview && <AccountStep w={w} plan={w.preview} connect={() => setConnect(true)} />}
       {w.step === "categories" && w.preview && <CategoryStep w={w} plan={w.preview} />}
+      {w.step === "transactions" && w.preview && <TransactionStep w={w} plan={w.preview} />}
       {w.step === "review" && w.preview && <ReviewStep w={w} plan={w.preview} />}
       {w.step === "done" && w.receipt && <SuccessStep w={w} receipt={w.receipt} connect={() => setConnect(true)} />}
       <ConnectAccountModal open={connect} onClose={() => setConnect(false)}
@@ -103,10 +211,21 @@ export const MonarchWizard: React.FC<WizardProps> = (props) => {
   );
 };
 
-function FileStep({ w, connect }: { w: Wizard; connect: () => void }) {
+function FileStep({ w, connect, requestLeave }: { w: Wizard; connect: () => void; requestLeave: (reason: string, proceed: () => void) => void }) {
   const { pendingConnectionHealth, navigateToAccounts } = useApp();
   const [dragging, setDragging] = useState(false);
   const [paste, setPaste] = useState("");
+  const [draftAccounts, setDraftAccounts] = useState<Record<string, string>>({});
+  const fileIds = useRef(new WeakMap<MonarchFile, string>());
+  const nextFileId = useRef(0);
+  const getFileId = (f: MonarchFile) => {
+    let id = fileIds.current.get(f);
+    if (!id) {
+      id = `monarch-file-${++nextFileId.current}`;
+      fileIds.current.set(f, id);
+    }
+    return id;
+  };
   const inputRef = useRef<HTMLInputElement>(null);
   const plan = w.preview;
   const files = w.input.files;
@@ -119,6 +238,7 @@ function FileStep({ w, connect }: { w: Wizard; connect: () => void }) {
 
   return (
     <>
+      {!hasFiles && w.options.saved_imports && <SavedImports w={w} />}
       <section className={"migration-panel migration-welcome" + (hasFiles ? " migration-adding" : "")}>
         <div className="migration-guide">
           <h2 tabIndex={-1}>Move from Monarch</h2>
@@ -176,7 +296,7 @@ function FileStep({ w, connect }: { w: Wizard; connect: () => void }) {
           </button>
           <div className="migration-muted migration-icon-line">
             <Icon name="shield" size={15} />
-            <span>Your vault checks for overlaps. Nothing is saved until you confirm the preview.</span>
+            <span>Your vault checks for overlaps. Only the final confirmation changes your ledger.</span>
           </div>
           <details className="migration-paste">
             <summary>Paste CSV instead</summary>
@@ -193,13 +313,18 @@ function FileStep({ w, connect }: { w: Wizard; connect: () => void }) {
         <div className="migration-panel">
           <div className="migration-between">
             <h2 tabIndex={-1}>Selected files</h2>
-            <button className="btn btn-ghost btn-sm" onClick={w.reset}>Clear all</button>
+            <button type="button" className="btn btn-ghost btn-sm"
+              onClick={() => requestLeave(w.draft.stamp ? "You have unsaved draft changes." : "Clearing all removes these selected files and choices.", w.reset)}>
+              {w.draft.stamp ? "Close draft" : "Clear all"}
+            </button>
           </div>
           {files.map((file, i) => {
+            const fileId = getFileId(file);
             const info = plan?.files[i];
             const hint = info?.needs_account && plan ? fileAccountHint(file.name, plan.accounts, w.options.accounts) : undefined;
+            const currentText = Object.hasOwn(draftAccounts, fileId) ? draftAccounts[fileId] : (file.account ?? hint ?? "");
             return (
-              <div className="migration-file" key={i + file.name}>
+              <div className="migration-file" key={fileId}>
                 <Icon name={info?.kind === "balances" ? "reports" : "list"} size={18} />
                 <div>
                   <strong>{file.name}</strong>
@@ -207,21 +332,32 @@ function FileStep({ w, connect }: { w: Wizard; connect: () => void }) {
                   {(info?.needs_account || file.account) && (
                     <form className="migration-assignment" onSubmit={(e) => {
                       e.preventDefault();
-                      const name = String(new FormData(e.currentTarget).get("account") || "").trim();
+                      const name = currentText.trim();
                       if (!name) return;
-                      w.changeFiles(files.map((f, index) => i === index ? { ...f, account: name } : f));
+                      const updated = { ...file, account: name };
+                      fileIds.current.set(updated, fileId);
+                      w.changeFiles(files.map((f, index) => i === index ? updated : f));
                     }}>
                       <label>Which Monarch account is this file for?
                         <input list="migration-sources" name="account" className="input" required
-                          key={file.account ?? hint} placeholder="Choose or enter the account name" defaultValue={file.account ?? hint} />
+                          placeholder="Choose or enter the account name"
+                          value={currentText}
+                          onChange={(e) => setDraftAccounts((prev) => ({ ...prev, [fileId]: e.target.value }))} />
                       </label>
                       <button className="btn btn-sm" disabled={w.checking}>Assign</button>
                       {hint && <span className="migration-hint">Suggested from the file name. Check it before assigning.</span>}
                     </form>
                   )}
                 </div>
-                <button className="btn btn-icon btn-ghost" aria-label={"Remove " + file.name}
-                  onClick={() => w.changeFiles(files.filter((_, j) => j !== i))}><Icon name="x" /></button>
+                <button type="button" className="btn btn-icon btn-ghost" aria-label={"Remove " + file.name}
+                  onClick={() => {
+                    const remaining = files.filter((_, j) => j !== i);
+                    if (!remaining.length) {
+                      requestLeave("Removing the final file closes this import and clears unsaved choices.", () => w.changeFiles(remaining));
+                    } else {
+                      w.changeFiles(remaining);
+                    }
+                  }}><Icon name="x" /></button>
               </div>
             );
           })}

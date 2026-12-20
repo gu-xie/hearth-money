@@ -36,7 +36,7 @@ http = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "charset", "http2"] }
 
 # Database & cryptography
-rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl", "chrono", "uuid"] }
+rusqlite = { version = "0.44", default-features = false, features = ["cache", "bundled-sqlcipher-vendored-openssl", "chrono", "uuid", "fallible_uint"] }
 argon2 = "0.5"
 chacha20poly1305 = "0.10"
 hkdf = "0.12"

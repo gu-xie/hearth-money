@@ -135,6 +135,11 @@ impl Plan {
             let t = &write.tx;
             if write.insert {
                 insert_transaction_row(conn, t)?;
+                if write.merchant_from_statement {
+                    conn.prepare_cached(
+                        "INSERT OR IGNORE INTO monarch_statement_merchants (transaction_id) VALUES (?1)",
+                    )?.execute([&t.id])?;
+                }
             } else if write.changed {
                 // Keep settlement fields, bank ID, merchant and existing tags.
                 // Only a confirmed history merge can move a split or pair.

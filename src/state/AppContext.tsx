@@ -177,6 +177,7 @@ interface AppContextValue {
   pendingMonarchFiles: React.MutableRefObject<File[] | null>;
   pendingNetWorthHistory: React.MutableRefObject<boolean>;
   pendingConnectionHealth: React.MutableRefObject<boolean>;
+  setNavigationGuard: (guard: ((proceed: () => void) => boolean) | null) => void;
   connectionModalOpen: boolean;
   setConnectionModalOpen: (open: boolean) => void;
   openConnectionModal: () => void;
@@ -266,8 +267,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
   const lastHashRef = useRef<string>(
     typeof window !== "undefined" ? window.location.hash : "",
   );
+  const routeRef = useRef<RouteId>(route);
+  const navigationGuardRef = useRef<((proceed: () => void) => boolean) | null>(null);
 
-  const setRoute = useCallback((next: RouteId) => {
+  useEffect(() => {
+    routeRef.current = route;
+  }, [route]);
+
+  const setNavigationGuard = useCallback((guard: ((proceed: () => void) => boolean) | null) => {
+    navigationGuardRef.current = guard;
+  }, []);
+
+  const applyRoute = useCallback((next: RouteId) => {
+    routeRef.current = next;
     setRouteState(next);
     if (typeof window !== "undefined") {
       const targetHash = `#/${next}`;
@@ -278,26 +290,43 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     }
   }, []);
 
+  const setRoute = useCallback((next: RouteId) => {
+    const guard = navigationGuardRef.current;
+    if (next !== routeRef.current && guard && guard(() => applyRoute(next))) {
+      return;
+    }
+    applyRoute(next);
+  }, [applyRoute]);
+
   useEffect(() => {
     if (typeof window === "undefined") return;
     lastHashRef.current = window.location.hash;
     const onHashChange = () => {
       const currentHash = window.location.hash;
       if (currentHash === lastHashRef.current) return;
-      lastHashRef.current = currentHash;
+      const previousHash = lastHashRef.current;
       const cleaned = currentHash.replace(/^#\/?/, "").split("?")[0]?.trim() ?? "";
-      if (!cleaned) {
-        setRouteState("dashboard");
+      const target: RouteId | null = !cleaned ? "dashboard" : parseHashRoute(currentHash);
+      if (!target) {
+        lastHashRef.current = currentHash;
         return;
       }
-      const parsed = parseHashRoute(currentHash);
-      if (parsed) {
-        setRouteState(parsed);
+      const guard = navigationGuardRef.current;
+      if (target !== routeRef.current && guard) {
+        const intercepted = guard(() => applyRoute(target));
+        if (intercepted) {
+          lastHashRef.current = previousHash;
+          window.location.hash = previousHash;
+          return;
+        }
       }
+      lastHashRef.current = currentHash;
+      routeRef.current = target;
+      setRouteState(target);
     };
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
-  }, []);
+  }, [applyRoute]);
 
   useEffect(() => {
     try {
@@ -382,6 +411,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
   }, [setRoute]);
 
   const exitInteractiveDemo = useCallback(() => {
+    pendingMonarchFiles.current = null;
     clearDataCache();
     try {
       window.sessionStorage.removeItem(INTERACTIVE_DEMO_STORAGE_KEY);
@@ -396,10 +426,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     setUnreviewedCount(0);
     setSandboxStatus(null);
     setAuthLoading(true);
-    setRoute("dashboard");
+    applyRoute("dashboard");
     setAuthRefreshTick((t) => t + 1);
     setRefreshTick((t) => t + 1);
-  }, [setRoute]);
+  }, [applyRoute]);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -912,6 +942,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     try {
       await api.logout();
     } finally {
+      pendingMonarchFiles.current = null;
       clearDataCache();
       setCurrentUser(null);
       setUsers([]);
@@ -928,6 +959,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
   const switchUser = useCallback(
     async (userId: string) => {
       const user = await api.switchDemoUser(userId);
+      pendingMonarchFiles.current = null;
       clearDataCache();
       setCurrentUser(user);
       setAuthRefreshTick((t) => t + 1);
@@ -1236,6 +1268,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
         pendingMonarchFiles,
         pendingNetWorthHistory,
         pendingConnectionHealth,
+        setNavigationGuard,
         connectionModalOpen,
         setConnectionModalOpen,
         openConnectionModal,

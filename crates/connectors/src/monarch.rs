@@ -40,6 +40,11 @@ pub enum MonarchKind {
     Balances,
 }
 
+const MAX_MONARCH_ROWS: usize = 100_000;
+const MAX_MONARCH_WARNINGS: usize = 100;
+const MAX_MONARCH_FIELD_BYTES: usize = 4_096;
+const MAX_MONARCH_NOTES_BYTES: usize = 16_384;
+
 #[derive(Debug)]
 pub struct MonarchFile {
     pub kind: MonarchKind,
@@ -50,14 +55,22 @@ pub struct MonarchFile {
     pub account_ids: BTreeSet<(String, String)>,
     pub details: BTreeSet<(String, AccountDetails)>,
     pub transactions: Vec<ConnectorTransaction>,
+    /// Aligned 1:1 with `transactions`; `true` when `Merchant` was absent/empty
+    /// and `Original Statement` was promoted to `merchant_name`.
+    pub merchant_from_statement: Vec<bool>,
     pub balances: Vec<MonarchBalanceRow>,
     pub warnings: Vec<String>,
+    /// Total count of rejected/invalid rows, independent of warning truncation.
+    pub invalid_rows: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AccountDetails {
     pub institution: Option<String>,
     pub kind: Option<String>,
+    pub subtype: Option<String>,
+    pub closed: Option<bool>,
+    pub closed_on: Option<String>,
     pub mask: Option<String>,
 }
 
@@ -162,6 +175,16 @@ pub fn parse_monarch_export<R: Read>(
     let account_id = column(&["account id"])?;
     let institution = column(&["institution", "institution name", "financial institution"])?;
     let account_type = column(&["account type"])?;
+    let subtype = column(&["account subtype", "account sub-type", "account sub type"])?;
+    let status = column(&["account status", "account state"])?;
+    let is_closed = column(&["closed", "is closed", "account closed", "is account closed"])?;
+    let closure = column(&[
+        "closed on",
+        "closed date",
+        "date closed",
+        "closure date",
+        "account closed date",
+    ])?;
     let mask = column(&["account mask", "last four", "last 4"])?;
     let currency = column(&["currency"])?;
     let balance = column(&["balance", "account balance"])?;
@@ -182,6 +205,20 @@ pub fn parse_monarch_export<R: Read>(
                         | "institution name"
                         | "financial institution"
                         | "account type"
+                        | "account subtype"
+                        | "account sub-type"
+                        | "account sub type"
+                        | "account status"
+                        | "account state"
+                        | "is closed"
+                        | "closed"
+                        | "account closed"
+                        | "is account closed"
+                        | "closed on"
+                        | "closed date"
+                        | "date closed"
+                        | "closure date"
+                        | "account closed date"
                         | "account mask"
                         | "last four"
                         | "last 4"
@@ -208,16 +245,39 @@ pub fn parse_monarch_export<R: Read>(
         account_ids: BTreeSet::new(),
         details: BTreeSet::new(),
         transactions: Vec::new(),
+        merchant_from_statement: Vec::new(),
         balances: Vec::new(),
         warnings: Vec::new(),
+        invalid_rows: 0,
+    };
+    let mut warnings_truncated = false;
+    let mut push_warning = |warnings: &mut Vec<String>, invalid_rows: &mut usize, msg: String| {
+        *invalid_rows += 1;
+        if warnings.len() < MAX_MONARCH_WARNINGS {
+            warnings.push(msg);
+        } else if !warnings_truncated {
+            warnings_truncated = true;
+            warnings.push(format!(
+                "Additional warnings omitted (showing first {MAX_MONARCH_WARNINGS})."
+            ));
+        }
     };
     let mut missing_names = false;
+    let mut row_count = 0usize;
     for (index, record) in rdr.records().enumerate() {
+        row_count += 1;
+        if row_count > MAX_MONARCH_ROWS {
+            return Err(ConnectorError::Parse(format!(
+                "This export exceeds the {MAX_MONARCH_ROWS} row limit. Split it into smaller files."
+            )));
+        }
         let row = index + 2;
         let Ok(record) = record else {
-            file.warnings.push(format!(
-                "Row {row} has invalid CSV or a different column count."
-            ));
+            push_warning(
+                &mut file.warnings,
+                &mut file.invalid_rows,
+                format!("Row {row} has invalid CSV or a different column count."),
+            );
             continue;
         };
         if record.iter().all(str::is_empty) {
@@ -230,39 +290,94 @@ pub fn parse_monarch_export<R: Read>(
             name
         } else {
             missing_names = true;
-            file.warnings
-                .push(format!("Row {row} has no account name."));
+            push_warning(
+                &mut file.warnings,
+                &mut file.invalid_rows,
+                format!("Row {row} has no account name."),
+            );
             continue;
         };
+        if account_name.len() > MAX_MONARCH_FIELD_BYTES {
+            push_warning(
+                &mut file.warnings,
+                &mut file.invalid_rows,
+                format!("Row {row} has an account name that is too long."),
+            );
+            continue;
+        }
         let Some(posted_date) = export_date(&record[date]) else {
-            file.warnings
-                .push(format!("Row {row} has an invalid date."));
+            push_warning(
+                &mut file.warnings,
+                &mut file.invalid_rows,
+                format!("Row {row} has an invalid date."),
+            );
             continue;
         };
         let raw = &record[value];
         if field(currency).is_some_and(|s| !s.eq_ignore_ascii_case("USD"))
             || raw.contains(['€', '£'])
         {
-            file.warnings.push(format!("Row {row} is not in USD."));
+            push_warning(
+                &mut file.warnings,
+                &mut file.invalid_rows,
+                format!("Row {row} is not in USD."),
+            );
             continue;
         }
         let Some(cents) = parse_export_amount(raw) else {
-            file.warnings
-                .push(format!("Row {row} has an invalid amount."));
+            push_warning(
+                &mut file.warnings,
+                &mut file.invalid_rows,
+                format!("Row {row} has an invalid amount."),
+            );
             continue;
         };
         if let Some(id) = field(account_id) {
             file.account_ids.insert((account_name.into(), id.into()));
         }
-        if institution.is_some() || account_type.is_some() || mask.is_some() {
+        if [
+            institution,
+            account_type,
+            subtype,
+            mask,
+            status,
+            is_closed,
+            closure,
+        ]
+        .iter()
+        .any(Option::is_some)
+        {
+            // Never interpret a transaction's generic Status (e.g. settled)
+            // as account status. Preserve conflicting account hints for review.
+            let parse_status = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
+                "closed" | "cancelled" | "canceled" | "paid off" | "true" | "yes" | "1" => {
+                    Some(true)
+                }
+                "open" | "active" | "false" | "no" | "0" => Some(false),
+                _ => None,
+            };
+            let flag = field(is_closed).and_then(parse_status);
+            let state = field(status).and_then(parse_status);
             let details = AccountDetails {
                 institution: field(institution).map(str::to_owned),
                 kind: field(account_type).map(str::to_owned),
+                subtype: field(subtype).map(str::to_owned),
+                closed: flag.or(state),
+                closed_on: field(closure).and_then(export_date),
                 mask: field(mask)
                     .map(|s| s.trim_start_matches(['*', '•', 'X', 'x', ' ']))
                     .filter(|s| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()))
                     .map(str::to_owned),
             };
+            if state.is_some() && flag.is_some() && state != flag {
+                file.details.insert((
+                    account_name.into(),
+                    AccountDetails {
+                        closed: state,
+                        ..Default::default()
+                    },
+                ));
+            }
             file.details.insert((account_name.into(), details));
         }
         if kind == Balances {
@@ -273,11 +388,28 @@ pub fn parse_monarch_export<R: Read>(
             });
             continue;
         }
+        let from_statement = field(merchant).is_none();
         let Some(merchant_name) = field(merchant).or_else(|| field(original)) else {
-            file.warnings
-                .push(format!("Row {row} has no merchant or original statement."));
+            push_warning(
+                &mut file.warnings,
+                &mut file.invalid_rows,
+                format!("Row {row} has no merchant or original statement."),
+            );
             continue;
         };
+        let raw_name = field(original).unwrap_or(merchant_name);
+        if merchant_name.len() > MAX_MONARCH_FIELD_BYTES
+            || raw_name.len() > MAX_MONARCH_FIELD_BYTES
+            || field(notes).is_some_and(|n| n.len() > MAX_MONARCH_NOTES_BYTES)
+        {
+            push_warning(
+                &mut file.warnings,
+                &mut file.invalid_rows,
+                format!("Row {row} has a text field that exceeds the maximum allowed length."),
+            );
+            continue;
+        }
+        file.merchant_from_statement.push(from_statement);
         file.transactions.push(ConnectorTransaction {
             external_id: field(id).map(str::to_owned),
             account_external_id: account_name.to_string(),
@@ -285,7 +417,7 @@ pub fn parse_monarch_export<R: Read>(
             authorized_date: None,
             amount_cents: cents,
             currency: "USD".into(),
-            raw_name: field(original).unwrap_or(merchant_name).to_string(),
+            raw_name: raw_name.to_string(),
             merchant_name: merchant_name.to_string(),
             is_pending: false,
             category_hint: field(category).map(str::to_owned),
@@ -557,5 +689,22 @@ mod tests {
         );
         let parsed = parse_monarch_export(csv.as_bytes(), Some("Wallet")).unwrap();
         assert_eq!(parsed.balances[0].account_name, "Wallet");
+    }
+
+    #[test]
+    fn invalid_rows_counter_is_uncapped_while_warnings_stay_bounded() {
+        let mut content = String::from("Date,Account,Merchant,Amount\n");
+        for i in 0..1_000 {
+            content.push_str(&format!("not-a-date-{i},Checking,Store,-10.00\n"));
+        }
+        content.push_str("2025-03-01,Checking,Valid Store,-12.34\n");
+        let parsed = parse_monarch_export(content.as_bytes(), None).unwrap();
+        assert_eq!(parsed.transactions.len(), 1);
+        assert_eq!(parsed.invalid_rows, 1_000);
+        assert!(
+            parsed.warnings.len() <= MAX_MONARCH_WARNINGS + 1,
+            "warnings not bounded: {}",
+            parsed.warnings.len()
+        );
     }
 }

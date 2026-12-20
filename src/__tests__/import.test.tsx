@@ -12,7 +12,9 @@ describe("Monarch Money Sample Import Flow", () => {
     // Wait for preview table and duplicate detection badges
     await screen.findByText("Import Preview");
     expect(screen.getByText(/Duplicates Detected/i)).toBeInTheDocument();
-    expect(screen.getByText("REI Co-op")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "View transactions" }));
+    expect((await screen.findAllByText("REI Co-op")).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole("button", { name: "Review import" }));
 
     // Commit new rows
     const commitBtn = screen.getByRole("button", { name: /Commit \d+ New Rows/i });

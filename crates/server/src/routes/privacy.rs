@@ -150,6 +150,20 @@ async fn export_json(
     Ok((headers, payload))
 }
 
+fn neutralize_csv_cell(value: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = value.trim_start_matches([' ', '\t', '\r', '\n']);
+    let dangerous = |s: &str| {
+        s.chars()
+            .next()
+            .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'))
+    };
+    if dangerous(value) || dangerous(trimmed) {
+        std::borrow::Cow::Owned(format!("'{value}"))
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    }
+}
+
 async fn export_csv(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
@@ -206,13 +220,20 @@ async fn export_csv(
             let abs = tx.amount_cents.unsigned_abs();
             let amount_str = format!("{sign}{}.{:02}", abs / 100, abs % 100);
 
+            let posted_date = neutralize_csv_cell(&tx.posted_date);
+            let merchant = neutralize_csv_cell(&tx.merchant_name);
+            let category = neutralize_csv_cell(&cat_name);
+            let account = neutralize_csv_cell(&acct_name);
+            let raw_name = neutralize_csv_cell(&tx.raw_name);
+            let notes = neutralize_csv_cell(&tx.notes);
+
             wtr.write_record([
-                tx.posted_date.as_str(),
-                tx.merchant_name.as_str(),
-                cat_name.as_str(),
-                acct_name.as_str(),
-                tx.raw_name.as_str(),
-                tx.notes.as_str(),
+                posted_date.as_ref(),
+                merchant.as_ref(),
+                category.as_ref(),
+                account.as_ref(),
+                raw_name.as_ref(),
+                notes.as_ref(),
                 amount_str.as_str(),
                 if tx.is_pending { "true" } else { "false" },
                 if tx.is_reviewed { "true" } else { "false" },

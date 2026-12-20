@@ -1,4 +1,7 @@
-import type { AccountCandidate, MonarchInput, MonarchOptions, MonarchPreview, MonarchReceipt } from "./monarch";
+import type {
+  AccountCandidate, DraftStamp, ImportHistoryItem, ImportProgress, MonarchInput, MonarchOptions, MonarchPreview,
+  MonarchReceipt, PurgePreview, ReviewAnswer, ReviewQuestion, SavedImport,
+} from "./monarch";
 import type { AssetAccess, AssetAccessChange, AssetDetails, AssetEstimate, AssetIndex, AssetProvider, AssetSave } from "./assets";
 import { demoApi } from "../demo/demoApi";
 import { clearDataCache } from "../state/dataCache";
@@ -98,8 +101,23 @@ export function setDemoAdapterMode(enabled: boolean): void {
   clearDataCache();
 }
 
+function sanitizeErrorText(text: string, fallback: string, contentType: string): string {
+  const isHtml =
+    contentType.includes("text/html") ||
+    /^\s*(?:<!doctype\s+html|<html\b|<head\b|<body\b)/i.test(text) ||
+    /<(?:html|head|body|title|div|p|h[1-6]|script|style|br)\b[^>]*>/i.test(text);
+  if (!isHtml) return text;
+  const titleMatch = text.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleMatch?.[1]?.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+  if (title && title.length <= 120) {
+    return `${fallback} (${title})`;
+  }
+  return fallback;
+}
+
 async function parseErrorBody(res: Response): Promise<{ message: string; code?: string }> {
   let message = `HTTP ${res.status}: ${res.statusText || "Request failed"}`;
+  const contentType = (res.headers?.get?.("content-type") ?? "").toLowerCase();
   try {
     if (typeof res.text === "function") {
       const text = await res.text();
@@ -117,9 +135,9 @@ async function parseErrorBody(res: Response): Promise<{ message: string; code?: 
             return { message, code };
           }
         } catch {
-          return { message: text };
+          return { message: sanitizeErrorText(text, message, contentType) };
         }
-        return { message: text };
+        return { message: sanitizeErrorText(text, message, contentType) };
       }
     } else if (typeof res.json === "function") {
       const parsed = (await res.json()) as { error?: unknown; message?: unknown; code?: unknown };
@@ -140,13 +158,20 @@ async function parseErrorBody(res: Response): Promise<{ message: string; code?: 
   return { message };
 }
 
+function acceptsGzip(path: string, method?: string): boolean {
+  if (typeof DecompressionStream === "undefined") return false;
+  if (path === "/import/monarch/preview") return true;
+  if ((!method || method.toUpperCase() === "GET") && /^\/import\/monarch\/history\/[^/]+$/.test(path)) return true;
+  return false;
+}
+
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const compressedPreview = path === "/import/monarch/preview" && typeof DecompressionStream !== "undefined";
+  const compressed = acceptsGzip(path, init?.method);
   const res = await fetch(`${API_BASE}${path}`, {
     credentials: "include",
     headers: {
       "Content-Type": "application/json",
-      ...(compressedPreview ? { Accept: "application/gzip, application/json" } : {}),
+      ...(compressed ? { Accept: "application/gzip, application/json" } : {}),
       ...(init?.headers ?? {}),
     },
     ...init,
@@ -158,7 +183,8 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   if (res.status === 204) {
     return undefined as T;
   }
-  if (compressedPreview && res.body && res.headers.get("content-type") === "application/gzip") {
+  const contentType = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  if (compressed && res.body && contentType === "application/gzip") {
     return new Response(res.body.pipeThrough(new DecompressionStream("gzip"))).json() as Promise<T>;
   }
   return (await res.json()) as T;
@@ -171,6 +197,17 @@ async function withFallback<T>(
   if (forceDemoMode) return fallback();
   return remote();
 }
+
+// Only a vault advertising these capabilities may receive draft files or
+// Decision questions. Never send an offline demo session to a real vault.
+function importRequest<T>(route: string, data?: unknown, signal?: AbortSignal): Promise<T> {
+  if (forceDemoMode) return Promise.reject(new Error("This feature requires a connected vault."));
+  return fetchJson<T>("/import/monarch/" + route, data === undefined
+    ? { signal, cache: "no-store" }
+    : { method: "POST", body: JSON.stringify(data), signal });
+}
+
+const historyPath = (id: string) => "history/" + encodeURIComponent(id);
 
 export const api = {
   getAuthStatus: (): Promise<AuthStatus> =>
@@ -738,15 +775,43 @@ export const api = {
       () => demoApi.suggestBank(id),
     ),
 
-  previewMonarch: (input: MonarchInput, signal?: AbortSignal): Promise<MonarchPreview> =>
+  previewMonarch: (input: MonarchInput, signal?: AbortSignal, savedSource?: string): Promise<MonarchPreview> =>
     withFallback(
-      () => fetchJson<MonarchPreview>("/import/monarch/preview", { method: "POST", body: JSON.stringify(input), signal }),
+      () => fetchJson<MonarchPreview>("/import/monarch/preview", {
+        method: "POST", signal, body: JSON.stringify(savedSource ? { ...input, files: [], saved_source: savedSource } : input),
+      }),
       () => demoApi.previewMonarch(input),
     ),
 
-  commitMonarch: (input: MonarchInput, revision: string): Promise<MonarchReceipt> =>
+  getMonarchHistory: () => importRequest<ImportHistoryItem[]>("history"),
+
+  saveMonarchDraft: (input: MonarchInput, progress: ImportProgress, draft?: DraftStamp) =>
+    importRequest<DraftStamp>("history", { input, progress, draft }),
+
+  openMonarchDraft: (id: string) => importRequest<SavedImport>(historyPath(id)),
+
+  forgetMonarchDraft: ({ id, version }: DraftStamp) =>
+    importRequest<{ removed: true }>(historyPath(id) + "/forget", { version }),
+
+  previewMonarchPurge: ({ id, version }: DraftStamp) =>
+    importRequest<PurgePreview>(historyPath(id) + "/purge", { version }),
+
+  purgeMonarch: ({ id, version }: DraftStamp, revision: string, keep_files: boolean) =>
+    importRequest<{ purged: true; redo: boolean }>(historyPath(id) + "/purge", { version, revision, keep_files }),
+
+  reviewMonarch: (consent: string, questions: ReviewQuestion[], signal: AbortSignal) =>
+    importRequest<(ReviewAnswer | null)[]>("decisions", { consent, questions }, signal),
+
+  commitMonarch: (input: MonarchInput, revision: string, draft?: DraftStamp, savedSource?: string): Promise<MonarchReceipt> =>
     withFallback(
-      () => fetchJson<MonarchReceipt>("/import/monarch/commit", { method: "POST", body: JSON.stringify({ input, revision }) }),
+      () => fetchJson<MonarchReceipt>("/import/monarch/commit", {
+        method: "POST",
+        body: JSON.stringify({
+          input: savedSource ? { ...input, files: [], saved_source: savedSource } : input,
+          revision,
+          draft,
+        }),
+      }),
       () => demoApi.commitMonarch(input, revision),
     ),
 

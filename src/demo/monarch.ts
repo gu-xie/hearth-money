@@ -76,6 +76,7 @@ interface Entry {
   date: string;
   cents: number;
   payee: string;
+  merchantFromStatement?: boolean;
   raw: string;
   category: string;
   tags: string[];
@@ -102,7 +103,9 @@ function readFiles(input: MonarchInput, plan: MonarchPreview) {
       const get = (...labels: string[]) => row[index(...labels)] || "";
       const accountName = hasAccount ? get("account", "account name") : account?.trim() ?? "";
       const original = get("original statement", "original description");
-      const payee = get("merchant", "merchant name") || original;
+      const merchantName = get("merchant", "merchant name");
+      const payee = merchantName || original;
+      const merchantFromStatement = !merchantName && !!original;
       const valueStr = (row[value] ?? "").replace(/[$,\s]/g, "").replace(/^\(([^)]+)\)$/, "-$1");
       const cents = Math.sign(Number(valueStr)) * Math.round(Math.abs(Number(valueStr)) * 100);
       const date = get("date").replace(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/, (_, m, d, y) => y + "-" + m.padStart(2, "0") + "-" + d.padStart(2, "0"));
@@ -116,7 +119,7 @@ function readFiles(input: MonarchInput, plan: MonarchPreview) {
       }
       count++;
       if (!needs_account) entries.push({
-        name: accountName, accountRef: get("account id"), date, cents, payee,
+        name: accountName, accountRef: get("account id"), date, cents, payee, merchantFromStatement,
         institution: get("institution", "institution name", "financial institution"), kind: get("account type"),
         mask: get("account mask", "last four", "last 4").replace(/^[•x* ]+/i, ""), raw: original || payee, notes: get("notes", "note"),
         category: get("category"), id: get("id", "transaction id"), file,
@@ -479,7 +482,9 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
     if (!e.payee) continue;
     const { account, info } = targets.get(key(e.name))!;
     const row: MonarchRow = {
-      row_index: plan.rows.length, posted_date: e.date, merchant_name: e.payee, account_name: info.name,
+      row_index: plan.rows.length, posted_date: e.date, merchant_name: e.payee,
+      ...(e.merchantFromStatement ? { merchant_from_statement: true } : {}),
+      account_name: info.name,
       amount_cents: e.cents, source_category: e.category, category_name: "", category_reason: "",
       status: "new", reason: "new", tags: e.tags,
     };

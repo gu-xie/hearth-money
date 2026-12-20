@@ -36,6 +36,29 @@ impl MockDecisionProvider {
     fn score_choice(&self, req: &DecisionRequest) -> (String, f64, BTreeMap<String, f64>) {
         let prompt_lc = req.prompt.to_ascii_lowercase();
 
+        // Synthetic import questions use a fixed vocabulary. Exercise the
+        // same review and abstention paths without making a network call.
+        let import_label = match req.task.as_str() {
+            "monarch_duplicate" => {
+                let a = req.context["source_merchant"].as_str().unwrap_or_default();
+                let b = req.context["bank_merchant"].as_str().unwrap_or_default();
+                Some(if !a.is_empty() && !b.is_empty() && (a.contains(b) || b.contains(a)) { "same" } else { "unsure" })
+            }
+            "monarch_account_status" => Some(if req.context["closure_in_label"] == true { "closed" } else { "unsure" }),
+            "monarch_account_type" => {
+                let fields = ["type","subtype","product"].map(|k| req.context[k].as_str().unwrap_or_default());
+                let value = fields.join(" ");
+                Some(if value.contains("brokerage") || value.contains("retirement") || value.contains("pension") {
+                    "investment"
+                } else if value.contains("card") { "credit" }
+                else { req.labels.iter().find(|label| value.contains(label.as_str())).map_or("unsure",String::as_str) })
+            }
+            _ => None,
+        };
+        if let Some(label) = import_label.filter(|value| req.labels.iter().any(|s| s==value)) {
+            return (label.into(),0.96,BTreeMap::from([(label.into(),0.96)]));
+        }
+
         // Keyword heuristics mapping prompt text to category families.
         let keyword_families: &[(&[&str], &[&str])] = &[
             (
@@ -269,6 +292,7 @@ impl DecisionProvider for MockDecisionProvider {
             provider_id: self.provider_id.clone(),
             privacy_scope: PrivacyScope::OnThisHost,
             leaves_device: false,
+            uncalibrated: false,
         })
     }
 

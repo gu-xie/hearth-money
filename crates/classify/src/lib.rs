@@ -41,8 +41,15 @@ pub use jev::{JevProvider, DEFAULT_JEV_ENDPOINT, DEFAULT_JEV_MODEL};
 pub use logprob::LogprobProvider;
 pub use mock::MockDecisionProvider;
 pub use router::{
-    build_decision_router, CompareMetrics, CompareRouter, FallbackRouter, OffProvider,
+    build_decision_router, build_decision_router_with_policy, CompareMetrics, CompareRouter,
+    FallbackRouter, OffProvider,
 };
+
+/// Live privacy-policy callback evaluated immediately before each outbound attempt.
+pub type LocalOnlyCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Strict byte cap for decision provider HTTP response bodies (256 KiB).
+pub const MAX_DECISION_RESPONSE_BYTES: usize = 256 * 1024;
 pub use heuristics::{
     build_category_criteria, classify_deterministic, select_candidate_categories,
     DeterministicMatch, TransactionAccountContext,
@@ -122,8 +129,79 @@ pub(crate) fn build_no_redirect_client(timeout_ms: u64) -> Result<reqwest::Clien
         .map_err(ClassifyError::Http)
 }
 
-/// Enforces `local_only_mode` for an outbound endpoint. If blocked, records a
-/// `privacy_scope = "blocked"` row in `network_log` before returning an error.
+/// Requires `https://` for any `ExternalHost` endpoint while allowing `http://`
+/// for loopback (`OnThisHost`) and LAN/private (`OnYourNetwork`) endpoints.
+pub fn validate_decision_endpoint_scheme(
+    endpoint: &str,
+) -> Result<UrlClassification, ClassifyError> {
+    let parsed =
+        url::Url::parse(endpoint).map_err(|e| ClassifyError::InvalidEndpoint(e.to_string()))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(ClassifyError::InvalidEndpoint(format!(
+            "unsupported URL scheme '{scheme}'; use https:// (or http:// for local/LAN hosts)"
+        )));
+    }
+    let classified = hearth_core::privacy::classify_url(endpoint)
+        .map_err(|e| ClassifyError::InvalidEndpoint(e.to_string()))?;
+    if classified.scope == PrivacyScope::ExternalHost && scheme != "https" {
+        return Err(ClassifyError::InvalidEndpoint(format!(
+            "external host '{}' requires https://",
+            classified.host
+        )));
+    }
+    Ok(classified)
+}
+
+/// Validates that a probability or confidence score is finite and within `[0.0, 1.0]`.
+pub(crate) fn validate_prob(value: f64, field: &str) -> Result<f64, ClassifyError> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(ClassifyError::InvalidResponse(format!(
+            "{field} must be a finite number in [0.0, 1.0], got {value}"
+        )));
+    }
+    Ok(value)
+}
+
+/// Reads an HTTP response body incrementally, rejecting payloads exceeding `max_bytes`
+/// while returning the byte count received so far for network audit logging.
+pub(crate) async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, (usize, ClassifyError)> {
+    if let Some(len) = resp.content_length() {
+        if len as usize > max_bytes {
+            return Err((
+                0,
+                ClassifyError::InvalidResponse(format!(
+                    "provider response too large ({len} bytes exceeds limit of {max_bytes})"
+                )),
+            ));
+        }
+    }
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let next_len = buf.len().saturating_add(chunk.len());
+                if next_len > max_bytes {
+                    return Err((
+                        next_len,
+                        ClassifyError::InvalidResponse(format!(
+                            "provider response exceeded limit of {max_bytes} bytes"
+                        )),
+                    ));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(buf),
+            Err(err) => return Err((buf.len(), ClassifyError::Http(err))),
+        }
+    }
+}
+
+/// Enforces HTTPS for external hosts and `local_only_mode` for an outbound endpoint.
+/// If blocked, records a `privacy_scope = "blocked"` row in `network_log` before returning an error.
 pub(crate) fn enforce_outbound_policy(
     endpoint: &str,
     local_only_mode: bool,
@@ -132,6 +210,23 @@ pub(crate) fn enforce_outbound_policy(
     purpose: NetworkPurpose,
     audit: Option<&Arc<dyn NetworkAuditSink>>,
 ) -> Result<UrlClassification, ClassifyError> {
+    if let Err(err) = validate_decision_endpoint_scheme(endpoint) {
+        if let Some(sink) = audit {
+            sink.record(RecordNetworkRequest {
+                purpose,
+                provider_id: provider_id.to_string(),
+                method: method.to_string(),
+                raw_url: endpoint.to_string(),
+                status_code: None,
+                bytes_sent: 0,
+                bytes_received: 0,
+                duration_ms: 0,
+                blocked: true,
+                error: Some(err.to_string()),
+            });
+        }
+        return Err(err);
+    }
     match check_outbound_allowed(endpoint, local_only_mode) {
         Ok(classified) => Ok(classified),
         Err(PrivacyError::BlockedByLocalOnly { host }) => {
@@ -154,5 +249,153 @@ pub(crate) fn enforce_outbound_policy(
             Err(ClassifyError::BlockedByLocalOnly { host })
         }
         Err(err) => Err(ClassifyError::Privacy(err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hearth_core::config::{DecisionEndpointConfig, DecisionRouterMode};
+    use hearth_core::db::{Database, MasterKey};
+    use hearth_core::privacy::{NetworkLogFilter, NetworkLogger};
+    use hearth_core::types::DecisionKind;
+    use hearth_core::vault::{SecretStore, VaultError};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use zeroize::Zeroizing;
+
+    struct BlockingSecretStore {
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl SecretStore for BlockingSecretStore {
+        fn get(&self, _key: &str) -> Result<Option<Zeroizing<String>>, VaultError> {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            Ok(Some(Zeroizing::new("dummy-secret-key".to_string())))
+        }
+        fn set(&self, _key: &str, _value: &str) -> Result<(), VaultError> {
+            Ok(())
+        }
+        fn delete(&self, _key: &str) -> Result<bool, VaultError> {
+            Ok(false)
+        }
+        fn list_keys(&self) -> Result<Vec<String>, VaultError> {
+            Ok(vec![])
+        }
+    }
+
+    async fn assert_blocked_after_secret_wait(
+        kind: DecisionRouterMode,
+        endpoint: &str,
+        call_health: bool,
+    ) {
+        let db = Arc::new(Mutex::new(
+            Database::open_in_memory(&MasterKey::from_bytes([0x77; 32])).unwrap(),
+        ));
+        let audit: Arc<dyn NetworkAuditSink> = Arc::new(DbNetworkAuditSink::new(Arc::clone(&db)));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let secrets: Arc<dyn SecretStore> = Arc::new(BlockingSecretStore {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let local_only = Arc::new(AtomicBool::new(false));
+        let local_only_check = {
+            let flag = Arc::clone(&local_only);
+            Arc::new(move || flag.load(Ordering::SeqCst))
+        };
+        let cfg = DecisionEndpointConfig {
+            provider_id: format!("test-{kind:?}"),
+            kind,
+            endpoint: endpoint.to_string(),
+            model: "test-model".to_string(),
+            secret_key_name: Some("ai.decision.key".to_string()),
+        };
+        let provider: Arc<dyn DecisionProvider> = match kind {
+            DecisionRouterMode::Jev | DecisionRouterMode::JevCompatible => Arc::new(
+                JevProvider::new(cfg, 3000, false, Some(secrets), Some(audit))
+                    .unwrap()
+                    .with_local_only_check(local_only_check),
+            ),
+            DecisionRouterMode::Gemini => Arc::new(
+                GeminiDecisionProvider::new(cfg, 3000, false, Some(secrets), Some(audit))
+                    .unwrap()
+                    .with_local_only_check(local_only_check),
+            ),
+            DecisionRouterMode::Logprob => Arc::new(
+                LogprobProvider::new(cfg, 3000, false, Some(secrets), Some(audit))
+                    .unwrap()
+                    .with_local_only_check(local_only_check),
+            ),
+            _ => unreachable!(),
+        };
+        let req = DecisionRequest {
+            task: "categorize_transaction".to_string(),
+            kind: DecisionKind::Choice,
+            prompt: "Coffee shop -$5.00".to_string(),
+            labels: vec!["Coffee".to_string(), "Dining".to_string()],
+            context: serde_json::json!({}),
+        };
+        let task = tokio::spawn(async move {
+            if call_health {
+                provider.health_check().await.map(|_| ())
+            } else {
+                provider.decide(&req).await.map(|_| ())
+            }
+        });
+
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("timed out waiting for SecretStore::get entry")
+        })
+        .await
+        .unwrap();
+        local_only.store(true, Ordering::SeqCst);
+        release_tx.send(()).unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("timed out waiting for provider call")
+            .unwrap()
+            .expect_err("must block when local_only_mode flips during secret lookup");
+        assert!(
+            matches!(err, ClassifyError::BlockedByLocalOnly { ref host } if host == "blocked.example.invalid"),
+            "unexpected error for {kind:?} (health={call_health}): {err:?}"
+        );
+        let guard = db.lock().unwrap();
+        let logs = NetworkLogger::list(guard.conn(), &NetworkLogFilter::default()).unwrap();
+        assert_eq!(logs.len(), 1, "expected 1 blocked audit entry for {kind:?} (health={call_health})");
+        assert_eq!(logs[0].privacy_scope, PrivacyScope::Blocked);
+        assert_eq!(logs[0].host, "blocked.example.invalid");
+        assert_eq!(logs[0].bytes_sent, 0);
+        assert_eq!(logs[0].bytes_received, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn h5_all_providers_recheck_local_only_after_secret_retrieval() {
+        for (kind, endpoint) in [
+            (
+                DecisionRouterMode::JevCompatible,
+                "https://blocked.example.invalid/v1/decide",
+            ),
+            (
+                DecisionRouterMode::Gemini,
+                "https://blocked.example.invalid/v1beta/decisions",
+            ),
+            (
+                DecisionRouterMode::Logprob,
+                "https://blocked.example.invalid/v1",
+            ),
+        ] {
+            assert_blocked_after_secret_wait(kind, endpoint, false).await;
+            assert_blocked_after_secret_wait(kind, endpoint, true).await;
+        }
     }
 }

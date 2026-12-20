@@ -112,7 +112,8 @@ export function CategoryStep({ w, plan }: StepProps) {
       <footer className="migration-actions">
         <button className="btn btn-ghost" onClick={() => w.setStep("accounts")}>Back to accounts</button>
         <span role="status">{w.checking ? "Applying categories…" : plan.summary.recategorized + " changed · " + plan.summary.uncategorized + " uncategorized"}</span>
-        <button className="btn btn-primary" disabled={w.checking || w.stale} onClick={() => w.setStep("review")}>Review import <Icon name="chevron-right" /></button>
+        <button className="btn btn-primary" disabled={w.checking || w.stale} onClick={() => w.setStep(plan.summary.needs_review ? "transactions" : "review")}>
+          {plan.summary.needs_review ? "Review transactions" : "Review import"} <Icon name="chevron-right" /></button>
       </footer>
     </section>
   );
