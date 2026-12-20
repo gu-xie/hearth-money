@@ -5,6 +5,7 @@ import { useApp } from "../../state/AppContext";
 import { Icon } from "../shared/Icon";
 import { MoneyCell } from "../shared/MoneyCell";
 import { accountLabel, countLabel, Diagnostics, LinkHistory } from "./shared";
+import { buildCanonicalAccountLookup, resolveDestinationRoot } from "./accountReview";
 import type { Wizard } from "./useMonarch";
 
 function Totals({ data, linking }: { data: MonarchReceipt; linking?: boolean }) {
@@ -44,24 +45,30 @@ function AccountTotals({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
         <h3>Where your history will go</h3>
         {!w.input.attach && <button className="migration-link" disabled={w.saving} onClick={() => w.setStep("accounts")}>Edit accounts</button>}
       </div>
-      {plan.accounts.map((a) => {
-        const target = w.options.accounts.find((item) => item.id === a.target);
-        const skip = a.target === "skip" || (a.transactions === a.excluded_rows && (!a.balances || a.skip_balances));
-        const combined = a.target?.startsWith("source:") ? a.target.slice("source:".length) : "";
-        return (
-          <div key={a.name} className="migration-destination-total">
-            <div>
-              <strong>{a.name}</strong>
-              <p>{skip ? "Skipped" : target ? "→ " + accountLabel(target, a.visibility) + " · " + (a.visibility === "private" ? "Only me" : "Household") : combined ? "→ " + combined + " · Combined history" : (a.asset_kind ? "New · " + assetLabels[a.asset_kind] : "New manual account") + " · " + (a.visibility === "private" ? "Only me" : "Household")}</p>
+      {(() => {
+        const accountMap = new Map(plan.accounts.map((item) => [item.name, item]));
+        const byKey = buildCanonicalAccountLookup(plan.accounts, w.input.mappings);
+        return plan.accounts.map((a) => {
+          const target = w.options.accounts.find((item) => item.id === a.target);
+          const skip = a.target === "skip" || (a.transactions === a.excluded_rows && (!a.balances || a.skip_balances));
+          const combined = a.target?.startsWith("source:")
+            ? resolveDestinationRoot(a.name, accountMap, w.input.mappings, byKey)
+            : "";
+          return (
+            <div key={a.name} className="migration-destination-total">
+              <div>
+                <strong>{a.name}</strong>
+                <p>{skip ? "Skipped" : target ? "→ " + accountLabel(target, a.visibility) + " · " + (a.visibility === "private" ? "Only me" : "Household") : combined ? "→ " + combined + " · Combined history" : (a.asset_kind ? "New · " + assetLabels[a.asset_kind] : "New manual account") + " · " + (a.visibility === "private" ? "Only me" : "Household")}</p>
+              </div>
+              <div>{a.from}{a.to !== a.from && " – " + a.to}
+                {!skip && <p>{[a.transactions ? a.new_rows.toLocaleString() + (w.input.attach ? " moved" : " new") + " · " + a.matched_rows.toLocaleString() + " matched" : "",
+                  a.balances ? countLabel(a.balance_new, "balance") + " added" : ""].filter(Boolean).join(" · ")}</p>}
+              </div>
+              <div>{!skip && a.current_after !== null && <><MoneyCell cents={a.current_after} /><p>{a.closed_on ? "Closed on " + a.closed_on : target?.connection_id ? "Bank balance kept" : "Balance after import"}</p></>}</div>
             </div>
-            <div>{a.from}{a.to !== a.from && " – " + a.to}
-              {!skip && <p>{[a.transactions ? a.new_rows.toLocaleString() + (w.input.attach ? " moved" : " new") + " · " + a.matched_rows.toLocaleString() + " matched" : "",
-                a.balances ? countLabel(a.balance_new, "balance") + " added" : ""].filter(Boolean).join(" · ")}</p>}
-            </div>
-            <div>{!skip && a.current_after !== null && <><MoneyCell cents={a.current_after} /><p>{a.closed_on ? "Closed on " + a.closed_on : target?.connection_id ? "Bank balance kept" : "Balance after import"}</p></>}</div>
-          </div>
-        );
-      })}
+          );
+        });
+      })()}
       {conflicts.length > 0 && (
         <details className="migration-note warning">
           <summary>{countLabel(conflicts.length, "conflicting balance")} · {s.balance_replaced ? s.balance_replaced + " will be corrected" : "Keeping the existing value"}</summary>

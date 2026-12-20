@@ -5,7 +5,7 @@ import type { AccountMapping, MonarchAccount, MonarchInput, MonarchPreview } fro
 import { Icon } from "../shared/Icon";
 import { MoneyCell } from "../shared/MoneyCell";
 import { accountLabel, countLabel, Diagnostics, evidence } from "./shared";
-import { accountTypes, autoFillBadgeText, dict, getOwn, hasOwnedFields, isDefaultNewMapping, rebuildAutoFillBadge as rebuildBadge, setOwn, stripAutoFilledClosures, typeChoice, typeLabel, type AutoFillBadge, type AutoFillFieldOwnership, type ClearedField } from "./accountReview";
+import { accountTypes, autoFillBadgeText, buildCanonicalAccountLookup, dict, getOwn, hasOwnedFields, isDefaultNewMapping, normalizeAccountKey, rebuildAutoFillBadge as rebuildBadge, resolveDestinationRoot, setOwn, stripAutoFilledClosures, typeChoice, typeLabel, type AutoFillBadge, type AutoFillFieldOwnership, type ClearedField } from "./accountReview";
 import { BulkAccounts } from "./BulkAccounts";
 import type { Wizard } from "./useMonarch";
 import { reviewKey } from "./accountReview";
@@ -25,44 +25,24 @@ interface ClassificationBaseline {
   accounts: Map<string, AccountBaseline>;
 }
 
-function normalizeAccountKey(value: string): string {
-  return value.trim().split(/\s+/).filter(Boolean).join(" ").toLowerCase();
-}
-
-function buildCanonicalAccountLookup(
+function hasCombinedExplicitClosure(
+  primaryName: string,
   accounts: MonarchAccount[],
   mappings: Record<string, AccountMapping>,
-): Map<string, string> {
-  const byKey = new Map<string, string>();
-  for (const a of accounts) {
-    const k = normalizeAccountKey(a.name);
-    if (!byKey.has(k)) byKey.set(k, a.name);
+): boolean {
+  const accountMap = new Map(accounts.map((a) => [a.name, a]));
+  const byKey = buildCanonicalAccountLookup(accounts, mappings);
+  const primaryKey = normalizeAccountKey(primaryName);
+  for (const other of accounts) {
+    if (normalizeAccountKey(other.name) === primaryKey) continue;
+    const root = resolveDestinationRoot(other.name, accountMap, mappings, byKey);
+    if (normalizeAccountKey(root) !== primaryKey) continue;
+    const m = other.metadata;
+    if (m && m.status !== "conflict" && m.status !== "open" && (m.closed_on || m.status === "closed")) {
+      return true;
+    }
   }
-  for (const name of Object.keys(mappings)) {
-    const k = normalizeAccountKey(name);
-    if (!byKey.has(k)) byKey.set(k, name);
-  }
-  return byKey;
-}
-
-function resolveDestinationRoot(
-  name: string,
-  accountMap: Map<string, MonarchAccount>,
-  mappings: Record<string, AccountMapping>,
-  byKey: Map<string, string>,
-): string {
-  let current = byKey.get(normalizeAccountKey(name)) ?? name;
-  const visited = new Set<string>();
-  while (true) {
-    const currentKey = normalizeAccountKey(current);
-    if (visited.has(currentKey)) break;
-    visited.add(currentKey);
-    const target = getOwn(mappings, current)?.target ?? accountMap.get(current)?.target ?? "";
-    if (!target.startsWith("source:")) break;
-    const nextRaw = target.slice("source:".length);
-    current = byKey.get(normalizeAccountKey(nextRaw)) ?? nextRaw;
-  }
-  return current;
+  return false;
 }
 
 function serializeDestinationGroup(
@@ -148,11 +128,20 @@ function typeHint(account: MonarchAccount, advisor: Advisor) {
   return answer && typeLabel(answer.label) && answer.confidence >= (advisor.provider?.minimum ?? 1) ? answer : null;
 }
 
-function shortDestination(row: MonarchAccount, accounts: Map<string, Account>) {
+function shortDestination(
+  row: MonarchAccount,
+  accounts: Map<string, Account>,
+  planAccounts: MonarchAccount[],
+  mappings: Record<string, AccountMapping>,
+) {
   if (!row.target) return "Choose a destination";
   if (row.target === "skip") return "Skipped";
   if (row.target === "new") return row.asset_kind ? "New · " + assetLabels[row.asset_kind] : "New manual account";
-  if (row.target.startsWith("source:")) return "Same as " + row.target.slice(7);
+  if (row.target.startsWith("source:")) {
+    const accountMap = new Map(planAccounts.map((a) => [a.name, a]));
+    const byKey = buildCanonicalAccountLookup(planAccounts, mappings);
+    return "Same as " + resolveDestinationRoot(row.name, accountMap, mappings, byKey);
+  }
   const acct = accounts.get(row.target);
   return acct ? [acct.name, acct.mask && "••" + acct.mask].filter(Boolean).join(" ") : "Check destination";
 }
@@ -261,7 +250,11 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
         const meta = a.metadata;
         const suggestedDate = meta?.suggested_closed_on;
         const validSuggestedDate = isValidIsoDate(suggestedDate) && suggestedDate >= a.to && suggestedDate <= today;
-        const closedByMeta = Boolean(meta?.closed_on || (meta?.status === "closed" && validSuggestedDate));
+        const closedByMeta = Boolean(
+          meta?.closed_on
+          || (meta?.status === "closed" && validSuggestedDate)
+          || (validSuggestedDate && hasCombinedExplicitClosure(a.name, liveAccounts, liveInput.mappings)),
+        );
         const closedByDecision = Boolean(
           closeAnswer &&
           closeAnswer.label === "closed" &&
@@ -492,7 +485,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
   const reviewed = rows.filter(w.isReviewed).length;
   const unreviewedCount = rows.length - reviewed;
   const query = filter.trim().toLowerCase();
-  const shown = rows.map((a, index) => ({ a, index })).filter(({ a }) => [a.name, shortDestination(a, accounts)].some((v) => v.toLowerCase().includes(query)));
+  const shown = rows.map((a, index) => ({ a, index })).filter(({ a }) => [a.name, shortDestination(a, accounts, rows, w.input.mappings)].some((v) => v.toLowerCase().includes(query)));
   const pending = rows.slice(index + 1).concat(rows.slice(0, index)).find((a) => !w.isReviewed(a));
   const next = plan.rows.some((r) => r.status !== "excluded") ? "categories" : "review";
   const canProceed = active?.target && !active.issues?.length && !w.checking && !w.stale && !w.optionsError &&
@@ -570,7 +563,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
             <progress aria-label="Accounts reviewed" value={reviewed} max={rows.length} />
           </div>
           <select className="select match-jump" aria-label="Jump to account" value={active.name} onChange={(e) => setCurrent(e.target.value)}>
-            {rows.map((a, i) => <option key={a.name} value={a.name}>{i + 1}. {a.name} · {w.isReviewed(a) ? "Reviewed" : shortDestination(a, accounts)}</option>)}
+            {rows.map((a, i) => <option key={a.name} value={a.name}>{i + 1}. {a.name} · {w.isReviewed(a) ? "Reviewed" : shortDestination(a, accounts, rows, w.input.mappings)}</option>)}
           </select>
           {rows.length > 5 && <input className="input" type="search" placeholder="Search accounts" aria-label="Find an account"
             value={filter} onChange={(e) => setFilter(e.target.value)} />}
@@ -585,7 +578,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
                   <span className="match-index">{w.isReviewed(a) ? <Icon name="check" size={15} /> : !a.target || a.issues?.length ? "!" : index + 1}</span>
                   <span>
                     <strong>{a.name}</strong>
-                    <small>{typeHint(a, advisor) && a.target === "new" ? "Suggested · " + typeLabel(typeHint(a, advisor)!.label) : shortDestination(a, accounts)}</small>
+                    <small>{typeHint(a, advisor) && a.target === "new" ? "Suggested · " + typeLabel(typeHint(a, advisor)!.label) : shortDestination(a, accounts, rows, w.input.mappings)}</small>
                     {badge && <span className="autofill-badge">{autoFillBadgeText(badge)}</span>}
                   </span>
                 </button>
@@ -647,11 +640,15 @@ function AccountRow({ w, account: a, plan, advisor, autoFillBadge, onEditAccount
   const hint = typeHint(a, advisor);
   const status = advisor.answer(accountQuestions(a, advisor.provider?.structural_clues === true).find((q) => q.kind === "closure"));
   const likelyClosed = status?.label === "closed" && status.confidence >= (advisor.provider?.minimum ?? 1);
-  const closure = meta?.status === "closed" || meta?.closed_label || likelyClosed;
+  const closure = meta?.status === "closed" || meta?.closed_label || likelyClosed || Boolean(meta?.suggested_closed_on);
   const local = Object.hasOwn(w.input.mappings, a.name) ? w.input.mappings[a.name] : undefined;
   const target = (!w.stale && !w.checking ? a.target : local?.target ?? a.target) ?? "";
   const joinable = plan.accounts.filter((other) => other.name !== a.name && other.target === "new");
   const combined = target.startsWith("source:") ? target.slice("source:".length) : "";
+  const planAccountMap = new Map(plan.accounts.map((item) => [item.name, item]));
+  const planByKey = buildCanonicalAccountLookup(plan.accounts, w.input.mappings);
+  const combinedRoot = combined ? resolveDestinationRoot(a.name, planAccountMap, w.input.mappings, planByKey) : "";
+  const hasCurrentCombinedOption = Boolean(combined && joinable.some((other) => "source:" + other.name === target));
   const selected = w.options.accounts.find((item) => item.id === target);
   const effectiveVisibility: AccountVisibility | undefined = selected
     ? (a.target === selected.id ? a.visibility : selected.visibility)
@@ -710,8 +707,11 @@ function AccountRow({ w, account: a, plan, advisor, autoFillBadge, onEditAccount
                   {accounts.map((acct) => <option value={acct.id} key={acct.id}>{accountLabel(acct, acct.id === a.target ? a.visibility : undefined)}</option>)}
                 </optgroup>;
               })}
-              {a.reason !== "remembered" && joinable.length > 0 && (
+              {a.reason !== "remembered" && (joinable.length > 0 || (combined && !hasCurrentCombinedOption)) && (
                 <optgroup label="Combine with a new manual account">
+                  {combined && !hasCurrentCombinedOption && (
+                    <option value={target}>Same as {combinedRoot}</option>
+                  )}
                   {joinable.map((other) => <option key={other.name} value={"source:" + other.name}>Same as {other.name}</option>)}
                 </optgroup>
               )}
@@ -809,7 +809,7 @@ function AccountRow({ w, account: a, plan, advisor, autoFillBadge, onEditAccount
             )}
           </>
         )}
-        {combined && <p>One manual account named {combined} will hold both histories. Matching payments and balances are checked together.</p>}
+        {combined && <p>One manual account named {combinedRoot} will hold both histories. Matching payments and balances are checked together.</p>}
         {selected && !w.checking && (
           <div className="match-impact">
             <span>{[a.transactions && (a.new_rows + " new · " + a.matched_rows + " matched"), a.balances && countLabel(a.balance_new, "new balance")].filter(Boolean).join(" · ")}</span>

@@ -2960,4 +2960,161 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
       expect(live.getAutoFilled()["CLOSED  CHECKING"]).toBeUndefined();
     }
   });
+
+  it("Astra R11: auto-fills alias-supplied explicit closing date on primary and displays canonical root for chained aliases across AccountStep, BulkAccounts, and ReviewStep", async () => {
+    const unrelatedBank = {
+      id: "acct-bank-unrelated",
+      external_id: "ext-1",
+      name: "Unrelated Bank",
+      institution_name: "Bank",
+      account_type: "checking" as const,
+      account_subtype: null,
+      visibility: "shared" as const,
+      owner_user_id: "user-alex",
+      currency: "USD",
+      current_balance_cents: 10000,
+      available_balance_cents: null,
+      is_manual: false,
+      is_hidden: false,
+      connection_id: "conn-1",
+      mask: "9999",
+      created_at: "2024-01-01",
+      updated_at: "2024-01-01",
+    };
+
+    const plan: MonarchPreview = {
+      revision: "rev-r11",
+      created_categories: [],
+      created_tags: [],
+      files: [{ name: "export.csv", kind: "balances", count: 3, needs_account: false }],
+      accounts: [
+        makeAccount({
+          name: "Ordinary Checking",
+          target: "new",
+          account_type: "other",
+          balances: 5,
+          from: "2023-01-01",
+          to: "2024-02-01",
+          latest_balance: 50000,
+          current_after: 50000,
+          metadata: {
+            institution: null,
+            kind: null,
+            subtype: null,
+            status: "unknown",
+            closed_on: null,
+            suggested_closed_on: "2024-03-01",
+            closed_label: false,
+            ended_early: false,
+          },
+        }),
+        makeAccount({
+          name: "Middle Alias",
+          target: "source:Ordinary Checking",
+          account_type: "other",
+          balances: 2,
+          from: "2023-01-01",
+          to: "2024-02-01",
+          latest_balance: 50000,
+          current_after: 50000,
+        }),
+        makeAccount({
+          name: "Leaf Alias",
+          target: "source:Middle Alias",
+          account_type: "other",
+          balances: 2,
+          from: "2023-01-01",
+          to: "2024-02-01",
+          latest_balance: 50000,
+          current_after: 50000,
+          metadata: {
+            institution: null,
+            kind: null,
+            subtype: null,
+            status: "closed",
+            closed_on: "2024-03-01",
+            suggested_closed_on: null,
+            closed_label: false,
+            ended_early: false,
+          },
+        }),
+      ],
+      categories: {},
+      rows: [],
+      balance_conflicts: [],
+      warnings: [],
+      blockers: [],
+      summary: emptySummary,
+    };
+
+    const reviewSpy = vi.spyOn(api, "reviewMonarch").mockResolvedValue([
+      { label: "checking", confidence: 0.94 },
+    ]);
+
+    const live = makeLiveEdit(
+      baseInput({
+        mappings: {
+          "Middle Alias": { target: "source:Ordinary Checking" },
+          "Leaf Alias": { target: "source:Middle Alias" },
+        },
+      }),
+      plan,
+    );
+
+    const { unmount } = render(
+      <AppProvider>
+        <LiveAccountStep
+          live={live}
+          plan={plan}
+          wizardOverrides={{
+            currentAccount: "Leaf Alias",
+            options: {
+              accounts: [unrelatedBank],
+              categories: [],
+              manual_ids: [],
+              saved_imports: true,
+              decision_review: {
+                revision: "rev-r11-dec",
+                providers: ["Local"],
+                mode: "single",
+                minimum: 0.7,
+                demo: false,
+                structural_clues: true,
+              },
+            },
+          }}
+        />
+      </AppProvider>,
+    );
+
+    // Chained Leaf Alias selector keeps value "source:Middle Alias" representable and displays canonical root "Ordinary Checking".
+    const leafSelect = screen.getByLabelText("Destination for Leaf Alias") as HTMLSelectElement;
+    expect(leafSelect.value).toBe("source:Middle Alias");
+    expect(leafSelect.selectedOptions[0]?.textContent).toBe("Same as Ordinary Checking");
+    expect(screen.getByText(/One manual account named Ordinary Checking will hold both histories\./)).toBeVisible();
+
+    // Auto-fill applies alias-supplied explicit closing date ("2024-03-01") onto Ordinary Checking.
+    fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
+    await waitFor(() => expect(reviewSpy).toHaveBeenCalled());
+    await waitFor(() => expect(live.getInput().mappings["Ordinary Checking"]?.closed_on).toBe("2024-03-01"));
+    unmount();
+
+    // ReviewStep displays canonical root "→ Ordinary Checking · Combined history" for Leaf Alias.
+    render(
+      <AppProvider>
+        <ReviewStep
+          w={makeWizard({
+            step: "review",
+            input: live.getInput(),
+            preview: plan,
+            options: { accounts: [unrelatedBank], categories: [], manual_ids: [] },
+          })}
+          plan={plan}
+        />
+      </AppProvider>,
+    );
+    const leafMatches = screen.getAllByText(/→ Ordinary Checking · Combined history/);
+    expect(leafMatches).toHaveLength(2);
+  });
 });

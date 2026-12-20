@@ -4,7 +4,7 @@ import { assetKindOf, assetLabels } from "../../contracts/assets";
 import type { AccountMapping, MonarchAccount, MonarchPreview } from "../../contracts/monarch";
 import { Icon } from "../shared/Icon";
 import { MoneyCell } from "../shared/MoneyCell";
-import { accountBulkStatus, accountTypes, autoFillBadgeText, typeChoice, type AutoFillBadge } from "./accountReview";
+import { accountBulkStatus, accountTypes, autoFillBadgeText, buildCanonicalAccountLookup, resolveDestinationRoot, typeChoice, type AutoFillBadge } from "./accountReview";
 import { accountLabel, countLabel } from "./shared";
 import type { Wizard } from "./useMonarch";
 
@@ -219,9 +219,12 @@ export function BulkAccounts({
                         </optgroup>
                       );
                     })}
-                    {target.startsWith("source:") && (
-                      <option value={target}>Same as {target.slice(7)}</option>
-                    )}
+                    {target.startsWith("source:") && (() => {
+                      const accountMap = new Map(plan.accounts.map((item) => [item.name, item]));
+                      const byKey = buildCanonicalAccountLookup(plan.accounts, w.input.mappings);
+                      const root = resolveDestinationRoot(a.name, accountMap, w.input.mappings, byKey);
+                      return <option value={target}>Same as {root}</option>;
+                    })()}
                     {a.reason !== "remembered" && <option value="new">Create a manual account</option>}
                     <option value="skip">Skip this account</option>
                   </select>

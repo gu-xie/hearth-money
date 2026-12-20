@@ -32,6 +32,46 @@ export function getOwn<T>(source: Record<string, T> | undefined | null, key: str
   return source && Object.hasOwn(source, key) ? source[key] : undefined;
 }
 
+export function normalizeAccountKey(value: string): string {
+  return value.trim().split(/\s+/).filter(Boolean).join(" ").toLowerCase();
+}
+
+export function buildCanonicalAccountLookup(
+  accounts: MonarchAccount[],
+  mappings: Record<string, AccountMapping>,
+): Map<string, string> {
+  const byKey = new Map<string, string>();
+  for (const a of accounts) {
+    const k = normalizeAccountKey(a.name);
+    if (!byKey.has(k)) byKey.set(k, a.name);
+  }
+  for (const name of Object.keys(mappings)) {
+    const k = normalizeAccountKey(name);
+    if (!byKey.has(k)) byKey.set(k, name);
+  }
+  return byKey;
+}
+
+export function resolveDestinationRoot(
+  name: string,
+  accountMap: Map<string, MonarchAccount>,
+  mappings: Record<string, AccountMapping>,
+  byKey: Map<string, string>,
+): string {
+  let current = byKey.get(normalizeAccountKey(name)) ?? name;
+  const visited = new Set<string>();
+  while (true) {
+    const currentKey = normalizeAccountKey(current);
+    if (visited.has(currentKey)) break;
+    visited.add(currentKey);
+    const target = getOwn(mappings, current)?.target ?? accountMap.get(current)?.target ?? "";
+    if (!target.startsWith("source:")) break;
+    const nextRaw = target.slice("source:".length);
+    current = byKey.get(normalizeAccountKey(nextRaw)) ?? nextRaw;
+  }
+  return current;
+}
+
 export const accountTypes: Record<AccountType, string> = {
   checking: "Checking", savings: "Savings", credit: "Credit card", cash: "Cash",
   investment: "Investment", loan: "Loan", mortgage: "Mortgage", other: "Other",
