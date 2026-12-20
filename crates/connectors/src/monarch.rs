@@ -2,7 +2,7 @@
 //! single migration across all files, including transaction-only or balance-only exports.
 
 use crate::{parse_amount_to_cents, parse_flexible_date, ConnectorError, ConnectorTransaction};
-use hearth_core::types::AccountType;
+use hearth_core::types::{AccountType, AssetKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -48,9 +48,17 @@ pub struct MonarchFile {
     pub needs_account: bool,
     /// For identifying ambiguous labels in a batch. Never expose IDs in diagnostics.
     pub account_ids: BTreeSet<(String, String)>,
+    pub details: BTreeSet<(String, AccountDetails)>,
     pub transactions: Vec<ConnectorTransaction>,
     pub balances: Vec<MonarchBalanceRow>,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AccountDetails {
+    pub institution: Option<String>,
+    pub kind: Option<String>,
+    pub mask: Option<String>,
 }
 
 fn parse_export_amount(raw: &str) -> Option<i64> {
@@ -152,6 +160,9 @@ pub fn parse_monarch_export<R: Read>(
     let id = column(&["id", "transaction id"])?;
     let account = column(&["account", "account name"])?;
     let account_id = column(&["account id"])?;
+    let institution = column(&["institution", "institution name", "financial institution"])?;
+    let account_type = column(&["account type"])?;
+    let mask = column(&["account mask", "last four", "last 4"])?;
     let currency = column(&["currency"])?;
     let balance = column(&["balance", "account balance"])?;
     let amount = column(&["amount"])?;
@@ -168,6 +179,12 @@ pub fn parse_monarch_export<R: Read>(
                         | "account name"
                         | "currency"
                         | "institution"
+                        | "institution name"
+                        | "financial institution"
+                        | "account type"
+                        | "account mask"
+                        | "last four"
+                        | "last 4"
                         | "account id"
                 )
             }))
@@ -189,6 +206,7 @@ pub fn parse_monarch_export<R: Read>(
         kind,
         needs_account: account.is_none() && assigned.is_none(),
         account_ids: BTreeSet::new(),
+        details: BTreeSet::new(),
         transactions: Vec::new(),
         balances: Vec::new(),
         warnings: Vec::new(),
@@ -235,6 +253,17 @@ pub fn parse_monarch_export<R: Read>(
         };
         if let Some(id) = field(account_id) {
             file.account_ids.insert((account_name.into(), id.into()));
+        }
+        if institution.is_some() || account_type.is_some() || mask.is_some() {
+            let details = AccountDetails {
+                institution: field(institution).map(str::to_owned),
+                kind: field(account_type).map(str::to_owned),
+                mask: field(mask)
+                    .map(|s| s.trim_start_matches(['*', '•', 'X', 'x', ' ']))
+                    .filter(|s| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()))
+                    .map(str::to_owned),
+            };
+            file.details.insert((account_name.into(), details));
         }
         if kind == Balances {
             file.balances.push(MonarchBalanceRow {
@@ -322,9 +351,14 @@ pub fn parse_monarch_balances_csv<R: Read>(
 }
 
 pub fn infer_monarch_account_type(name: &str) -> AccountType {
+    monarch_type_hint(name).unwrap_or(AccountType::Checking)
+}
+
+/// An unknown name is not evidence that an account is a checking account.
+pub fn monarch_type_hint(name: &str) -> Option<AccountType> {
     let lower = name.to_ascii_lowercase();
     let mut words = lower.split(|c: char| !c.is_alphanumeric());
-    if lower.contains("checking") || lower.contains("debit") {
+    Some(if lower.contains("checking") || lower.contains("debit") {
         AccountType::Checking
     } else if lower.contains("saving") || lower.contains("hysa") || lower.contains("money market") {
         AccountType::Savings
@@ -352,8 +386,53 @@ pub fn infer_monarch_account_type(name: &str) -> AccountType {
         AccountType::Credit
     } else if words.any(|w| matches!(w, "cash" | "wallet")) {
         AccountType::Cash
+    } else if monarch_asset_kind(name).is_some() {
+        AccountType::Other
     } else {
-        AccountType::Checking
+        return None;
+    })
+}
+
+pub fn monarch_asset_kind(name: &str) -> Option<AssetKind> {
+    let lower = name.to_lowercase().replace(['_', '-'], " ");
+    let words: BTreeSet<_> = lower.split(|c: char| !c.is_alphanumeric()).collect();
+    let has = |list: &[&str]| list.iter().any(|s| words.contains(s));
+    if has(&[
+        "loan",
+        "mortgage",
+        "heloc",
+        "line",
+        "debt",
+        "card",
+        "credit",
+        "savings",
+        "checking",
+        "fund",
+        "insurance",
+    ]) {
+        return None;
+    }
+    if has(&["home", "house", "residence", "property", "condo"])
+        || lower.contains("real estate")
+        || lower == "realestate"
+    {
+        Some(AssetKind::RealEstate)
+    } else if has(&[
+        "vehicle",
+        "vehicles",
+        "car",
+        "truck",
+        "auto",
+        "automobile",
+        "motorcycle",
+    ]) {
+        Some(AssetKind::Vehicle)
+    } else if has(&["valuables", "valuable", "collectibles", "jewelry"]) {
+        Some(AssetKind::Valuable)
+    } else if lower == "other asset" || lower == "other assets" {
+        Some(AssetKind::OtherAsset)
+    } else {
+        None
     }
 }
 

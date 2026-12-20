@@ -16,7 +16,7 @@ const button = (name: string | RegExp) => screen.findByRole("button", { name });
 async function press(name: string | RegExp) {
   const target = await button(name);
   await waitFor(() => expect(target).toBeEnabled());
-  fireEvent.click(target);
+  await act(async () => { fireEvent.click(target); });
 }
 const edit = (label: string | RegExp, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
 const imported = () => demoApi.getTransactions({ q: "is:monarch" });
@@ -84,6 +84,7 @@ describe("Guided Monarch migration", () => {
       "ghi,2026-12-14,Whole Foods Market,Household Sapphire Reserve,Groceries,-142.85,,",
       "broken,2023-08-01,Market,Old Checking,Drinks,NaN,,",
     ].join("\n")));
+    await press("Confirm & next");
     await press("Choose categories");
     edit("Category for Trips", "review");
     fireEvent.click(screen.getByLabelText(/Mark new categorized history as reviewed/));
@@ -203,6 +204,7 @@ describe("Guided Monarch migration", () => {
   it("offers amount-only comparisons without merging them and allows skipping an entire account row by row", async () => {
     render(<App initialRoute="import" />);
     await upload(file(transaction + "\ndef,2026-12-13,Renamed purchase,Household Sapphire Reserve,Food,-142.85,,"));
+    await press("Confirm & next");
     await press("Choose categories");
     await press("Review import");
     expect(await screen.findByText(/same amount as a ledger entry/)).toBeVisible();
@@ -258,5 +260,102 @@ describe("Guided Monarch migration", () => {
     await upload(file(withId.replace("source-a", "source-b")));
     expect(await screen.findByText(/different Monarch account ID/)).toBeVisible();
     expect(await button("Choose categories")).toBeDisabled();
+  });
+});
+
+describe("Account suggestions and review", () => {
+  it("proposes each destination up front, guards navigation, and reopens only changed choices", async () => {
+    const preview = vi.spyOn(api, "previewMonarch");
+    const save = vi.spyOn(api, "commitMonarch");
+    render(<App initialRoute="import" />);
+    await upload(file("Account,Date,Balance\nEveryday 4821,2023-01-01,100\nReserve 3319,2023-01-01,120\nTravel 9012,2023-01-01,-220"));
+    expect(await screen.findByLabelText("Destination for Everyday 4821")).toHaveValue("acct-checking");
+    expect(screen.getByText("Matching last four")).toBeVisible();
+    expect(screen.getAllByLabelText(/^Destination for/)).toHaveLength(1);
+    expect(screen.getByText("0 of 3 reviewed")).toBeVisible();
+    expect(screen.getByText("Review").closest("button")).toBeDisabled();
+    const calls = preview.mock.calls.length;
+    await press("Confirm & next");
+    expect(screen.getByLabelText("Destination for Reserve 3319")).toHaveValue("acct-hys");
+    await press("Confirm & next");
+    expect(screen.getByLabelText("Destination for Travel 9012")).toHaveValue("acct-sapphire");
+    expect(preview).toHaveBeenCalledTimes(calls);
+    await press("Previous");
+    edit("Destination for Reserve 3319", "skip");
+    await press("Skip & next");
+    expect(screen.getByText("2 of 3 reviewed")).toBeVisible();
+    await press("Review balances");
+    await press("Edit accounts");
+    expect(screen.getByText("3 of 3 reviewed")).toBeVisible();
+    await press("Review Reserve 3319, reviewed");
+    edit("Destination for Reserve 3319", "new");
+    await screen.findByText("2 of 3 reviewed");
+    expect(screen.getByText("Review").closest("button")).toBeDisabled();
+    expect(save).not.toHaveBeenCalled();
+    await press("Review balances");
+    await press("Import history");
+    await screen.findByText("Import Committed");
+    expect(save).toHaveBeenCalledTimes(1);
+    const targets = save.mock.calls[0][0].mappings;
+    expect(Object.fromEntries(Object.entries(targets).map(([n, m]) => [n, m.target]))).toEqual({
+      "Everyday 4821": "acct-checking", "Reserve 3319": "new", "Travel 9012": "acct-sapphire",
+    });
+  });
+
+  it("does not guess between equally plausible destinations and explains the choices", async () => {
+    const a = (await demoApi.getAccounts()).find((x) => x.id === "acct-hys")!;
+    a.mask = "4821";
+    render(<App initialRoute="import" />);
+    await upload(file("Date,Account,Balance\n2022-11-03,Spending 4821,120"));
+    expect(await screen.findByLabelText("Destination for Spending 4821")).toHaveValue("");
+    expect(await button("Review balances")).toBeDisabled();
+    expect(screen.getByText("Possible matches")).toBeVisible();
+    await press(/Joint Checking .*Matching last four.*Use/);
+    await press("Review balances");
+    expect(await screen.findByText("Bank balance kept")).toBeVisible();
+  });
+
+  it("offers a filename match for an unnamed export and waits for assignment", async () => {
+    render(<App initialRoute="import" />);
+    await upload(file("Date,Balance\n2022-11-03,120", "Balances_Joint_Checking_2022.csv"));
+    expect(await screen.findByLabelText(/Which Monarch account/)).toHaveValue("Joint Checking");
+    expect(await button("Match accounts")).toBeDisabled();
+    await press("Assign");
+    await press("Match accounts");
+    expect(await screen.findByLabelText("Destination for Joint Checking")).toHaveValue("acct-checking");
+  });
+
+  it("combines two names for one source ID and keeps a single asset on replay", async () => {
+    const home = "Date,Account,Account ID,Balance\n2020-01-01,Maple house,unique,410000\n2021-01-01,Old house,unique,450000";
+    render(<App initialRoute="import" />);
+    await upload(file(home));
+    await press("Confirm & next");
+    expect(screen.getByLabelText("Destination for Old house")).toHaveValue("source:Maple house");
+    expect(screen.getByText(/Same Monarch account ID as/)).toBeVisible();
+    await press("Review balances");
+    await press("Import history");
+    await press("Manage assets");
+    const data = await demoApi.getAssets();
+    expect(data.assets).toHaveLength(1);
+    expect((await demoApi.getAsset(data.assets[0].account_id)).history).toHaveLength(2);
+    await press(/^Import & Monarch$/);
+    await upload(file(home));
+    await press("Confirm & next");
+    await press("Review balances");
+    expect(await screen.findByText("Everything is already up to date")).toBeVisible();
+  });
+
+  it("requires a correction for negative asset values without changing debts", async () => {
+    render(<App initialRoute="import" />);
+    await upload(file("Date,Account,Balance\n2020-01-01,Family car,-12000"));
+    await screen.findByText(/negative asset values/);
+    expect(await button("Review balances")).toBeDisabled();
+    fireEvent.click(screen.getByLabelText("Reverse balances for Family car"));
+    await press("Review balances");
+    await press("Import history");
+    await press("Manage assets");
+    expect((await demoApi.getAccounts()).find((a) => a.name === "Family car")).toMatchObject({
+      account_subtype: "vehicle", current_balance_cents: 1200000,
+    });
   });
 });

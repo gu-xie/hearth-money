@@ -4,6 +4,7 @@ mod accounts;
 mod apply;
 mod categories;
 mod matching;
+mod suggestions;
 
 use crate::auth::AuthUser;
 use crate::categorize::load_accounts_in_scope;
@@ -19,10 +20,12 @@ use axum::{
 };
 use chrono::Utc;
 use hearth_connectors::{
-    monarch::{parse_monarch_export, MonarchBalanceRow, MonarchKind},
+    monarch::{parse_monarch_export, AccountDetails, MonarchBalanceRow, MonarchKind},
     ConnectorTransaction,
 };
-use hearth_core::types::{Account, AccountType, AccountVisibility, Category, Transaction};
+use hearth_core::types::{
+    Account, AccountType, AccountVisibility, AssetKind, Category, Transaction,
+};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -32,6 +35,10 @@ use std::io::Write as _;
 pub(super) fn router() -> Router<AppState> {
     Router::new()
         .route("/import/monarch", get(options))
+        .route(
+            "/import/monarch/suggestions/{id}",
+            get(suggestions::bank_match),
+        )
         .route("/import/monarch/preview", post(preview))
         .route("/import/monarch/commit", post(commit))
 }
@@ -48,6 +55,7 @@ struct Mapping {
     // "new", "skip", "source:<another new account>", or an existing account ID.
     target: String,
     account_type: Option<AccountType>,
+    asset_kind: Option<AssetKind>,
     visibility: Option<AccountVisibility>,
     before: Option<String>,
     closed_on: Option<String>,
@@ -147,11 +155,16 @@ pub(super) struct Summary {
 #[derive(Debug, Serialize)]
 struct AccountPlan {
     name: String,
+    source_mask: Option<String>,
     target: Option<String>,
     reason: &'static str,
     suggested_id: Option<String>,
+    candidates: Vec<suggestions::Candidate>,
+    same_source_as: Option<String>,
+    issues: Vec<String>,
     remembered_id: Option<String>,
     account_type: AccountType,
+    asset_kind: Option<AssetKind>,
     visibility: AccountVisibility,
     before: Option<String>,
     closed_on: Option<String>,
@@ -238,6 +251,7 @@ struct Options {
     accounts: Vec<Account>,
     categories: Vec<Category>,
     manual_ids: Vec<String>,
+    link_suggestions: bool,
 }
 
 fn load_options(conn: &Connection, user_id: &str) -> ApiResult<Options> {
@@ -245,7 +259,9 @@ fn load_options(conn: &Connection, user_id: &str) -> ApiResult<Options> {
     accounts.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
     let mut stmt = conn.prepare(
         "SELECT a.id FROM accounts a JOIN monarch_manual_accounts m ON a.id = m.account_id
-         WHERE a.is_manual = 1 AND a.connection_id IS NULL AND a.owner_user_id = ?1 ORDER BY a.name"
+         WHERE a.is_manual = 1 AND a.connection_id IS NULL AND a.owner_user_id = ?1
+           AND NOT (a.account_type = 'other' AND COALESCE(a.account_subtype,'') IN ('real_estate','vehicle','valuable','other_asset'))
+         ORDER BY a.name"
     )?;
     let manual_ids = stmt
         .query_map([user_id], |r| r.get(0))?
@@ -254,6 +270,7 @@ fn load_options(conn: &Connection, user_id: &str) -> ApiResult<Options> {
         accounts,
         categories: load_all_categories(conn)?,
         manual_ids,
+        link_suggestions: true,
     })
 }
 
@@ -278,6 +295,7 @@ struct Sources {
     transactions: Vec<Incoming>,
     balances: Vec<MonarchBalanceRow>,
     account_ids: BTreeMap<String, String>,
+    details: BTreeMap<String, BTreeSet<AccountDetails>>,
 }
 
 struct Incoming {
@@ -446,6 +464,9 @@ impl Plan {
                     )));
                 }
             }
+            for (name, details) in parsed.details {
+                data.details.entry(key(&name)).or_default().insert(details);
+            }
             data.transactions
                 .extend(parsed.transactions.into_iter().map(|tx| Incoming {
                     tx,
@@ -483,7 +504,7 @@ impl Plan {
         } else {
             plan.read_files(input)?
         };
-        plan.map_accounts(&ledger, user_id, input, &sources)?;
+        plan.map_accounts(conn, &ledger, user_id, input, &sources)?;
         plan.source_id_hashes = sources.account_ids;
         plan.plan_balances(conn, input, sources.balances)?;
         plan.plan_transactions(conn, &ledger, input, sources.transactions)?;

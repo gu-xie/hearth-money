@@ -69,6 +69,7 @@ export interface Connection {
 }
 
 export type AccountVisibility = "shared" | "private";
+export type AssetKind = "real_estate" | "vehicle" | "valuable" | "other_asset";
 
 export type AccountType =
   | "checking"

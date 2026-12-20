@@ -9,6 +9,7 @@
 //! - Credentials are retrieved exclusively from [`hearth_core::vault::SecretStore`] and
 //!   zeroized on drop.
 
+pub mod estimates;
 pub mod import;
 pub mod mock;
 pub mod monarch;

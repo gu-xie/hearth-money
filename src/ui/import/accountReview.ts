@@ -1,0 +1,64 @@
+import type { Account } from "../../contracts/types";
+import type { AccountMapping, MonarchAccount, MonarchInput, MonarchPreview } from "../../contracts/monarch";
+
+// Some single-account exports omit the account column. A filename can
+// prefill the assignment, but it still needs an explicit Assign action.
+export function fileAccountHint(file: string, sources: MonarchAccount[], accounts: Account[]): string | undefined {
+  const words = (s: string) => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const tokens = words(file.replace(/\.csv$/i, ""));
+  const stem = " " + tokens.join(" ") + " ";
+  const candidates = accounts.filter((a) => !a.is_hidden && a.currency === "USD");
+  const suffix = tokens.filter((w) => /^\d{4}$/.test(w) && !/^(19|20)\d{2}$/.test(w));
+  for (const names of [sources.map((a) => a.name), candidates.map((a) => a.name)]) {
+    const matches = names.filter((name) => {
+      const parts = words(name);
+      return parts.length && stem.includes(" " + parts.join(" ") + " ");
+    });
+    if (matches.length) return matches.length === 1 ? matches[0] : undefined;
+  }
+  if (suffix.length === 1) {
+    const names = sources.filter((a) => words(a.name).includes(suffix[0]));
+    if (names.length) return names.length === 1 ? names[0].name : undefined;
+    const visible = candidates.filter((a) => a.mask === suffix[0]);
+    if (visible.length === 1) return visible[0].name;
+  }
+  return undefined;
+}
+
+// Prepare all proposed destinations in a single read-only preview. No network
+// request is needed to accept an unchanged proposal and move to the next row.
+export function proposedInput(input: MonarchInput, plan: MonarchPreview): MonarchInput {
+  if (input.attach || plan.files.some((file) => file.needs_account || !file.count)) return input;
+  const additions = new Map<string, AccountMapping>();
+  const groups = new Map<string, MonarchAccount[]>();
+  for (const a of plan.accounts) {
+    const name = a.same_source_as ?? a.name;
+    if (!groups.has(name)) groups.set(name, []);
+    groups.get(name)!.push(a);
+    if (!Object.hasOwn(input.mappings, a.name) && !a.target && a.suggested_id) {
+      additions.set(a.name, { target: a.suggested_id });
+    }
+  }
+  // Two names in a batch with the same stable source ID can share a single
+  // destination. Never override an explicit choice or a conflicting link.
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const targets = group.map((a) => a.target ?? a.suggested_id);
+    const linked = new Set(targets.filter((id) => id && id !== "new" && id !== "skip" && !id.startsWith("source:")));
+    if (linked.size > 1 || targets.includes(null)) continue;
+    const first = group.find((a) => a.target === "new");
+    for (const a of group) {
+      if (Object.hasOwn(input.mappings, a.name) || a.target !== "new") continue;
+      if (linked.size) additions.set(a.name, { target: Array.from(linked)[0]! });
+      else if (first && a !== first) additions.set(a.name, { target: "source:" + first.name });
+    }
+  }
+  return additions.size ? { ...input, mappings: { ...input.mappings, ...Object.fromEntries(additions) } } : input;
+}
+
+// Row and category decisions do not change an account's destination. A change
+// to the account, its sharing, or the import scope requires another review.
+export function reviewKey(a: MonarchAccount): string {
+  return JSON.stringify([a.target, a.source_mask, a.visibility, a.account_type, a.asset_kind, a.before, a.closed_on,
+    a.skip_balances, a.invert_balances, a.transactions, a.balances, a.from, a.to]);
+}

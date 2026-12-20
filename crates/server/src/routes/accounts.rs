@@ -1,6 +1,9 @@
 //! Accounts CRUD (with shared/private household isolation), Net Worth history,
 //! and Categories & Tags endpoints.
 
+mod assets;
+mod estimates;
+
 use crate::auth::AuthUser;
 use crate::db_helpers::{load_all_categories, row_to_account, row_to_category, row_to_tag};
 use crate::error::{ApiError, ApiResult};
@@ -19,6 +22,8 @@ use uuid::Uuid;
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        .merge(assets::router())
+        .merge(estimates::router())
         .route("/accounts", get(list_accounts).post(create_account))
         .route("/accounts/net-worth", get(get_net_worth))
         .route(
@@ -87,6 +92,14 @@ async fn create_account(
     }
     if institution_name.is_empty() {
         return Err(ApiError::bad_request("institution_name is required"));
+    }
+
+    if req.account_type == AccountType::Other
+        && hearth_core::types::AssetKind::from_subtype(req.account_subtype.as_deref()).is_some()
+    {
+        return Err(ApiError::bad_request(
+            "Use Add asset to record a dated asset value.",
+        ));
     }
 
     let now = Utc::now();
@@ -183,6 +196,17 @@ async fn update_account(
         )
         .optional()?
         .ok_or_else(|| ApiError::not_found(format!("account '{id}' not found")))?;
+
+    if assets::is_asset(&existing) {
+        if existing.owner_user_id != user.id {
+            return Err(ApiError::forbidden("Only the asset owner can edit it."));
+        }
+        if req.current_balance_cents.is_some() || req.available_balance_cents.is_some() {
+            return Err(ApiError::bad_request(
+                "Edit the asset to record a dated value.",
+            ));
+        }
+    }
 
     if req.visibility.is_some()
         && existing.owner_user_id != user.id

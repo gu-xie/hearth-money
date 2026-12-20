@@ -103,6 +103,7 @@ export interface ConnectAccountModalProps {
   open: boolean;
   onClose: () => void;
   onOpenManualAccount: () => void;
+  onOpenAsset?: () => void;
   onConnected: () => void;
   initialStep?: "picker" | "simplefin";
   replaceConnectionId?: string;
@@ -114,13 +115,14 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
   open,
   onClose,
   onOpenManualAccount,
+  onOpenAsset,
   onConnected,
   initialStep = "picker",
   replaceConnectionId,
   initialLabel,
   onMonarchFiles,
 }) => {
-  const { edition, demoMode, setRoute, pushToast, pendingMonarchFiles, isWritable } = useApp();
+  const { edition, demoMode, setRoute, pushToast, pendingMonarchFiles, isWritable, navigateToAccounts } = useApp();
 
   const [step, setStep] = useState<ModalStep>(initialStep);
   const [searchQuery, setSearchQuery] = useState("");
@@ -911,6 +913,17 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
               </div>
             </button>
 
+            <button type="button" className="bank-method-card" onClick={() => {
+              handleClose();
+              if (onOpenAsset) onOpenAsset();
+              else navigateToAccounts("property");
+            }}>
+              <strong className="asset-identity"><Icon name="home" size={14} /> Track a home, vehicle or valuable</strong>
+              <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 5, textAlign: "left", lineHeight: 1.45 }}>
+                Record dated values, link a loan or review an estimate from Zillow or VinAudit.
+              </div>
+            </button>
+
             <button
               type="button"
               className="bank-method-card"
@@ -929,7 +942,7 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
                 </span>
               </div>
               <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 5, textAlign: "left", lineHeight: 1.45 }}>
-                Add home equity, cash savings, Treasury Direct, or any balance you prefer to update yourself.
+                Add cash savings, Treasury Direct, or any balance you prefer to update yourself.
               </div>
             </button>
 

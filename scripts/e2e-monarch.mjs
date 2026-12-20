@@ -11,10 +11,10 @@ const csv = (records) => records.map((r) =>
   r.map((field) => '"' + String(field).replaceAll('"', '""') + '"').join(",")).join("\r\n");
 
 // Capture the actual app while the browser test runs. Disabled in ordinary CI.
-async function evidence(cdp) {
+async function evidence(cdp, name = "monarch-import") {
   const folder = process.env.HEARTH_MONARCH_PROOF;
   const record = !!folder && process.env.HEARTH_MONARCH_VIDEO === "1";
-  const frames = folder && path.join(folder, "frames");
+  const frames = folder && path.join(folder, name + "-frames");
   let stopped = false;
   let count = 0;
   if (folder) fs.mkdirSync(folder, { recursive: true });
@@ -44,7 +44,7 @@ async function evidence(cdp) {
       const result = spawnSync("ffmpeg", ["-loglevel", "error", "-y", "-framerate", "8", "-i",
         path.join(frames, "%05d.jpg"), "-frames:v", String(count * 3), "-vf", "fps=24",
         "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "18", "-movflags", "+faststart",
-        path.join(folder, "monarch-import.mp4")], { encoding: "utf8" });
+        path.join(folder, name + ".mp4")], { encoding: "utf8" });
       assert.equal(result.status, 0, result.stderr);
       for (let i = 0; i < count; i++) fs.unlinkSync(path.join(frames, String(i).padStart(5, "0") + ".jpg"));
     },
@@ -96,12 +96,12 @@ export async function verifyMonarchImport(cdp) {
       ["travel-4", "2023-05-01", "Pine Trail Rentals", "Day trips", old, "PINE TRAIL", "", "-37.85", "Travel"],
     ])],
     ["Account balances.csv", csv([
-      ["Date", "Account", "Balance"],
-      ["2023-04-30", alias, "4280.25"],
-      ["2023-05-31", alias, "4570.40"],
-      ["2023-05-31", alias, "4612.00"],
-      ["2023-04-30", old, "238.00"],
-      ["2023-05-31", old, "310.00"],
+      ["Date", "Account", "Balance", "Last Four"],
+      ["2023-04-30", alias, "4280.25", ""],
+      ["2023-05-31", alias, "4570.40", ""],
+      ["2023-05-31", alias, "4612.00", ""],
+      ["2023-04-30", old, "238.00", "9012"],
+      ["2023-05-31", old, "310.00", "9012"],
     ])],
   ];
   await open();
@@ -112,8 +112,17 @@ export async function verifyMonarchImport(cdp) {
     await has("Match your accounts");
     await has("Matching last four");
     await proof.take("02-suggestion");
-    await cdp.clickButtonByText("Use Joint Checking", "main");
+    assert.equal(await cdp.eval("document.querySelector('[aria-label^=\"Destination for\"]').value"), bank.id);
+    assert.equal(await cdp.eval("document.querySelectorAll('.migration-account').length"), 1);
+    assert.equal(await cdp.eval("document.querySelector('.migration-steps button:last-child').disabled"), true);
+    await click("Confirm & next");
+    await has("1 of 2 reviewed");
     await ready();
+    assert.equal(await cdp.eval("document.querySelector('.match-choice select').value"), "acct-sapphire");
+    // Model keeping the card offline first, then connecting the bank later.
+    await cdp.setSelectValue(".match-choice select", "new");
+    await ready();
+    await has("Old travel card · ••9012");
     await cdp.clickSelector('.migration-account input[aria-label="Reverse balances for Old travel card"]');
     await ready();
     await has("-$310.00");
@@ -163,11 +172,13 @@ export async function verifyMonarchImport(cdp) {
     const after = await get("import/monarch");
     const manual = after.accounts.find((a) => a.name === old);
     assert.equal(manual.current_balance_cents, -31000);
+    assert.equal(manual.mask, "9012");
     assert.equal(after.accounts.find((a) => a.id === bank.id).current_balance_cents, bank.current_balance_cents);
     const snapshot = (await get("accounts/net-worth?all=true")).find((p) => p.date === "2023-05-31");
     assert.equal(snapshot?.net_worth_cents, 457040 - 31000);
 
-    await cdp.setSelectValue(".migration-link-fields label:nth-child(2) select", "acct-sapphire");
+    await has("Suggested bank");
+    assert.equal(await cdp.eval("document.querySelector('.migration-link-fields label:nth-child(2) select').value"), "acct-sapphire");
     await click("Compare history");
     await has("Review account merge");
     await proof.take("09-merge", 2.5);
@@ -184,6 +195,9 @@ export async function verifyMonarchImport(cdp) {
     await open();
     await upload(csvFiles);
     await has("Match your accounts");
+    await has("Previous choice");
+    await click("Confirm & next");
+    await has("1 of 2 reviewed");
     await has("Previous choice");
     await click("Choose categories");
     await click("Review import");
@@ -246,6 +260,7 @@ export async function verifyMonarchImport(cdp) {
     await has("Patagonia");
     await has("Northside Books");
     assert.equal((await get("transactions?q=is%3Amonarch")).filter((t) => t.merchant_name === "Northside Books").length, 1);
+    await verifyAssets(cdp, { click, get, has, open, upload });
     // Cross the compressed response threshold and search outside page one.
     // Leave this large draft uncommitted to verify that paging is read-only.
     await open();
@@ -271,6 +286,91 @@ export async function verifyMonarchImport(cdp) {
     await proof.take("failure", 0);
     console.error(await cdp.eval("document.querySelector('main')?.innerText?.slice(0, 2500)"));
     throw error;
+  } finally {
+    await proof.finish();
+  }
+}
+
+async function verifyAssets(cdp, { click, get, has, open, upload }) {
+  const proof = await evidence(cdp, "asset-tracking");
+  const modal = (text) => cdp.clickButtonByText("^" + text + "$", ".asset-dialog");
+  const fit = async () => {
+    const overflow = await cdp.eval("Math.max(...[...document.querySelectorAll('main,.asset-section,.asset-dialog,.asset-window,.asset-body,.asset-card')].map(el => el.scrollWidth - el.clientWidth))");
+    assert.ok(overflow <= 1, "Asset layout overflow by " + overflow + "px");
+  };
+  try {
+    await open();
+    const base = (await get("accounts/net-worth")).at(-1).net_worth_cents;
+    await upload([["Property balances.csv", "Account,Date,Balance\nMaple house,2024-01-01,470000\nMaple house,2025-03-12,500000"]]);
+    await has("New asset");
+    await proof.take("16-home-import");
+    await click("Review balances");
+    await has("New · Real estate");
+    await click("Import history");
+    await has("Import Committed");
+    await click("Manage assets");
+    await has("Maple house");
+    await has("Monarch · 2025-03-12");
+    const home = (await get("accounts")).find((a) => a.name === "Maple house");
+    assert.equal(home.account_subtype, "real_estate");
+    await click("Value & history");
+    await has("Value history (2)");
+    await cdp.clickSelector(".asset-history summary");
+    await proof.take("17-value-history");
+    await cdp.clickSelector(".asset-history summary");
+    await cdp.clickSelector(".asset-lookup summary");
+    await cdp.focusAndType(".asset-lookup input", "https://www.zillow.com/homedetails/example/5678_zpid/");
+    await cdp.focusAndType(".asset-dialog input[inputmode=decimal]", "519,000");
+    await cdp.setSelectValue(".asset-body > div:last-child .select", "acct-mortgage");
+    await has("Current equity");
+    await proof.take("18-loan");
+    await modal("Save changes");
+    await has("Equity");
+    const saved = await get("accounts/assets/" + home.id);
+    assert.equal(saved.loan_id, "acct-mortgage");
+    assert.equal(saved.reference, "5678");
+    assert.equal(saved.history[0].value_cents, 51900000);
+    assert.equal(saved.history.length, 3);
+    assert.equal((await get("accounts/net-worth")).at(-1).net_worth_cents - base, 51900000);
+    await proof.take("19-equity");
+
+    await click("Add asset");
+    await modal("Vehicle");
+    await cdp.focusAndType(".asset-dialog input[placeholder='Family car']", "Family car");
+    await cdp.focusAndType(".asset-dialog input[inputmode=decimal]", "16542.55");
+    await cdp.setSelectValue(".asset-fields select", "private");
+    await cdp.clickSelector(".asset-lookup summary");
+    await cdp.focusAndType(".asset-lookup input", "testcar0000000000");
+    await has("Demo mode uses manual values");
+    await proof.take("20-car");
+    await modal("Save asset");
+    await has("Family car");
+    await has("Vehicle · Private");
+    assert.equal((await get("accounts/net-worth")).at(-1).net_worth_cents - base, 53554255);
+    await proof.take("21-assets");
+    await proof.finish();
+
+    await cdp.setViewport(390, 844, true);
+    await fit();
+    await proof.take("22-mobile-assets");
+    await cdp.clickSelector("[aria-label='Edit asset Family car']");
+    await has("Value history (1)");
+    await cdp.focusAndType(".asset-dialog input[inputmode=decimal]", "16600");
+    await has("Replace the manual value");
+    assert.ok(await cdp.eval("document.querySelector('.asset-dialog button[type=submit]').disabled"));
+    await fit();
+    await proof.take("23-mobile-correction");
+    await cdp.setViewport(320, 720, true);
+    await fit();
+    await cdp.clickSelector(".asset-replace input");
+    await modal("Save changes");
+    await has("$16,600.00");
+    const car = (await get("accounts")).find((a) => a.name === "Family car");
+    const details = await get("accounts/assets/" + car.id);
+    assert.equal(details.history.length, 1);
+    assert.equal(details.history[0].value_cents, 1660000);
+    assert.equal(details.reference, "TESTCAR0000000000");
+    await cdp.setViewport(1440, 900, false);
   } finally {
     await proof.finish();
   }
@@ -325,4 +425,53 @@ export async function verifyMonarchPersistence(cdp, replay) {
   assert.equal(history[0].tag_ids.length, 1);
   assert.equal(accounts.find((a) => a.id === history[0].account_id)?.visibility, "private");
   assert.equal(await cdp.eval("JSON.stringify([localStorage,sessionStorage]).includes('Copper Canyon Books')"), false);
+}
+
+// Production mode, test vault only. The synthetic credential should round-trip
+// through encrypted storage without ever being returned or used on the wire.
+export async function verifyAssetPersistence(cdp, restart) {
+  const has = (s) => cdp.waitFor("document.querySelector('main')?.innerText.includes(" + quote(s) + ")", s);
+  const modal = (text) => cdp.clickButtonByText("^" + text + "$", ".asset-dialog");
+  const read = (route) => cdp.eval("fetch('/api/v1/accounts/" + route + "').then(r => r.json())");
+  await cdp.clickButtonByText("^Property & vehicles$", ".sidebar-nav");
+  await has("Tracked assets");
+  if (!restart) {
+    await cdp.clickButtonByText("^Add asset$", "main");
+    await modal("Vehicle");
+    await cdp.focusAndType(".asset-body [placeholder='Family car']", "Copper Valley coupe");
+    await cdp.setSelectValue(".asset-fields select", "private");
+    await cdp.clickSelector(".asset-lookup summary");
+    await cdp.focusAndType(".asset-lookup input", "TESTCAR0000000000");
+    await modal("Set up VinAudit access");
+    await cdp.focusAndType(".asset-lookup input[type=password]", "synthetic-no-network");
+    await modal("Save access");
+    await has("Access saved");
+    await cdp.focusAndType(".asset-dialog input[inputmode=decimal]", "27890.50");
+    await modal("Save asset");
+  }
+  await has("Vehicle · Private");
+  await has("$27,890.50");
+  const index = await read("assets");
+  assert.equal(index.assets.length, 1);
+  assert.equal(index.access.vinaudit, true);
+  assert.ok(!JSON.stringify(index).includes("TESTCAR"));
+  const saved = await read("assets/" + index.assets[0].account_id);
+  assert.equal(saved.reference, "TESTCAR0000000000");
+  assert.equal(saved.history.length, 1);
+  assert.equal(saved.history[0].value_cents, 2789050);
+  assert.ok(!JSON.stringify([index, saved]).includes("synthetic-no-network"));
+  assert.ok(await cdp.eval("!/(TESTCAR0000000000|synthetic-no-network|Copper Valley coupe)/.test(JSON.stringify([localStorage,sessionStorage]))"));
+  if (restart) {
+    await cdp.clickSelector("[aria-label='Edit asset Copper Valley coupe']");
+    await has("Value history (1)");
+    await cdp.clickSelector(".asset-lookup summary");
+    await has("Get VinAudit estimate");
+    await modal("Manage access");
+    assert.equal(await cdp.eval("document.querySelector('.asset-lookup input[type=password]').value"), "");
+    await modal("Remove VinAudit access");
+    await modal("Confirm removal for all my assets");
+    await has("Access removed");
+    await modal("Cancel");
+    assert.equal((await read("assets")).access.vinaudit, false);
+  }
 }

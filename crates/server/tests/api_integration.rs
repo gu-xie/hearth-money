@@ -556,6 +556,9 @@ async fn spend_pulse_rules_dry_run_import_ai_and_privacy_endpoints() {
         Some(json!({ "content": closed, "format": "monarch_csv" })),
     ).await;
     assert_eq!(status, StatusCode::OK);
+    // A closed card sharing only a product name with its replacement is
+    // still eligible for a separate history through the legacy importer.
+    assert!(preview["blockers"].as_array().is_none_or(Vec::is_empty));
     let (status, _, commit) = send_json(
         &app,
         Method::POST,
@@ -2156,4 +2159,103 @@ async fn categorize_pipeline_and_cash_flow_ledger_filter_parity() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(other_alias.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn estimate_credentials_are_member_scoped_and_local_only_blocks_quotes() {
+    let state = AppState::new_in_memory_fresh().unwrap();
+    let app = build_router(state.clone());
+    let (_, headers, _) = send_json(
+        &app, Method::POST, "/api/v1/auth/setup", None,
+        Some(json!({"email":"owner@sample.invalid","display_name":"Owner","password":"fixture-setup"})),
+    ).await;
+    let owner = extract_session_cookie(&headers);
+    let member_input = json!({"email":"member@sample.invalid","display_name":"Member","role":"member","password":"fixture-member"});
+    let (code, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/household/users",
+        Some(&owner),
+        Some(member_input.clone()),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (_, headers, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(member_input),
+    )
+    .await;
+    let other = extract_session_cookie(&headers);
+
+    let endpoint = "/api/v1/accounts/assets/access";
+    let (code, _, _) = send_json(&app, Method::GET, "/api/v1/accounts/assets", None, None).await;
+    assert_eq!(code, StatusCode::UNAUTHORIZED);
+    let (code, _, result) = send_json(
+        &app,
+        Method::POST,
+        endpoint,
+        Some(&owner),
+        Some(json!({"provider":"zillow","action":"save","api_key":"synthetic-credential"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(result["zillow"], true);
+    assert!(!result.to_string().contains("synthetic-credential"));
+    let (_, _, index) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/accounts/assets",
+        Some(&other),
+        None,
+    )
+    .await;
+    assert_eq!(index["access"]["zillow"], false);
+    let (code, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/privacy/local-only",
+        Some(&owner),
+        Some(json!({"local_only_mode":true})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts/assets/estimate",
+        Some(&owner),
+        Some(json!({"provider":"zillow","reference":"5678"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    let count: i64 = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM network_log WHERE provider_id IN ('zillow','vinaudit')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+    let (code, _, result) = send_json(
+        &app,
+        Method::POST,
+        endpoint,
+        Some(&owner),
+        Some(json!({"provider":"zillow","action":"remove"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(result["zillow"], false);
+    assert!(state
+        .vault
+        .list_keys()
+        .unwrap()
+        .iter()
+        .all(|k| !k.starts_with("assets.")));
 }

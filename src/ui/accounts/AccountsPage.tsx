@@ -1,5 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../contracts/api";
+import { assetKindOf, type AssetIndex } from "../../contracts/assets";
+import { AssetSection } from "./AssetSection";
+import { AssetDialog } from "./AssetDialog";
 import type {
   Account,
   AccountType,
@@ -62,7 +65,7 @@ const ACCOUNT_TYPES: Array<{ value: AccountType; label: string }> = [
   { value: "savings", label: "Savings" },
   { value: "investment", label: "Investment / Brokerage" },
   { value: "cash", label: "Cash" },
-  { value: "other", label: "Asset / Property / Other" },
+  { value: "other", label: "Other account" },
   { value: "credit", label: "Credit Card (Liability)" },
   { value: "loan", label: "Loan (Liability)" },
   { value: "mortgage", label: "Mortgage (Liability)" },
@@ -70,6 +73,7 @@ const ACCOUNT_TYPES: Array<{ value: AccountType; label: string }> = [
 
 export const AccountsPage: React.FC = () => {
   const {
+    currentUser,
     refreshTick,
     triggerRefresh,
     simulateSync,
@@ -92,6 +96,10 @@ export const AccountsPage: React.FC = () => {
   const [connections, setConnections] = useState<Connection[]>(
     () => getCached<Connection[]>(CACHE_KEYS.connections) ?? [],
   );
+  const [assetTarget, setAssetTarget] = useState<"new" | Account | null>(null);
+  const [assetIndex, setAssetIndex] = useState<AssetIndex | null>(null);
+  const propertyOnly = accountBucketFilter === "property";
+  const showNewAsset = () => setAssetTarget("new");
   const [showHidden, setShowHidden] = useState(false);
 
   // Connect modal initial step & auto-sync settings
@@ -140,6 +148,9 @@ export const AccountsPage: React.FC = () => {
           if (getDomainEpoch("accounts") === startEpoch) {
             setCached(CACHE_KEYS.accounts, accts);
             setAccounts(accts);
+            const index = accts.some(assetKindOf) ? await api.getAssets().catch(() => null) : null;
+            if (cancelled) return;
+            if (getDomainEpoch("accounts") === startEpoch) setAssetIndex(index);
           }
           setCached(CACHE_KEYS.connections, conns);
           setConnections(conns);
@@ -156,7 +167,7 @@ export const AccountsPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [refreshTick, pushToast]);
+  }, [refreshTick, pushToast, currentUser?.id]);
 
   // Resume an interrupted Plaid OAuth redirect (e.g. mobile/Safari Chase or Wells Fargo).
   useEffect(() => {
@@ -229,7 +240,7 @@ export const AccountsPage: React.FC = () => {
     return counts;
   }, [accounts]);
 
-  const hiddenAccounts = useMemo(() => accounts.filter((a) => a.is_hidden), [accounts]);
+  const hiddenAccounts = useMemo(() => accounts.filter((a) => a.is_hidden && (!propertyOnly || assetKindOf(a))), [accounts, propertyOnly]);
   const hiddenCount = hiddenAccounts.length;
 
   // Totals & main tables always reflect active (non-hidden) accounts
@@ -252,6 +263,7 @@ export const AccountsPage: React.FC = () => {
     () => bucketedActiveAccounts.filter((a) => !LIABILITY_TYPES.has(a.account_type)),
     [bucketedActiveAccounts],
   );
+  const financialAssets = assets.filter((a) => !assetKindOf(a));
   const liabilities = useMemo(
     () => bucketedActiveAccounts.filter((a) => LIABILITY_TYPES.has(a.account_type)),
     [bucketedActiveAccounts],
@@ -287,6 +299,7 @@ export const AccountsPage: React.FC = () => {
     pushToast(`${acct.name} is now ${next}`);
     try {
       await api.updateAccount(acct.id, { visibility: next });
+      if (assetIndex?.assets.some((a) => a.loan_id === acct.id)) triggerRefresh();
       invalidateCache(["net-worth:", "cash-flow:", "spend-pulse:"]);
     } catch (err) {
       bumpDomainEpoch("accounts");
@@ -315,6 +328,7 @@ export const AccountsPage: React.FC = () => {
     pushToast(next ? `Hid ${acct.name} from net worth` : `Restored ${acct.name}`);
     try {
       await api.updateAccount(acct.id, { is_hidden: next });
+      if (assetIndex?.assets.some((a) => a.loan_id === acct.id || a.account_id === acct.id)) triggerRefresh();
       invalidateCache(["net-worth:", "cash-flow:", "spend-pulse:"]);
     } catch (err) {
       bumpDomainEpoch("accounts");
@@ -367,6 +381,7 @@ export const AccountsPage: React.FC = () => {
   const handleDeleteAccount = async (acct: Account) => {
     try {
       await api.deleteAccount(acct.id);
+      invalidateCache(["net-worth:", "accounts", "cash-flow:", "spend-pulse:"]);
       setConfirmDeleteAcctId(null);
       triggerRefresh();
       pushToast(`Deleted account ${acct.name}`);
@@ -554,8 +569,9 @@ export const AccountsPage: React.FC = () => {
         current_balance_cents,
       });
       closeManualModal();
+      if (propertyOnly && acctType !== "loan" && acctType !== "mortgage") setAccountBucketFilter("all");
       triggerRefresh();
-      pushToast(`Created manual account ${trimmedName}`);
+      pushToast(propertyOnly && isLiability ? "Loan added. Open Value & history on your asset to link it." : `Created manual account ${trimmedName}`);
     } catch (err) {
       setAcctModalError(err instanceof Error ? err.message : "Failed to create account");
     } finally {
@@ -771,9 +787,10 @@ export const AccountsPage: React.FC = () => {
       {/* Balance Sheet Summary Header */}
       <div className="overview-heading-row" style={{ marginBottom: 0 }}>
         <div>
-          <h1 className="overview-title">Balance Sheet Summary</h1>
+          <h1 className="overview-title">{propertyOnly ? "Property & vehicles" : "Balance Sheet Summary"}</h1>
           <p className="overview-subtitle">
-            Net Worth across {activeAccounts.length} active {activeAccounts.length === 1 ? "account" : "accounts"}
+            {propertyOnly ? <>Household net worth <MoneyCell cents={netWorthCents} /></> :
+              <>Net Worth across {activeAccounts.length} active {activeAccounts.length === 1 ? "account" : "accounts"}</>}
           </p>
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -783,15 +800,10 @@ export const AccountsPage: React.FC = () => {
               className="btn btn-sm"
               onClick={() => setAccountBucketFilter("all")}
             >
-              <span>
-                Filter:{" "}
-                {accountBucketFilter === "banking"
-                  ? "Cards & Bank"
-                  : accountBucketFilter === "savings"
-                    ? "Savings"
-                    : "Investments"}
-              </span>
-              <Icon name="x" size={11} />
+              {propertyOnly ? "All accounts" : <>
+                <span>Filter: {accountBucketFilter === "banking" ? "Cards & Bank" : accountBucketFilter === "savings" ? "Savings" : "Investments"}</span>
+                <Icon name="x" size={11} />
+              </>}
             </button>
           )}
           {hiddenCount > 0 && (
@@ -804,18 +816,24 @@ export const AccountsPage: React.FC = () => {
               {showHidden ? "Hide" : "Show"} Hidden ({hiddenCount})
             </button>
           )}
+          <button className={propertyOnly ? "btn btn-sm btn-primary" : "btn btn-sm"} disabled={!isWritable} onClick={showNewAsset}>
+            <Icon name="plus" size={13} /> Add asset
+          </button>
           <button
             type="button"
-            className="btn btn-primary btn-sm"
+            className={propertyOnly ? "btn btn-sm" : "btn btn-primary btn-sm"}
             disabled={!isWritable}
-            onClick={() => setManualAccountModalOpen(true)}
+            onClick={() => {
+              if (propertyOnly) setAcctType("loan");
+              setManualAccountModalOpen(true);
+            }}
           >
-            <Icon name="plus" size={12} /> Add Manual Account
+            <Icon name="plus" size={12} /> {propertyOnly ? "Add loan" : "Add Manual Account"}
           </button>
         </div>
       </div>
 
-      <div className="kpi-hero-grid" style={{ marginBottom: 0 }}>
+      {!propertyOnly && <div className="kpi-hero-grid" style={{ marginBottom: 0 }}>
         <div className="kpi-hero-card" style={{ padding: "16px 18px" }}>
           <div className="kpi-hero-head">
             <span className="kpi-hero-label">
@@ -859,7 +877,7 @@ export const AccountsPage: React.FC = () => {
             <MoneyCell cents={totalAssets} />
           </div>
           <div className="kpi-hero-sub">
-            {assets.length} {assets.length === 1 ? "account" : "accounts"}
+            {activeAccounts.filter((a) => !LIABILITY_TYPES.has(a.account_type)).length} active
           </div>
         </div>
 
@@ -879,11 +897,15 @@ export const AccountsPage: React.FC = () => {
             <MoneyCell cents={totalLiabilities} />
           </div>
           <div className="kpi-hero-sub">
-            {liabilities.length} {liabilities.length === 1 ? "account" : "accounts"}
+            {activeAccounts.filter((a) => LIABILITY_TYPES.has(a.account_type)).length} active
           </div>
         </div>
-      </div>
+      </div>}
 
+      {(propertyOnly || accountBucketFilter === "all") && <AssetSection accounts={activeAccounts} index={assetIndex}
+        open={setAssetTarget} hide={toggleHidden} remove={handleDeleteAccount} dedicated={propertyOnly} />}
+
+      {!propertyOnly && <>
       {/* Connection Health Dashboard */}
       <div className="card" ref={healthPanel} role="region" aria-label="Connection health" tabIndex={-1} style={{ scrollMarginTop: 16 }}>
         <div className="card-header">
@@ -1085,17 +1107,19 @@ export const AccountsPage: React.FC = () => {
       </div>
 
       {renderGroup(
-        "Assets",
-        assets,
-        totalAssets,
-        "Add a checking, savings, investment, cash, or property account to track household assets.",
+        financialAssets.length === assets.length ? "Assets" : "Financial assets",
+        financialAssets,
+        financialAssets.reduce((s, a) => s + a.current_balance_cents, 0),
+        "Add a checking, savings, investment or cash account to track financial assets.",
       )}
       {renderGroup(
         "Liabilities",
         liabilities,
-        totalLiabilities,
+        liabilities.reduce((s, a) => s + a.current_balance_cents, 0),
         "Add a credit card, loan, or mortgage to track balances alongside your assets.",
       )}
+
+      </>}
 
       {/* Hidden Accounts Section — always discoverable whenever any account is hidden */}
       {hiddenAccounts.length > 0 && (
@@ -1232,6 +1256,18 @@ export const AccountsPage: React.FC = () => {
         </div>
       )}
 
+      {assetTarget && <AssetDialog key={assetTarget === "new" ? "new" : assetTarget.id} target={assetTarget}
+        accounts={accounts} openExisting={setAssetTarget} close={() => setAssetTarget(null)}
+        saved={(account) => {
+          setAssetTarget(null);
+          bumpDomainEpoch("accounts");
+          invalidateCache(["accounts", "net-worth:", "cash-flow:", "spend-pulse:"]);
+          setAccounts((existing) => [...existing.filter((a) => a.id !== account.id), account]);
+          setAccountBucketFilter("property");
+          triggerRefresh();
+          pushToast("Saved " + account.name);
+        }} />}
+
       {/* Add Manual Account Modal */}
       {manualAccountModalOpen && (
         <div
@@ -1250,7 +1286,7 @@ export const AccountsPage: React.FC = () => {
               <div>
                 <h2 className="card-title">Add Manual Account</h2>
                 <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
-                  Track cash, investments, real estate, or offline loans locally
+                  Track cash, investments or offline loans locally
                 </div>
               </div>
               <button
@@ -1262,6 +1298,11 @@ export const AccountsPage: React.FC = () => {
                 <Icon name="x" size={14} />
               </button>
             </div>
+
+            <button type="button" className="btn btn-sm" style={{ marginBottom: 16 }}
+              onClick={() => { closeManualModal(); showNewAsset(); }}>
+              <Icon name="home" size={14} /> Track a home, vehicle or other asset
+            </button>
 
             {acctModalError && (
               <div className="auth-alert" role="alert" style={{ marginBottom: 12 }}>
@@ -1373,6 +1414,7 @@ export const AccountsPage: React.FC = () => {
           closeConnModal();
         }}
         onOpenManualAccount={() => setManualAccountModalOpen(true)}
+        onOpenAsset={showNewAsset}
         onConnected={triggerRefresh}
         initialStep={connModalInitialStep}
         replaceConnectionId={replaceSimpleFinConn?.id}

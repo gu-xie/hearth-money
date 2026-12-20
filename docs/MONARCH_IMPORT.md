@@ -17,20 +17,28 @@ Use unzipped UTF-8 CSV files in USD. The complete request, including encoded fil
 
 | File | Required information | Other information Hearth can use |
 | --- | --- | --- |
-| Transactions | Date, Amount, Merchant or Original Statement | Account, Account ID, Id or Transaction ID, Category, Notes, Tags, Currency |
-| Balances | Date, Balance or Amount | Account, Account ID, Currency |
+| Transactions | Date, Amount, Merchant or Original Statement | Account, Account ID, Account Type, Institution, Last Four, Id or Transaction ID, Category, Notes, Tags, Currency |
+| Balances | Date, Balance or Amount | Account, Account ID, Account Type, Institution, Last Four, Currency |
 
-If a file has no account names, assign it to a single account on the Files step. Keep the same name across both exports. Check every warning. Correct damaged dates, currencies or amounts in the source and re-upload, or explicitly continue with the valid rows. Use **Bank CSV**, **OFX / QFX** or **QIF** for ordinary statements.
+If a file has no account column, review the name suggested from the filename or type one on the Files step, then choose **Assign**. Keep the same name across both exports. Check every warning. Correct damaged dates, currencies or amounts in the source and re-upload, or explicitly continue with the valid rows. Use **Bank CSV**, **OFX / QFX** or **QIF** for ordinary statements.
 
 ## 2. Match accounts
 
-Each Monarch name gets one destination. Check the institution, last four digits, account type and sharing before continuing.
+Hearth proposes a destination for each account. Check the institution, last four digits, account type, sharing and expected balance. **Confirm & next** advances one account at a time. Jump to any account in the list or use the account selector on a phone. For the final account, **Choose categories** or **Review balances** confirms the destination and moves on. These actions only update the preview.
 
-- A previous mapping or unique matching name may be preselected. Matching last four digits or overlapping activity can suggest an account. Confirm the suggestion yourself.
+- The preview explains the evidence behind each suggestion. Hearth checks saved mappings, names, last four digits, institution and type, previously linked transactions, matching posted activity and matching balances on the same dates. Repeat files, zero balances and a long stretch of identical balances do not count as independent clues.
+- When strong signals disagree or two accounts match equally well, select a destination yourself. You can also choose a new manual account or skip it. A product name alone is insufficient to match a closed account to a current card. Hidden accounts aren't suggested.
+- You can go back and correct an earlier choice. Changing your destination or the range of history being imported requires another confirmation. Adding a file or connecting a bank refreshes untouched suggestions.
 - If an account changed names, send both names to the same bank or select **Same as** to combine them into one new manual account. When a file supplies account IDs, Hearth remembers a hash of each ID to recognize later renames. If two accounts reuse a name with different IDs, give them distinct names in the files before importing.
-- For a new manual account, choose **Household** or **Only me**. The default is Household. Existing accounts keep their sharing. A later merge requires the bank and manual account to have the same owner and sharing.
+- For a new manual account, review its account type and choose **Household** or **Only me**. The default is Household. Existing accounts keep their sharing. If the file supplies a last-four column, Hearth saves those digits on a new manual bank account to help match a future connection. A later merge requires the bank and manual account to have the same owner and sharing.
 - Leave **Check all dates for duplicates** as it is to fill gaps throughout the ledger. **Use bank start date** imports transactions strictly before the first posted bank date. This can leave gaps after that date. The cutoff does not limit balance history.
 - **Skip this account** excludes both transactions and balances. If an account contains both, you can also turn off just its balance history.
+
+### Homes, cars and other assets
+
+Choose **Real estate**, **Vehicle**, **Valuable** or **Other asset** for a new asset, or select an existing asset you own. Use positive amounts for the full value. Import the mortgage or loan separately as a liability. Only the owner can import values for a shared asset.
+
+After saving, **Manage assets** opens [Property & vehicles](ASSETS.md). Link a loan, check a valuation or add a dated value there. Importing an export never contacts a valuation provider. Asset history stays separate from bank account merges.
 
 ### Verify balances
 
@@ -84,7 +92,7 @@ For example, suppose the bank already shows a $42.50 purchase from May 6. Monarc
 ## Connect a bank after importing
 
 1. Connect the bank and let its first sync finish. Until you merge, both accounts can contribute to net worth.
-2. On the receipt or under **Import & Monarch → Link previously imported history**, choose the imported manual account and the corresponding connected account. Both must have the same owner and sharing setting. If you used the older transaction-only importer, first preview your export against that imported account and save the matching rows. Older accounts with recorded Monarch balance history are recognized during the upgrade. Ordinary manual accounts stay separate.
+2. On the receipt or under **Import & Monarch → Link previously imported history**, choose the imported manual account. Check any suggested bank and its matching evidence, or pick a connected account yourself. Both accounts must have the same owner and sharing setting. If you used the older transaction-only importer, first preview your export against that imported account and save the matching rows. Older accounts with recorded Monarch balance history are recognized during the upgrade. Ordinary manual accounts stay separate.
 3. Choose **Compare history**. Review overlapping balances and transactions. A reviewed category, a valid split or a paired transfer can move to a compatible bank entry with your confirmation. If edits on both sides conflict, cancel and inspect them in the ledger. Keeping both counts both entries.
 4. Choose **Merge accounts**. Hearth moves the remaining history, updates the account mappings and retires the separate manual account. The bank retains its current balance and connection. If you started from another draft, use **Continue importing files**.
 

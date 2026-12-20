@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, ApiError } from "../../contracts/api";
-import type { MonarchFile, MonarchInput, MonarchOptions, MonarchPreview, MonarchReceipt } from "../../contracts/monarch";
+import type { MonarchAccount, MonarchFile, MonarchInput, MonarchOptions, MonarchPreview, MonarchReceipt } from "../../contracts/monarch";
+import { proposedInput, reviewKey } from "./accountReview";
 import type { Connection, SyncSettings } from "../../contracts/types";
 import { SAMPLE_MONARCH_CSV } from "../../demo/demoApi";
 import { useApp } from "../../state/AppContext";
@@ -61,6 +62,15 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
   const [linked, setLinked] = useState(false);
   const [acknowledged, setAcknowledged] = useState(false);
   const [stale, setStale] = useState(false);
+  const [reviewed, setReviewed] = useState(new Map<string, string>());
+  const isReviewed = (a: MonarchAccount) => !!a.target && !a.issues?.length && reviewed.get(a.name) === reviewKey(a);
+  const accountsReviewed = example || !!input.attach || !!preview?.accounts.every(isReviewed);
+  const confirmAccount = (a: MonarchAccount) => {
+    if (!stale && !checking && a.target) setReviewed((previous) => new Map(previous).set(a.name, reviewKey(a)));
+  };
+  // Keep untouched proposals separate from edits. A new batch, a refreshed
+  // vault or a newly connected bank can change which destination is best.
+  const automatic = useRef(new WeakSet<object>());
   const active = useRef<AbortController | null>(null);
   const optionsVersion = useRef(0);
   const saveLock = useRef(false);
@@ -98,8 +108,12 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     active.current = null;
   }, []);
 
-  const check = useCallback((next: MonarchInput, to?: Step, debounce = false) => {
+  const check = useCallback((draft: MonarchInput, to?: Step, debounce = false) => {
     if (saveLock.current) return;
+    const next = to && !draft.attach ? {
+      ...draft,
+      mappings: Object.fromEntries(Object.entries(draft.mappings).filter(([, decision]) => !automatic.current.has(decision))),
+    } : draft;
     cancel();
     const controller = new AbortController();
     active.current = controller;
@@ -111,7 +125,17 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     const load = async () => {
       try {
         validateBatch(next);
-        const data = await api.previewMonarch(next, controller.signal);
+        let data = await api.previewMonarch(next, controller.signal);
+        if (controller.signal.aborted) return;
+        const proposed = proposedInput(next, data);
+        if (proposed !== next) {
+          validateBatch(proposed);
+          for (const [name, decision] of Object.entries(proposed.mappings)) {
+            if (!Object.hasOwn(next.mappings, name)) automatic.current.add(decision);
+          }
+          setInput(proposed);
+          data = await api.previewMonarch(proposed, controller.signal);
+        }
         if (controller.signal.aborted) return;
         setPreview(data);
         setStale(false);
@@ -138,7 +162,8 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     try {
       const added = await readMonarchFiles(files);
       if (controller.signal.aborted) return;
-      const next = { ...base, files: [...base.files, ...added], resolutions: {} };
+      const next = { ...base, files: [...base.files, ...added], resolutions: {}, omitted_rows: [] };
+      setReviewed(new Map());
       setExample(false);
       setPreview(null);
       setStep("files");
@@ -165,6 +190,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     cancel();
     setChecking(false);
     setInput(blank());
+    setReviewed(new Map());
     setResume(null);
     setError("");
     setReceipt(null);
@@ -178,6 +204,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
 
   const changeFiles = (files: MonarchFile[]) => {
     if (!files.length) return reset();
+    setReviewed(new Map());
     setPreview(null);
     check({ ...input, files, resolutions: {}, omitted_rows: [] }, "files");
   };
@@ -185,7 +212,12 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
   const s = preview?.summary;
   const noChanges = s && !input.attach && !(s.new_rows || s.updated_rows || s.linked_rows || s.account_links_changed || s.balance_new || s.balance_replaced || s.transfer_pairs);
   const previewOnly = example && !demoMode;
-  const ready = Boolean(isWritable && !previewOnly && preview && !stale && !checking && !saving && !noChanges &&
+  useEffect(() => {
+    if (!accountsReviewed && !stale && !checking && (step === "categories" || (step === "review" && !noChanges))) {
+      setStep("accounts");
+    }
+  }, [accountsReviewed, stale, checking, step, noChanges]);
+  const ready = Boolean(isWritable && accountsReviewed && !previewOnly && preview && !stale && !checking && !saving && !noChanges &&
     !preview.blockers.length && !preview.summary.needs_review && !optionsError);
   const commit = async () => {
     if (!ready || !preview || saveLock.current || (preview.warnings.length && !acknowledged)) return;
@@ -223,6 +255,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
 
   return {
     step, setStep, input, preview, receipt, linked, checking, saving, example, previewOnly, error, optionsError,
+    isReviewed, confirmAccount, accountsReviewed,
     options, connections, sync, localOnly, stale, ready, noChanges, isWritable, previousChoices,
     resume, resumeFiles: () => {
       if (!resume) return reset();
@@ -237,11 +270,13 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     upload: (files: File[]) => addFiles(files, example || input.attach ? blank() : input),
     paste: (content: string) => {
       const base = example ? blank() : input;
+      setReviewed(new Map());
       setExample(false);
       setPreview(null);
-      check({ ...base, files: [...base.files, { name: "Pasted export.csv", content }], resolutions: {} }, "accounts");
+      check({ ...base, files: [...base.files, { name: "Pasted export.csv", content }], resolutions: {}, omitted_rows: [] }, "accounts");
     },
     attach: (manual_id: string, bank_id: string) => {
+      setReviewed(new Map());
       setResume(input.files.length ? input : null);
       setExample(false);
       setPreview(null);
