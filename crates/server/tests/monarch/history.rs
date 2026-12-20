@@ -2369,3 +2369,406 @@ async fn import_history_item_round_trips_accounts_progress() {
     assert_eq!(updated[0]["accounts_total"], 5, "{}", updated[0]);
     assert_eq!(updated[0]["remaining"], 1, "{}", updated[0]);
 }
+
+#[tokio::test]
+async fn astra_m1_suggested_closed_on_uses_combined_history_and_abstains_when_invalid() {
+    let (_state, app) = fixture();
+    let today = chrono::Utc::now().date_naive();
+    let today_s = today.to_string();
+    let future_s = today.checked_add_signed(chrono::Duration::days(5)).unwrap().to_string();
+
+    let bal_csv = format!(
+        "Date,Account,Balance,Account Status,Closed On\n\
+         2024-06-01,Closed Zero Card,0.00,Closed,\n\
+         2024-06-10,Closed Nonzero Card,-42.50,Closed,\n\
+         {today_s},Closed Today Nonzero,-10.00,Closed,\n\
+         2024-05-01,Closed Future Tx Card,0.00,Closed,\n\
+         2024-06-01,Closed Combined Primary,0.00,Closed,\n\
+         2024-08-10,Closed Combined Extra,25.00,,\n\
+         2024-05-01,Open Old Card,0.00,Open,\n\
+         2024-05-01,Conflict Status Card,0.00,Open,2024-05-01\n\
+         2024-05-01,Closed Early Valid,0.00,Closed,2024-07-01"
+    );
+    let tx_csv = format!(
+        "Date,Account,Merchant,Amount,ID\n\
+         {future_s},Closed Future Tx Card,Pending Co,-5.00,fut-1\n\
+         2024-08-12,Closed Combined Extra,Late Fee,-1.00,comb-1\n\
+         2025-03-01,Open Old Card,Recent,-2.00,open-1"
+    );
+    let input = json!({
+        "files": [csv(&bal_csv), csv(&tx_csv)],
+        "mappings": {
+            "Closed Combined Primary": {"target": "new"},
+            "Closed Combined Extra": {"target": "source:Closed Combined Primary"}
+        }
+    });
+    let plan = preview(&app, &input).await;
+    let find = |name: &str| {
+        plan["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap_or_else(|| panic!("missing account {name}"))
+            .clone()
+    };
+
+    assert_eq!(find("Closed Zero Card")["metadata"]["suggested_closed_on"], "2024-06-01");
+    assert_eq!(find("Closed Nonzero Card")["metadata"]["suggested_closed_on"], "2024-06-11");
+    assert!(find("Closed Today Nonzero")["metadata"].get("suggested_closed_on").is_none());
+    assert!(find("Closed Future Tx Card")["metadata"].get("suggested_closed_on").is_none());
+    assert_eq!(find("Closed Combined Primary")["metadata"]["suggested_closed_on"], "2024-08-13");
+    assert!(find("Open Old Card")["metadata"].get("suggested_closed_on").is_none());
+    assert!(find("Conflict Status Card")["metadata"].get("suggested_closed_on").is_none());
+    assert_eq!(find("Closed Early Valid")["metadata"]["suggested_closed_on"], "2024-07-01");
+}
+
+#[tokio::test]
+async fn astra_m2_m6_street_addresses_are_stripped_and_capability_flags_exposed() {
+    use axum::{routing::post, Json};
+    use hearth_core::config::{DecisionEndpointConfig, DecisionRouterMode};
+    use std::sync::{Arc, Mutex};
+
+    let (state, app) = fixture();
+    let wire = Arc::new(Mutex::new(Vec::new()));
+    let requests = wire.clone();
+    let service = Router::new().route(
+        "/decide",
+        post(move |Json(body): Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                requests.lock().unwrap().push(body);
+                Json(json!({"label": "real_estate", "confidence": 0.96}))
+            }
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/decide", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(socket, service).await.unwrap();
+    });
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.privacy.local_only_mode = true;
+        cfg.ai.decision.mode = DecisionRouterMode::JevCompatible;
+        cfg.ai.decision.primary = Some(DecisionEndpointConfig {
+            provider_id: "local".into(),
+            kind: DecisionRouterMode::JevCompatible,
+            endpoint,
+            model: "fixture".into(),
+            secret_key_name: None,
+        });
+    }
+    let options = call(&app, "import/monarch", None, StatusCode::OK).await;
+    assert_eq!(options["session_tags"], true, "{options}");
+    let disclosure = options["decision_review"].clone();
+    assert_eq!(disclosure["structural_clues"], true, "{disclosure}");
+
+    call(
+        &app,
+        "import/monarch/decisions",
+        Some(json!({
+            "consent": disclosure["revision"],
+            "questions": [
+                {
+                    "kind": "account",
+                    "name": "123 Maple Street",
+                    "institution": "",
+                    "declared_type": "",
+                    "subtype": "",
+                    "balance": "positive",
+                    "has_transactions": false,
+                    "has_balances": true,
+                    "starts_with_year": false,
+                    "starts_with_number": false
+                },
+                {
+                    "kind": "account",
+                    "name": "307 Ringtail Stream",
+                    "institution": "",
+                    "declared_type": "",
+                    "subtype": "",
+                    "balance": "positive",
+                    "has_transactions": false,
+                    "has_balances": true,
+                    "starts_with_year": false,
+                    "starts_with_number": true
+                },
+                {
+                    "kind": "closure",
+                    "name": "123 Maple Street",
+                    "closed_label": true,
+                    "ended_early": false,
+                    "zero": true
+                }
+            ]
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    server.abort();
+
+    let bodies = wire.lock().unwrap();
+    // Both address-like account questions redact to the exact same payload and deduplicate to 1 request (+ 1 closure request).
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    for body in bodies.iter() {
+        let prompt_lc = body["prompt"].as_str().unwrap().to_lowercase();
+        let ctx_lc = body["context"].to_string().to_lowercase();
+        for forbidden in ["maple", "ringtail", "123", "307"] {
+            assert!(!prompt_lc.contains(forbidden), "leaked {forbidden} in prompt: {prompt_lc}");
+            assert!(!ctx_lc.contains(forbidden), "leaked {forbidden} in ctx: {ctx_lc}");
+        }
+        assert_eq!(body["context"]["product"], "", "{body}");
+        assert_eq!(body["context"]["starts_with_street_number"], true, "{body}");
+        assert_eq!(body["context"]["has_street_suffix"], true, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn astra_m3_bulk_ready_catches_4th_ranked_conflict_ambiguous_metadata_and_link_first() {
+    let (state, app) = fixture();
+    // Create 3 matching checking accounts so a 4th conflicting credit card falls outside top-3 candidates.
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute_batch(
+            "UPDATE accounts SET name='Checking A', mask='1111', account_type='checking' WHERE id='acct-checking';
+             INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, mask, created_at, updated_at)
+             VALUES
+               ('acct-chk-2', 'user-alex', 'shared', 'Checking B', 'Chase', 'checking', 'USD', 0, '1111', '2025-01-01', '2025-01-01'),
+               ('acct-chk-3', 'user-alex', 'shared', 'Checking C', 'Chase', 'checking', 'USD', 0, '1111', '2025-01-01', '2025-01-01'),
+               ('acct-card-4', 'user-alex', 'shared', 'Everyday Card', 'Chase', 'credit', 'USD', 0, '9999', '2025-01-01', '2025-01-01');
+             INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, created_at, updated_at)
+             VALUES ('acct-manual-prev', 'user-alex', 'shared', 'Old Manual', 'Monarch Import', 'checking', 'USD', 0, 1, '2025-01-01', '2025-01-01');
+             INSERT INTO monarch_manual_accounts (account_id) VALUES ('acct-manual-prev');
+             INSERT INTO monarch_account_links (user_id, source_name, account_id, invert_balances)
+             VALUES ('user-alex', 'link first card', 'acct-manual-prev', 0);"
+        )
+        .unwrap();
+
+    let input = json!({
+        "files": [csv(
+            "Date,Account,Balance,Account Type,Account Status,Closed On\n\
+             2025-01-01,Chase 1111,100,Checking,,\n\
+             2025-01-01,Ambiguous Unmapped,100,,,\n\
+             2025-01-01,Checking A,100,Checking,,\n\
+             2025-01-01,Conflict Meta,100,Checking,Open,2024-01-01\n\
+             2025-01-01,Link First Card,100,Checking,,\n\
+             2025-01-01,Clean New Checking,100,Checking,,"
+        )],
+        "mappings": {
+            "Chase 1111": {"target": "acct-card-4"},
+            "Link First Card": {"target": "acct-chk-2"}
+        }
+    });
+    let plan = preview(&app, &input).await;
+    let find = |name: &str| {
+        plan["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap_or_else(|| panic!("missing account {name}"))
+            .clone()
+    };
+
+    // 4th-ranked conflicting destination must NOT be bulk_ready.
+    let fourth = find("Chase 1111");
+    assert_eq!(fourth["target"], "acct-card-4", "{fourth}");
+    assert_eq!(fourth["bulk_ready"], false, "{fourth}");
+
+    // Conflicting metadata status must NOT be bulk_ready.
+    assert_eq!(find("Conflict Meta")["metadata"]["status"], "conflict");
+    assert_eq!(find("Conflict Meta")["bulk_ready"], false);
+
+    // link_first (remembered manual account != selected connected account) must NOT be bulk_ready.
+    assert_eq!(find("Link First Card")["bulk_ready"], false);
+
+    // Clean new account MUST be bulk_ready.
+    assert_eq!(find("Clean New Checking")["bulk_ready"], true);
+
+    // Ambiguous unmapped account must NOT be bulk_ready.
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, created_at, updated_at)
+             VALUES ('acct-amb-2', 'user-alex', 'shared', 'Checking A', 'Other Bank', 'checking', 'USD', 0, '2025-01-01', '2025-01-01')",
+            [],
+        )
+        .unwrap();
+    let amb_input = json!({
+        "files": [csv("Date,Account,Balance\n2025-01-01,Checking A,100")]
+    });
+    let amb_plan = preview(&app, &amb_input).await;
+    assert_eq!(amb_plan["accounts"][0]["reason"], "ambiguous");
+    assert!(amb_plan["accounts"][0]["target"].is_null());
+    assert_eq!(amb_plan["accounts"][0]["bulk_ready"], false);
+}
+
+#[tokio::test]
+async fn astra_m5_exact_tag_filtering_wildcards_quotes_and_session_tag_id() {
+    let (state, app) = fixture();
+    // Seed tags batch-1, batch-10, 100%_done, 100Xdone, and a quoted tag name.
+    let input = json!({
+        "files": [csv("Date,Account,Merchant,Amount,ID\n2025-03-10,Spending,BatchOne Coffee,-5.00,b1")],
+        "mappings": {"Spending": {"target": "acct-checking"}},
+        "session_tag": "batch-1"
+    });
+    let p = preview(&app, &input).await;
+    let receipt = commit(&app, &input, &p, StatusCode::OK).await;
+    assert_eq!(receipt["session_tag"], "batch-1", "{receipt}");
+    let session_tag_id = receipt["session_tag_id"].as_str().expect("session_tag_id").to_string();
+
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute_batch(
+            "INSERT INTO tags (id, name) VALUES
+               ('t-b10', 'batch-10'),
+               ('t-pct', '100%_done'),
+               ('t-x', '100Xdone'),
+               ('t-quote', 'alpha \"quoted\" tag');
+             INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, raw_name, merchant_name, created_at, updated_at)
+             VALUES
+               ('tx-b10', 'acct-checking', 'fp-b10', '2025-03-11', -100, 'Ten', 'Ten', '2025-03-11', '2025-03-11'),
+               ('tx-pct', 'acct-checking', 'fp-pct', '2025-03-12', -200, 'Pct', 'Pct', '2025-03-12', '2025-03-12'),
+               ('tx-x', 'acct-checking', 'fp-x', '2025-03-13', -300, 'Cross', 'Cross', '2025-03-13', '2025-03-13'),
+               ('tx-quote', 'acct-checking', 'fp-q', '2025-03-14', -400, 'Quote', 'Quote', '2025-03-14', '2025-03-14');
+             INSERT INTO transaction_tags (transaction_id, tag_id) VALUES
+               ('tx-b10', 't-b10'),
+               ('tx-pct', 't-pct'),
+               ('tx-x', 't-x'),
+               ('tx-quote', 't-quote');",
+        )
+        .unwrap();
+
+    let count_tx = |uri: &str| {
+        let app = app.clone();
+        let uri = uri.to_string();
+        async move {
+            let res = call(&app, &uri, None, StatusCode::OK).await;
+            res.as_array().expect("tx array").clone()
+        }
+    };
+
+    // batch-1 must NOT match batch-10.
+    let b1 = count_tx("transactions?q=tag:batch-1").await;
+    assert_eq!(b1.len(), 1, "{b1:?}");
+    assert_eq!(b1[0]["merchant_name"], "BatchOne Coffee");
+
+    // % and _ must match literally, NOT as SQL wildcards.
+    let pct = count_tx("transactions?q=tag%3A100%25_done").await;
+    assert_eq!(pct.len(), 1, "{pct:?}");
+    assert_eq!(pct[0]["id"], "tx-pct");
+
+    // Quoted tag containing escaped \" must match.
+    let quoted = count_tx("transactions?q=tag%3A%22alpha+%5C%22quoted%5C%22+tag%22").await;
+    assert_eq!(quoted.len(), 1, "{quoted:?}");
+    assert_eq!(quoted[0]["id"], "tx-quote");
+
+    // Exact tag_id via q token and via query parameter.
+    let by_q = count_tx(&format!("transactions?q=tag_id:{session_tag_id}")).await;
+    assert_eq!(by_q.len(), 1, "{by_q:?}");
+    assert_eq!(by_q[0]["merchant_name"], "BatchOne Coffee");
+
+    let by_param = count_tx(&format!("transactions?tag_id={session_tag_id}")).await;
+    assert_eq!(by_param.len(), 1, "{by_param:?}");
+    assert_eq!(by_param[0]["merchant_name"], "BatchOne Coffee");
+}
+
+#[tokio::test]
+async fn astra_m7_decision_failures_header_distinguishes_abstentions_from_errors() {
+    use axum::{response::IntoResponse, routing::post, Json};
+    use hearth_core::config::{DecisionEndpointConfig, DecisionRouterMode};
+    use std::sync::{Arc, Mutex};
+
+    let (state, app) = fixture();
+    let mode = Arc::new(Mutex::new("unsure"));
+    let mode_srv = mode.clone();
+    let service = Router::new().route(
+        "/decide",
+        post(move |Json(_body): Json<Value>| {
+            let mode_srv = mode_srv.clone();
+            async move {
+                if *mode_srv.lock().unwrap() == "error" {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response()
+                } else {
+                    Json(json!({"label": "unsure", "confidence": 0.4})).into_response()
+                }
+            }
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/decide", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(socket, service).await.unwrap();
+    });
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.privacy.local_only_mode = true;
+        cfg.ai.decision.mode = DecisionRouterMode::JevCompatible;
+        cfg.ai.decision.primary = Some(DecisionEndpointConfig {
+            provider_id: "local".into(),
+            kind: DecisionRouterMode::JevCompatible,
+            endpoint,
+            model: "fixture".into(),
+            secret_key_name: None,
+        });
+    }
+    let disclosure =
+        call(&app, "import/monarch", None, StatusCode::OK).await["decision_review"].clone();
+    let payload = json!({
+        "consent": disclosure["revision"],
+        "questions": [{"kind":"pair","monarch":"Alpha","hearth":"Beta","days_apart":1}]
+    });
+
+    // Abstention -> 200 OK with x-decision-failures: 0.
+    let resp_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/import/monarch/decisions")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+    assert_eq!(
+        resp_ok
+            .headers()
+            .get("x-decision-failures")
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+
+    // Provider HTTP 500 -> 200 OK with x-decision-failures: 1.
+    *mode.lock().unwrap() = "error";
+    let resp_err = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/import/monarch/decisions")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_err.status(), StatusCode::OK);
+    assert_eq!(
+        resp_err
+            .headers()
+            .get("x-decision-failures")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    server.abort();
+}

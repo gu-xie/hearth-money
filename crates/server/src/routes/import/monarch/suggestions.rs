@@ -12,8 +12,71 @@ pub(super) struct Evidence {
 
 type History = HashMap<String, HashMap<String, Evidence>>;
 
-fn eligible(a: &Account) -> bool {
+pub(super) fn eligible(a: &Account) -> bool {
     !a.is_hidden && a.currency.eq_ignore_ascii_case("USD")
+}
+
+struct AccountHints<'a> {
+    kind: Option<AccountType>,
+    asset: Option<AssetKind>,
+    issuer: Option<BTreeSet<String>>,
+    mask: Option<&'a str>,
+}
+
+fn account_hints<'a>(
+    label: &'a str,
+    details: Option<&'a BTreeSet<AccountDetails>>,
+) -> AccountHints<'a> {
+    let items = || details.into_iter().flatten();
+    let kind_text = single(items().filter_map(|d| d.subtype.as_deref()))
+        .filter(|s| monarch_type_hint(s).is_some())
+        .or_else(|| single(items().filter_map(|d| d.kind.as_deref())))
+        .filter(|s| monarch_type_hint(s).is_some())
+        .unwrap_or(label);
+    let asset = monarch_asset_kind(kind_text);
+    let kind = monarch_type_hint(kind_text);
+    let institution = single(items().filter_map(|d| d.institution.as_deref()));
+    let issuer = institution.map(words);
+    let mask = single(items().filter_map(|d| d.mask.as_deref())).or_else(|| {
+        if asset.is_some() {
+            return None;
+        }
+        label
+            .split(|c: char| !c.is_ascii_digit())
+            .rfind(|s| s.len() == 4)
+    });
+    AccountHints {
+        kind,
+        asset,
+        issuer,
+        mask,
+    }
+}
+
+fn has_conflict(hints: &AccountHints<'_>, acct: &Account) -> bool {
+    let bank = words(&acct.institution_name);
+    hints.kind.is_some_and(|k| k != acct.account_type)
+        || hints
+            .issuer
+            .as_ref()
+            .is_some_and(|i| !i.is_empty() && !bank.is_empty() && bank.is_disjoint(i))
+        || hints
+            .asset
+            .zip(AssetKind::from_subtype(acct.account_subtype.as_deref()))
+            .is_some_and(|(a, b)| a != b)
+        || hints
+            .mask
+            .zip(acct.mask.as_deref())
+            .is_some_and(|(a, b)| a != b)
+}
+
+pub(super) fn destination_conflict(
+    label: &str,
+    details: Option<&BTreeSet<AccountDetails>>,
+    acct: &Account,
+) -> bool {
+    let hints = account_hints(label, details);
+    has_conflict(&hints, acct)
 }
 
 pub(super) fn history(conn: &Connection, ledger: &Ledger, sources: &Sources) -> ApiResult<History> {
@@ -230,14 +293,11 @@ pub(super) fn suggest(
     details: Option<&BTreeSet<AccountDetails>>,
 ) -> Suggestion {
     let items = || details.into_iter().flatten();
-    let kind_text = single(items().filter_map(|d| d.subtype.as_deref()))
-        .filter(|s| monarch_type_hint(s).is_some())
-        .or_else(|| single(items().filter_map(|d| d.kind.as_deref())))
-        .filter(|s| monarch_type_hint(s).is_some())
-        .unwrap_or(label);
-    let asset = monarch_asset_kind(kind_text);
-    let kind = monarch_type_hint(kind_text);
-    let institution = single(items().filter_map(|d| d.institution.as_deref()));
+    let hints = account_hints(label, details);
+    let asset = hints.asset;
+    let kind = hints.kind;
+    let issuer = &hints.issuer;
+    let mask = hints.mask;
     let tokens = words(label);
     // A closed card can share the product name with its replacement. Require
     // identity or historical evidence before suggesting a destination.
@@ -245,15 +305,6 @@ pub(super) fn suggest(
         .iter()
         .any(|s| tokens.contains(*s))
         || items().any(|d| d.closed == Some(true) || d.closed_on.is_some());
-    let issuer = institution.map(words);
-    let mask = single(items().filter_map(|d| d.mask.as_deref())).or_else(|| {
-        if asset.is_some() {
-            return None;
-        }
-        label
-            .split(|c: char| !c.is_ascii_digit())
-            .rfind(|s| s.len() == 4)
-    });
     let mut candidates = vec![];
     let mut exact_names = 0;
     for acct in &ledger.options.accounts {
@@ -287,14 +338,7 @@ pub(super) fn suggest(
                 || tokens.is_subset(&name)
                 || name.intersection(&tokens).count() >= 2);
         let same_type = kind == Some(acct.account_type);
-        let conflict = kind.is_some_and(|k| k != acct.account_type)
-            || issuer
-                .as_ref()
-                .is_some_and(|i| !i.is_empty() && !bank.is_empty() && bank.is_disjoint(i))
-            || asset
-                .zip(AssetKind::from_subtype(acct.account_subtype.as_deref()))
-                .is_some_and(|(a, b)| a != b)
-            || mask.zip(acct.mask.as_deref()).is_some_and(|(a, b)| a != b);
+        let conflict = has_conflict(&hints, acct);
         if !saved
             && !exact
             && !linked

@@ -6,6 +6,7 @@ export interface MonarchOptions {
   manual_ids: string[];
   link_suggestions?: boolean;
   saved_imports?: boolean;
+  session_tags?: boolean;
   decision_review?: DecisionReview;
 }
 
@@ -58,6 +59,7 @@ export interface MonarchAccount {
   suggested_id: string | null;
   // Optional while a hosted client may still be talking to an older Vault.
   candidates?: AccountCandidate[];
+  bulk_ready?: boolean;
   source_mask?: string | null;
   metadata?: {
     institution: string | null;
@@ -65,6 +67,7 @@ export interface MonarchAccount {
     subtype: string | null;
     status: "open" | "closed" | "conflict" | "unknown";
     closed_on: string | null;
+    suggested_closed_on?: string | null;
     closed_label: boolean;
     ended_early: boolean;
   };
@@ -152,6 +155,7 @@ export interface MonarchReceipt {
   summary: MonarchSummary;
   created_categories: string[];
   session_tag?: string | null;
+  session_tag_id?: string | null;
 }
 
 export interface MonarchPreview extends MonarchReceipt {
@@ -214,6 +218,7 @@ export interface DecisionReview {
   mode?: "single" | "fallback" | "compare" | "demo";
   minimum: number;
   demo: boolean;
+  structural_clues?: boolean;
 }
 export type ReviewQuestion =
   | {

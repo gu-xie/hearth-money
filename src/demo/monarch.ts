@@ -39,6 +39,7 @@ export function demoOptions(state: Ledger): MonarchOptions {
   return {
     accounts,
     link_suggestions: true,
+    session_tags: true,
     categories: state.categories,
     manual_ids: accounts.filter((a) => a.is_manual && !assetKindOf(a) && state.migration.manual.has(a.id) && a.owner_user_id === state.currentUserId).map((a) => a.id),
   };
@@ -255,6 +256,9 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
   const categoryName = (t: Transaction) => categories.find((c) => c.id === t.category_id)?.name;
   const byId = (acct: string) => accounts.find((a) => a.id === acct && visible.has(a.id) && a.currency === "USD");
   const entries = readFiles(input, plan);
+  let sessionTagId: string | null = null;
+  const maxEntryDate = entries.reduce((max, e) => e.date > max ? e.date : max, "");
+  const todayIso = new Date().toISOString().slice(0, 10);
   const attach = input.attach;
   if (attach) {
     const from = byId(attach.manual_id), to = byId(attach.bank_id);
@@ -317,15 +321,50 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
     if (saved && !attach && saved.id !== target && target !== "skip" && links.manual.has(saved.id)) {
       plan.blockers.push("Link the existing history for " + name + " before choosing a new account.");
     }
+    const institution = group.find((e) => e.institution)?.institution || null;
+    const declaredKind = group.find((e) => e.kind)?.kind || null;
+    const closedLabel = /\b(closed|canceled|cancelled|retired)\b/i.test(name);
+    const endedEarly = balances.length > 0 && Boolean(maxEntryDate) &&
+      (Date.parse(maxEntryDate) - Date.parse(balances[0].date)) >= 90 * 86400000;
+    const latestBal = balances.length ? balances[0].cents * sign : null;
+    const metaStatus: "open" | "closed" | "conflict" | "unknown" = closedLabel ? "closed" : "unknown";
+    const skipBalances = choice?.skip_balances ?? false;
+    let suggestedClosedOn: string | null = null;
+    if (
+      balances.length > 0 &&
+      !skipBalances &&
+      (closedLabel || (endedEarly && latestBal === 0))
+    ) {
+      const lastDate = dates.at(-1)!;
+      if (latestBal !== 0 && lastDate < todayIso) {
+        const parsed = Date.parse(lastDate + "T00:00:00Z");
+        if (Number.isFinite(parsed)) {
+          const nextDay = new Date(parsed + 86400000).toISOString().slice(0, 10);
+          suggestedClosedOn = nextDay > todayIso ? todayIso : nextDay;
+        }
+      } else {
+        suggestedClosedOn = lastDate <= todayIso ? lastDate : todayIso;
+      }
+    }
     const info: MonarchAccount = {
-      name, reason, target, source_mask: sourceMask ?? null, remembered_id: saved?.id ?? null, skip_balances: choice?.skip_balances ?? false, suggested_id, candidates, account_type: choice?.account_type ?? type,
+      name, reason, target, source_mask: sourceMask ?? null, remembered_id: saved?.id ?? null, skip_balances: skipBalances, suggested_id, candidates, account_type: choice?.account_type ?? type,
       asset_kind: choice?.account_type ? choice.asset_kind ?? null : asset,
+      metadata: {
+        institution,
+        kind: declaredKind,
+        subtype: null,
+        status: metaStatus,
+        closed_on: null,
+        suggested_closed_on: suggestedClosedOn,
+        closed_label: closedLabel,
+        ended_early: endedEarly,
+      },
       same_source_as: firstName && firstName !== name ? firstName : null, issues: plan.blockers.slice(blockerStart),
       visibility: choice?.visibility ?? "shared", before: choice?.before ?? null, invert_balances: sign < 0,
-      closed_on: target === "new" && !choice?.skip_balances ? choice?.closed_on ?? null : null,
+      closed_on: target === "new" && !skipBalances ? choice?.closed_on ?? null : null,
       transactions: group.length - balances.length, balances: balances.length, from: dates[0], to: dates.at(-1)!,
       bank_from: null, new_rows: 0, matched_rows: 0, excluded_rows: 0, balance_new: 0, balance_kept: 0,
-      latest_balance: balances.length ? balances[0].cents * sign : null, current_after: null,
+      latest_balance: latestBal, current_after: null,
     };
     plan.accounts.push(info);
     let account = target ? byId(target) : undefined;
@@ -457,6 +496,24 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
     account.current_balance_cents = 0;
   }
   for (const { info, account } of targets.values()) info.current_after = account?.current_balance_cents ?? null;
+  for (const info of plan.accounts) {
+    const selectedCandidate = (info.candidates ?? []).find((c) => c.id === info.target);
+    const prior = info.remembered_id ? byId(info.remembered_id) : undefined;
+    const targetAcct = info.target ? byId(info.target) : undefined;
+    const linkFirst = Boolean(prior && options.manual_ids.includes(prior.id) && targetAcct && targetAcct.id !== prior.id);
+    const targetValid = info.target === "new" || info.target === "skip" ||
+      (!!info.target && info.target.startsWith("source:") && plan.accounts.some((o) => o.name === info.target!.slice(7) && o.target === "new")) ||
+      Boolean(targetAcct);
+    info.bulk_ready = Boolean(
+      info.target &&
+      targetValid &&
+      !(info.issues?.length) &&
+      info.metadata?.status !== "conflict" &&
+      !selectedCandidate?.signals.includes("conflict") &&
+      !linkFirst &&
+      !(info.reason === "ambiguous" && !Object.hasOwn(input.mappings, info.name)),
+    );
+  }
 
   const claimed = new Set<string>();
   const occurrences = new Map<string, number>();
@@ -621,6 +678,7 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
     if (sessionTag && !tx.is_hidden) {
       let tag = tags.find((tag) => key(tag.name) === key(sessionTag));
       if (!tag) { tag = { id: id(), name: sessionTag, color: "#6cc0f5" }; tags.push(tag); plan.created_tags.push(sessionTag); }
+      sessionTagId = tag.id;
       if (!tx.tag_ids.includes(tag.id)) { tx.tag_ids.push(tag.id); summary.tags_added++; }
       if (account.visibility === "private" && plan.created_tags.includes(tag.name)) sharedNames = true;
     }
@@ -667,6 +725,7 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
     transactions.set(tx.id, tx);
   }
   plan.created_tags.sort();
+  if (sessionTagId) plan.session_tag_id = sessionTagId;
   if (sharedNames) {
     plan.warnings.unshift("New category and tag names are visible to your household, even for private accounts. To keep names private, map categories to existing ones or leave them for review, and turn off Monarch tags.");
   }

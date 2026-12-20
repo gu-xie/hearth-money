@@ -11,6 +11,15 @@ import { clearDataCache } from "../../state/dataCache";
 import { readMonarchFiles, validateBatch } from "./files";
 
 export type Step = MonarchStep | "done";
+export interface LatestWizardState {
+  input: MonarchInput;
+  reviewed: ReadonlyMap<string, string>;
+  preview: MonarchPreview | null;
+}
+export type EditInput =
+  | Partial<MonarchInput>
+  | ((current: MonarchInput, latest: LatestWizardState) => Partial<MonarchInput> | null);
+type ResumeSnapshot = { input: MonarchInput; example: boolean };
 type CategoryChoices = Pick<MonarchInput, "category_mode" | "category_mappings" | "skip_tags">;
 export interface LeaveGuardHandle {
   needsGuard: boolean;
@@ -56,7 +65,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
   const [step, setStep] = useState<Step>("files");
   const [input, setInput] = useState<MonarchInput>(blank);
   const [preview, setPreview] = useState<MonarchPreview | null>(null);
-  const [resume, setResume] = useState<MonarchInput | null>(null);
+  const [resume, setResume] = useState<ResumeSnapshot | null>(null);
   const [receipt, setReceipt] = useState<MonarchReceipt | null>(null);
   const [previousChoices, setPreviousChoices] = useState<CategoryChoices | null>(null);
   const [options, setOptions] = useState<MonarchOptions>({ accounts: [], categories: [], manual_ids: [] });
@@ -75,18 +84,45 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
   const [queue, setQueue] = useState<ReviewQueue | null>(null);
   const [notice, setNotice] = useState("");
   const [reopenedCopy, setReopenedCopy] = useState(false);
+  const [draftOptOut, setDraftOptOut] = useState(false);
   const [reviewed, setReviewed] = useState(new Map<string, string>());
+  const inputRef = useRef<MonarchInput>(input);
+  const reviewedRef = useRef<Map<string, string>>(reviewed);
+  const previewRef = useRef<MonarchPreview | null>(preview);
+  const exampleRef = useRef<boolean>(example);
+  const setInputSync = useCallback((next: MonarchInput) => {
+    inputRef.current = next;
+    setInput(next);
+  }, []);
+  const setReviewedSync = useCallback((updater: Map<string, string> | ((prev: Map<string, string>) => Map<string, string>)) => {
+    const next = typeof updater === "function" ? updater(reviewedRef.current) : updater;
+    reviewedRef.current = next;
+    setReviewed(next);
+  }, []);
+  const setPreviewSync = useCallback((next: MonarchPreview | null) => {
+    previewRef.current = next;
+    setPreview(next);
+  }, []);
+  const setExampleSync = useCallback((next: boolean) => {
+    exampleRef.current = next;
+    setExample(next);
+  }, []);
+  const getLatestState = useCallback((): LatestWizardState => ({
+    input: inputRef.current,
+    reviewed: reviewedRef.current,
+    preview: previewRef.current,
+  }), []);
   const isReviewed = (a: MonarchAccount) => !!a.target && !a.issues?.length && reviewed.get(a.name) === reviewKey(a);
   const accountsReviewed = example || !!input.attach || !!preview?.accounts.every(isReviewed);
   const confirmAccount = (a: MonarchAccount) => {
-    if (!stale && !checking && a.target) setReviewed((previous) => new Map(previous).set(a.name, reviewKey(a)));
+    if (!stale && !checking && a.target) setReviewedSync((previous) => new Map(previous).set(a.name, reviewKey(a)));
   };
   const confirmAccounts = (accounts: MonarchAccount[]) => {
     if (stale || checking || !accounts.length) return;
-    setReviewed((previous) => {
+    setReviewedSync((previous) => {
       const next = new Map(previous);
       for (const a of accounts) {
-        if (a.target && !a.issues?.length) next.set(a.name, reviewKey(a));
+        if (a.bulk_ready === true && a.target && !a.issues?.length) next.set(a.name, reviewKey(a));
       }
       return next;
     });
@@ -112,7 +148,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     } : {}),
   }), [step, reviewed, input.mappings, preview, currentAccount, queue]);
   const draft = useImportDraft(input, progress,
-    Boolean(options.saved_imports && !example && isWritable && input.files.length && !input.attach && step !== "done"),
+    Boolean(options.saved_imports && !example && !draftOptOut && isWritable && input.files.length && !input.attach && step !== "done"),
     !checking && !stale && !saving && !!preview,
     !reopenedCopy);
 
@@ -159,7 +195,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     const controller = new AbortController();
     active.current = controller;
     setChecking(true);
-    setInput(next);
+    setInputSync(next);
     setError("");
     setStale(true);
     setAcknowledged(false);
@@ -184,7 +220,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
           if (pruned) {
             working = { ...working, resolutions };
             if (!source) validateBatch(working);
-            setInput(working);
+            setInputSync(working);
             data = await api.previewMonarch(working, controller.signal, source);
             if (controller.signal.aborted) return;
           }
@@ -195,11 +231,11 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
           for (const [name, decision] of Object.entries(proposed.mappings)) {
             if (!Object.hasOwn(working.mappings, name)) automatic.current.add(decision);
           }
-          setInput(proposed);
+          setInputSync(proposed);
           data = await api.previewMonarch(proposed, controller.signal, source);
         }
         if (controller.signal.aborted) return;
-        setPreview(data);
+        setPreviewSync(data);
         setStale(false);
         if (previousRevision && previousRevision !== data.revision) {
           setNotice("Your vault or the proposed matches changed since the last save. Check the refreshed preview before importing.");
@@ -234,9 +270,10 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
       const next = { ...base, files: [...base.files, ...added] };
       setCurrentAccount(null);
       setQueue(null);
-      setReviewed(new Map());
-      setExample(false);
-      setPreview(null);
+      setDraftOptOut(false);
+      setReviewedSync(new Map());
+      setExampleSync(false);
+      setPreviewSync(null);
       setStep("files");
       check(next, "accounts");
     } catch (err) {
@@ -263,19 +300,20 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     setChecking(false);
     draft.reset();
     setReopenedCopy(false);
+    setDraftOptOut(false);
     setNotice("");
     setCurrentAccount(null);
     setQueue(null);
-    setInput(blank());
-    setReviewed(new Map());
+    setInputSync(blank());
+    setReviewedSync(new Map());
     setResume(null);
     setError("");
     setReceipt(null);
     setLinked(false);
-    setPreview(null);
+    setPreviewSync(null);
     setAcknowledged(false);
     setStale(false);
-    setExample(false);
+    setExampleSync(false);
     setStep("files");
   };
 
@@ -349,7 +387,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     // Establish semantic baseline on restore when nothing was orphaned so
     // reopening an unchanged draft triggers zero writes and zero 409 conflicts.
     draft.reset(saved.draft, restored.files, orphaned ? undefined : { input: restored, progress: restoredProgress });
-    setReviewed(confirmations);
+    setReviewedSync(confirmations);
     if (changed) setNotice(changed);
     for (const name of cursor.automatic ?? []) {
       if (Object.hasOwn(restored.mappings, name)) automatic.current.add(restored.mappings[name]);
@@ -361,14 +399,14 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
 
   const changeFiles = (files: MonarchFile[]) => {
     if (!files.length) return reset();
-    setReviewed(new Map());
+    setReviewedSync(new Map());
     setCurrentAccount(null);
     setQueue(null);
-    setPreview(null);
-    if (input.omitted_rows.length || Object.keys(input.resolutions).length) {
+    setPreviewSync(null);
+    if (inputRef.current.omitted_rows.length || Object.keys(inputRef.current.resolutions).length) {
       setNotice("The source rows changed. Review transaction choices again.");
     }
-    check({ ...input, files, resolutions: {}, omitted_rows: [] }, "files");
+    check({ ...inputRef.current, files, resolutions: {}, omitted_rows: [] }, "files");
   };
 
   const s = preview?.summary;
@@ -408,9 +446,9 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
       setLinked(Boolean(input.attach));
       setReceipt(result);
       setStep("done");
-      setInput(blank());
+      setInputSync(blank());
       // Drop transaction details when the user has finished the review.
-      setPreview({ ...preview, rows: [], files: [], balance_conflicts: [], warnings: [] });
+      setPreviewSync({ ...preview, rows: [], files: [], balance_conflicts: [], warnings: [] });
       clearDataCache();
       triggerRefresh();
       void refreshOptions();
@@ -427,40 +465,57 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
 
   return {
     step, setStep, input, preview, receipt, linked, checking, saving, example, previewOnly, error, optionsError,
-    isReviewed, confirmAccount, confirmAccounts, accountsReviewed, draft, openDraft, queue, setQueue, currentAccount, setCurrentAccount, notice, setNotice,
+    isReviewed, confirmAccount, confirmAccounts, accountsReviewed, draft, draftOptOut,
+    continueWithoutDraft: () => {
+      if (draft.stamp) return;
+      setDraftOptOut(true);
+    },
+    getLatestState,
+    openDraft, queue, setQueue, currentAccount, setCurrentAccount, notice, setNotice,
     options, connections, sync, localOnly, stale, ready, noChanges, isWritable, previousChoices,
     resume, resumeFiles: () => {
       if (!resume) return reset();
+      const target = resume;
       setReceipt(null);
       setLinked(false);
+      setExampleSync(target.example);
       setResume(null);
       setStep("files");
-      setPreview(null);
-      check(resume, "accounts");
+      setPreviewSync(null);
+      check(target.input, "accounts");
     },
     acknowledged, setAcknowledged, changeFiles, reset, commit, check, refreshOptions,
-    upload: (files: File[]) => addFiles(files, example || input.attach ? blank() : input),
+    upload: (files: File[]) => addFiles(files, exampleRef.current || inputRef.current.attach ? blank() : inputRef.current),
     paste: (content: string) => {
-      const base = example ? blank() : input;
-      setReviewed(new Map());
-      setExample(false);
-      setPreview(null);
+      const base = exampleRef.current ? blank() : inputRef.current;
+      setReviewedSync(new Map());
+      setExampleSync(false);
+      setDraftOptOut(false);
+      setPreviewSync(null);
       setCurrentAccount(null);
       setQueue(null);
       check({ ...base, files: [...base.files, { name: "Pasted export.csv", content }] }, "accounts");
     },
     attach: (manual_id: string, bank_id: string) => {
-      setReviewed(new Map());
+      const wasExample = exampleRef.current;
+      setReviewedSync(new Map());
       setQueue(null);
-      setResume(input.files.length ? input : null);
-      setExample(false);
-      setPreview(null);
+      setResume(inputRef.current.files.length ? { input: inputRef.current, example: wasExample } : null);
+      setExampleSync(wasExample);
+      setPreviewSync(null);
       setReceipt(null);
       setStep("files");
       check({ ...blank(), attach: { manual_id, bank_id }, category_mode: "monarch" }, "review");
     },
-    edit: (patch: Partial<MonarchInput>) => check({ ...input, ...patch }, undefined, true),
-    editRows: (patch: Pick<MonarchInput, "resolutions" | "omitted_rows">) => check({ ...input, ...patch }),
+    edit: (patchOrUpdater: EditInput) => {
+      const current = inputRef.current;
+      const patch = typeof patchOrUpdater === "function"
+        ? patchOrUpdater(current, getLatestState())
+        : patchOrUpdater;
+      if (!patch) return;
+      check({ ...current, ...patch }, undefined, true);
+    },
+    editRows: (patch: Pick<MonarchInput, "resolutions" | "omitted_rows">) => check({ ...inputRef.current, ...patch }),
   };
 }
 

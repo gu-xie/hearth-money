@@ -22,6 +22,17 @@ export interface AutoFillBadge {
   closedOn?: string;
 }
 
+export interface AutoFillFieldOwnership {
+  type?: { beforeType?: AccountType; beforeAsset?: MonarchAccount["asset_kind"] };
+  invert_balances?: { before: boolean | undefined };
+  closed_on?: { before: string | null | undefined };
+}
+
+export interface AutoFillAccountEntry {
+  badge: AutoFillBadge;
+  fields: AutoFillFieldOwnership;
+}
+
 export function autoFillBadgeText(badge: AutoFillBadge): string {
   return badge.confidence > 0
     ? "Auto-filled · Decision API " + Math.round(badge.confidence * 100) + "%"
@@ -37,10 +48,18 @@ export function accountBulkStatus(a: MonarchAccount, options: Pick<MonarchOption
   if (a.metadata?.status === "conflict") return { ready: false, reason: "Conflicting status or closing date" };
   const selectedCandidate = (a.candidates ?? []).find((c) => c.id === a.target);
   if (selectedCandidate?.signals.includes("conflict")) return { ready: false, reason: "Conflicting match signals" };
+  const isSpecialTarget = a.target === "new" || a.target === "skip" || a.target.startsWith("source:");
   const selected = options.accounts.find((item) => item.id === a.target);
+  if (!isSpecialTarget && !selected) return { ready: false, reason: "Destination not found" };
   const prior = options.accounts.find((item) => item.id === a.remembered_id);
   if (prior && options.manual_ids.includes(prior.id) && selected && selected.id !== prior.id) {
     return { ready: false, reason: "Link existing history first" };
+  }
+  if (a.bulk_ready === undefined) {
+    return { ready: false, reason: "Update Hearth Vault to enable bulk account confirmation." };
+  }
+  if (a.bulk_ready !== true) {
+    return { ready: false, reason: "Needs individual review" };
   }
   return { ready: true };
 }

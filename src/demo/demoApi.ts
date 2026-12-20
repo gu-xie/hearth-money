@@ -1380,8 +1380,11 @@ function tokenizeQuery(input: string): string[] {
   const tokens: string[] = [];
   let cur = "";
   let inQuotes = false;
-  for (const ch of input) {
-    if (ch === '"') {
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inQuotes && ch === "\\" && i + 1 < input.length && (input[i + 1] === '"' || input[i + 1] === "\\")) {
+      cur += input[++i];
+    } else if (ch === '"') {
       inQuotes = !inQuotes;
     } else if (/\s/.test(ch) && !inQuotes) {
       if (cur) {
@@ -1420,6 +1423,8 @@ function parseSearchQuery(txs: Transaction[], query: string): Transaction[] {
   const excludeAccounts: string[] = [];
   const tagFilters: string[] = [];
   const excludeTags: string[] = [];
+  const tagIdFilters: string[] = [];
+  const excludeTagIds: string[] = [];
   const textTerms: string[] = [];
 
   let minCents: number | null = null;
@@ -1479,6 +1484,12 @@ function parseSearchQuery(txs: Transaction[], query: string): Transaction[] {
     } else if (lower.startsWith("-account:")) {
       const needle = lower.slice("-account:".length).trim();
       if (needle) excludeAccounts.push(needle);
+    } else if (lower.startsWith("tag_id:")) {
+      const needle = tok.slice("tag_id:".length).trim();
+      if (needle) tagIdFilters.push(needle);
+    } else if (lower.startsWith("-tag_id:")) {
+      const needle = tok.slice("-tag_id:".length).trim();
+      if (needle) excludeTagIds.push(needle);
     } else if (lower.startsWith("tag:")) {
       const needle = lower.slice("tag:".length).trim();
       if (needle) tagFilters.push(needle);
@@ -1607,6 +1618,10 @@ function parseSearchQuery(txs: Transaction[], query: string): Transaction[] {
       return false;
     }
     if (excludeTags.some((needle) => matchesTag(tx, needle))) return false;
+    if (tagIdFilters.length > 0 && !tagIdFilters.some((id) => tx.tag_ids.includes(id))) {
+      return false;
+    }
+    if (excludeTagIds.some((id) => tx.tag_ids.includes(id))) return false;
 
     if (textTerms.length > 0) {
       const hay = `${tx.merchant_name} ${tx.raw_name} ${tx.notes}`.toLowerCase();
@@ -3244,8 +3259,13 @@ export const demoApi = {
   },
 
   async commitMonarch(input: MonarchInput, revision: string) {
-    const { summary, created_categories, session_tag } = demoMigration(state, input, matchesRule, revision);
-    return { summary, created_categories, ...(session_tag ? { session_tag } : {}) };
+    const { summary, created_categories, session_tag, session_tag_id } = demoMigration(state, input, matchesRule, revision);
+    return {
+      summary,
+      created_categories,
+      ...(session_tag ? { session_tag } : {}),
+      ...(session_tag_id ? { session_tag_id } : {}),
+    };
   },
 
   async previewImport(content: string, format: ImportPreviewResponse["format"] = "monarch_csv"): Promise<ImportPreviewResponse> {

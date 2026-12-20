@@ -25,6 +25,8 @@ pub(super) struct Metadata {
     subtype: Option<String>,
     status: &'static str,
     closed_on: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suggested_closed_on: Option<String>,
     closed_label: bool,
     ended_early: bool,
 }
@@ -78,6 +80,7 @@ fn metadata(
         kind: one(|d| d.kind.as_deref()),
         subtype: one(|d| d.subtype.as_deref()),
         closed_on: date.filter(|_| status == "closed"),
+        suggested_closed_on: None,
         status,
         closed_label,
         ended_early,
@@ -383,6 +386,13 @@ impl Plan {
             let visibility = mapping
                 .and_then(|m| m.visibility)
                 .unwrap_or(AccountVisibility::Shared);
+            let link_first = remembered.is_some_and(|alias| {
+                let previous = &alias.target;
+                ledger.options.manual_ids.contains(previous)
+                    && selected
+                        .as_deref()
+                        .is_some_and(|target| target != previous && target != "skip")
+            });
             let mut info = AccountPlan {
                 metadata: metadata(&group, sources.details.get(&label), &horizon),
                 name: group.name.clone(),
@@ -393,6 +403,8 @@ impl Plan {
                 candidates,
                 same_source_as,
                 issues: self.preview.blockers[blocker_start..].to_vec(),
+                bulk_ready: false,
+                bulk_blocked: link_first,
                 asset_kind,
                 remembered_id: remembered.map(|a| a.target.clone()),
                 account_type,
@@ -459,6 +471,18 @@ impl Plan {
                 }
             };
             if let Some(account) = account {
+                if selected
+                    .as_deref()
+                    .is_some_and(|t| t != "new" && t != "skip")
+                    && (!suggestions::eligible(&account)
+                        || suggestions::destination_conflict(
+                            &label,
+                            sources.details.get(&label),
+                            &account,
+                        ))
+                {
+                    info.bulk_blocked = true;
+                }
                 info.account_type = account.account_type;
                 info.asset_kind = if account.account_type == AccountType::Other
                     && account.is_manual
@@ -667,6 +691,64 @@ impl Plan {
                 last.clone_from(date);
             }
         }
+        let mut combined_latest: HashMap<String, (String, i64)> = HashMap::new();
+        for ((acct_id, date), (balance, _)) in &seen {
+            let entry = combined_latest
+                .entry(acct_id.clone())
+                .or_insert_with(|| (date.clone(), *balance));
+            if date > &entry.0 {
+                *entry = (date.clone(), *balance);
+            }
+        }
+        for info in &mut self.preview.accounts {
+            let Some((_, id)) = self.destinations.get(&key(&info.name)) else {
+                info.metadata.suggested_closed_on = None;
+                continue;
+            };
+            let eligible_for_suggestion = info.target.as_deref() == Some("new")
+                && info.balances > 0
+                && !info.skip_balances
+                && info.metadata.status != "open"
+                && info.metadata.status != "conflict";
+            if !eligible_for_suggestion {
+                info.metadata.suggested_closed_on = None;
+                continue;
+            }
+            let combined_last = last_activity
+                .get(id)
+                .map(String::as_str)
+                .unwrap_or(info.to.as_str());
+            let latest_balance = combined_latest.get(id).map(|(_, v)| *v);
+            let explicit_valid = info.metadata.closed_on.as_deref().filter(|d| {
+                d.len() == 10
+                    && NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok_and(|day| day <= today)
+                    && *d >= combined_last
+                    && seen
+                        .get(&(id.clone(), (*d).to_string()))
+                        .is_none_or(|(balance, _)| *balance == 0)
+            });
+            info.metadata.suggested_closed_on = if let Some(d) = explicit_valid {
+                Some(d.to_string())
+            } else if info.metadata.closed_label
+                || (info.metadata.ended_early && latest_balance == Some(0))
+            {
+                NaiveDate::parse_from_str(combined_last, "%Y-%m-%d")
+                    .ok()
+                    .and_then(|last| {
+                        if latest_balance == Some(0) && last <= today {
+                            Some(last.to_string())
+                        } else if latest_balance.is_some_and(|v| v != 0) && last < today {
+                            last.succ_opt()
+                                .filter(|d| *d <= today)
+                                .map(|d| d.to_string())
+                        } else {
+                            None
+                        }
+                    })
+            } else {
+                None
+            };
+        }
         for info in &mut self.preview.accounts {
             let Some(date) = info.closed_on.as_ref() else {
                 continue;
@@ -699,6 +781,12 @@ impl Plan {
             if let Some(value) = self.targets[id].current {
                 self.preview.accounts[*index].current_after = Some(value);
             }
+        }
+        for info in &mut self.preview.accounts {
+            info.bulk_ready = !info.bulk_blocked
+                && info.issues.is_empty()
+                && info.metadata.status != "conflict"
+                && info.target.as_deref().is_some_and(|t| !t.trim().is_empty());
         }
         Ok(())
     }

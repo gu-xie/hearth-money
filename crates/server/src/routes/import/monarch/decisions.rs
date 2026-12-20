@@ -19,6 +19,7 @@ pub(super) struct Disclosure {
     minimum: f64,
     demo: bool,
     mode: &'static str,
+    structural_clues: bool,
 }
 
 fn describe(
@@ -73,6 +74,7 @@ fn describe(
         minimum: config.auto_apply_threshold.clamp(0.9, 1.0),
         demo: mock,
         mode,
+        structural_clues: true,
     }))
 }
 
@@ -141,6 +143,51 @@ pub(super) struct Answer {
 }
 
 const MAX_QUESTION_FIELD_BYTES: usize = 512;
+
+const STREET_SUFFIXES: &[&str] = &[
+    "dr", "drive", "st", "street", "ave", "avenue", "rd", "road", "ln", "lane", "ct", "court",
+    "way", "blvd", "boulevard", "pl", "place", "cir", "circle", "trl", "trail", "pkwy",
+    "parkway", "ter", "terrace", "loop", "stream", "creek", "ridge", "run", "heights", "pass",
+    "bend", "cove", "crossing", "xing",
+];
+
+const VEHICLE_MAKES: &[&str] = &[
+    "tesla", "lexus", "toyota", "honda", "ford", "chevrolet", "chevy", "bmw", "mercedes", "audi",
+    "porsche", "rivian", "lucid", "subaru", "mazda", "nissan", "jeep", "volvo", "acura",
+    "infiniti", "cadillac", "gmc", "dodge", "ram", "hyundai", "kia", "volkswagen", "vw", "rover",
+    "genesis", "polestar", "buick", "chrysler", "lincoln",
+];
+
+fn address_clues(name: &str, starts_with_year: bool, starts_with_number: bool) -> (bool, bool) {
+    let trimmed = truncate_utf8(name, MAX_QUESTION_FIELD_BYTES).trim();
+    let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let has_leading_number = (1..=6).contains(&digit_len)
+        && trimmed
+            .as_bytes()
+            .get(digit_len)
+            .is_some_and(|b| b.is_ascii_whitespace())
+        && trimmed[digit_len..].chars().any(char::is_alphabetic);
+    let lower_tokens: Vec<String> = trimmed
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let has_vehicle_make = lower_tokens
+        .iter()
+        .any(|t| VEHICLE_MAKES.contains(&t.as_str()));
+    let is_model_year_vehicle = (starts_with_year
+        || (digit_len == 4
+            && trimmed[..4]
+                .parse::<u16>()
+                .is_ok_and(|y| (1900..=2100).contains(&y))))
+        && has_vehicle_make;
+    let is_address_like = (starts_with_number || has_leading_number) && !is_model_year_vehicle;
+    let has_street_suffix = is_address_like
+        && lower_tokens
+            .iter()
+            .any(|t| STREET_SUFFIXES.contains(&t.as_str()));
+    (is_address_like, has_street_suffix)
+}
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
@@ -214,27 +261,53 @@ impl Question {
                 has_balances,
                 starts_with_year,
                 starts_with_number,
-            } => (
-                "monarch_account_type",
-                "Identify the financial account type. Prefer the stated type and subtype. Use structural clues when present: balance-only with a model year and vehicle make indicates vehicle; balance-only with a leading street number indicates real_estate; dividend, reinvestment, equity, or retirement signals indicate investment; card signals indicate credit. If evidence is weak or contradictory choose unsure.",
-                json!({
-                    "product": words(&name),
-                    "institution": words(&institution),
-                    "type": words(&declared_type),
-                    "subtype": words(&subtype),
-                    "balance_sign": balance,
-                    "has_transactions": has_transactions,
-                    "has_balances": has_balances,
-                    "starts_with_year": starts_with_year,
-                    "starts_with_street_number": starts_with_number,
-                }),
-                &["checking","savings","credit","investment","loan","mortgage","cash","real_estate","vehicle","valuable","other_asset","other","unsure"]
-            ),
+            } => {
+                let (is_address_like, has_street_suffix) =
+                    address_clues(&name, starts_with_year, starts_with_number);
+                let product = if is_address_like {
+                    String::new()
+                } else {
+                    words(&name)
+                };
+                (
+                    "monarch_account_type",
+                    "Identify the financial account type. Prefer the stated type and subtype. Use structural clues when present: balance-only with a model year and vehicle make indicates vehicle; balance-only with a leading street number and street suffix indicates real_estate; dividend, reinvestment, equity, or retirement signals indicate investment; card signals indicate credit. If evidence is weak or contradictory choose unsure.",
+                    json!({
+                        "product": product,
+                        "institution": words(&institution),
+                        "type": words(&declared_type),
+                        "subtype": words(&subtype),
+                        "balance_sign": balance,
+                        "has_transactions": has_transactions,
+                        "has_balances": has_balances,
+                        "starts_with_year": starts_with_year,
+                        "starts_with_street_number": starts_with_number || is_address_like,
+                        "has_street_suffix": has_street_suffix,
+                    }),
+                    &["checking","savings","credit","investment","loan","mortgage","cash","real_estate","vehicle","valuable","other_asset","other","unsure"]
+                )
+            }
             Self::Closure{name,closed_label,ended_early,zero} => {
                 if !closed_label && !(ended_early && zero) {return None;}
+                let (is_address_like, has_street_suffix) = address_clues(&name, false, false);
+                let product = if is_address_like {
+                    String::new()
+                } else {
+                    words(&name)
+                };
+                let mut ctx = json!({
+                    "product": product,
+                    "closure_in_label": closed_label,
+                    "ends_early_in_export": ended_early,
+                    "ends_at_zero": zero,
+                });
+                if is_address_like {
+                    ctx["starts_with_street_number"] = json!(true);
+                    ctx["has_street_suffix"] = json!(has_street_suffix);
+                }
                 ("monarch_account_status",
                  "Is this likely a closed account? A paid-off card can still be active. A zero or a lack of activity alone is insufficient. Prefer unsure when in doubt.",
-                 json!({"product":words(&name),"closure_in_label":closed_label,"ends_early_in_export":ended_early,"ends_at_zero":zero}),
+                 ctx,
                  &["closed","open","unsure"])
             }
             Self::Pair{monarch,hearth,days_apart} => {
@@ -261,7 +334,7 @@ pub(super) async fn review(
     State(state): State<AppState>,
     AuthUser(_): AuthUser,
     Json(req): Json<Request>,
-) -> ApiResult<Json<Vec<Option<Answer>>>> {
+) -> ApiResult<Response> {
     if req.questions.is_empty() || req.questions.len() > 8 {
         return Err(ApiError::bad_request(
             "Ask about one to eight comparisons at a time.",
@@ -329,39 +402,46 @@ pub(super) async fn review(
         1
     };
     let semaphore = Arc::clone(&state.decision_semaphore);
-    let answers: BTreeMap<_, _> = stream::iter(unique)
+    let results: Vec<_> = stream::iter(unique)
         .map(|(key, request)| {
             let provider = router.clone();
             let semaphore = Arc::clone(&semaphore);
             async move {
                 let Ok(_permit) = semaphore.acquire_many_owned(permits_needed).await else {
-                    return (key, None);
+                    return (key, None, true);
                 };
-                let answer = provider
-                    .decide(&request)
-                    .await
-                    .ok()
-                    .filter(|r| {
-                        !r.uncalibrated
+                match provider.decide(&request).await {
+                    Ok(r) => {
+                        let answer = (!r.uncalibrated
                             && request.labels.contains(&r.label)
                             && r.confidence.is_finite()
-                            && (0.0..=1.0).contains(&r.confidence)
-                    })
-                    .map(|r| Answer {
-                        label: r.label,
-                        confidence: r.confidence,
-                    });
-                (key, answer)
+                            && (0.0..=1.0).contains(&r.confidence))
+                        .then_some(Answer {
+                            label: r.label,
+                            confidence: r.confidence,
+                        });
+                        (key, answer, false)
+                    }
+                    Err(_) => (key, None, true),
+                }
             }
         })
         .buffer_unordered(8)
         .collect()
         .await;
-    Ok(Json(
-        keys.into_iter()
-            .map(|key| key.and_then(|k| answers.get(&k).cloned().flatten()))
-            .collect(),
-    ))
+    let provider_errors = results.iter().filter(|(_, _, failed)| *failed).count();
+    let answers: BTreeMap<_, _> = results.into_iter().map(|(k, a, _)| (k, a)).collect();
+    let body: Vec<Option<Answer>> = keys
+        .into_iter()
+        .map(|key| key.and_then(|k| answers.get(&k).cloned().flatten()))
+        .collect();
+    let mut response = Json(body).into_response();
+    if let Ok(val) = header::HeaderValue::from_str(&provider_errors.to_string()) {
+        response
+            .headers_mut()
+            .insert(header::HeaderName::from_static("x-decision-failures"), val);
+    }
+    Ok(response)
 }
 
 #[cfg(test)]

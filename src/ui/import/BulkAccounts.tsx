@@ -52,11 +52,11 @@ export function BulkAccounts({
     return { a, status, reviewed };
   }), [plan.accounts, w.options, w.isReviewed]);
 
-  const readyUnreviewed = enriched.filter((it) => it.status.ready && !it.reviewed).map((it) => it.a);
   const readyCount = enriched.filter((it) => it.status.ready).length;
   const attentionCount = enriched.filter((it) => !it.status.ready).length;
 
   const query = search.trim().toLowerCase();
+  const isFiltered = filter !== "all" || query.length > 0;
   const filtered = enriched.filter(({ a, status }) => {
     if (filter === "ready" && !status.ready) return false;
     if (filter === "attention" && status.ready) return false;
@@ -64,6 +64,7 @@ export function BulkAccounts({
     const selected = w.options.accounts.find((item) => item.id === a.target);
     return [a.name, selected?.name ?? "", a.target ?? ""].some((s) => s.toLowerCase().includes(query));
   });
+  const visibleReadyUnreviewed = filtered.filter((it) => it.status.ready && !it.reviewed).map((it) => it.a);
 
   const maxPage = Math.max(0, Math.ceil(filtered.length / PAGE_SIZE) - 1);
   const currentPage = Math.min(page, maxPage);
@@ -84,7 +85,7 @@ export function BulkAccounts({
     >
       <header>
         <h2 id="bulk-accounts-heading" ref={heading} tabIndex={-1}>Review accounts in bulk</h2>
-        <p>Adjust destinations, types, or sharing inline. Only ready accounts can be confirmed together; ambiguous or conflicting accounts stay for individual review.</p>
+        <p>Adjust destinations, types, or sharing inline. Only ready accounts can be confirmed together; ambiguous or conflicting accounts stay for individual review. Edits save automatically to your draft.</p>
         <div className="bulk-account-tools">
           <div className="bulk-account-filters" role="group" aria-label="Filter accounts">
             <button type="button" className="btn btn-sm" aria-pressed={filter === "all"} onClick={() => { setFilter("all"); setPage(0); }}>
@@ -117,7 +118,6 @@ export function BulkAccounts({
           const inverted = local?.invert_balances ?? a.invert_balances;
           const closedOn = local?.closed_on !== undefined ? local.closed_on : a.closed_on;
           const badge = badges?.get(a.name);
-          const joinable = plan.accounts.filter((other) => other.name !== a.name && other.target === "new");
           const effectiveVisibility: AccountVisibility = selected
             ? (a.target === selected.id ? a.visibility : selected.visibility)
             : (local?.visibility ?? a.visibility);
@@ -187,12 +187,8 @@ export function BulkAccounts({
                         </optgroup>
                       );
                     })}
-                    {a.reason !== "remembered" && joinable.length > 0 && (
-                      <optgroup label="Combine with a new manual account">
-                        {joinable.map((other) => (
-                          <option key={other.name} value={"source:" + other.name}>Same as {other.name}</option>
-                        ))}
-                      </optgroup>
+                    {target.startsWith("source:") && (
+                      <option value={target}>Same as {target.slice(7)}</option>
                     )}
                     {a.reason !== "remembered" && <option value="new">Create a manual account</option>}
                     <option value="skip">Skip this account</option>
@@ -272,22 +268,22 @@ export function BulkAccounts({
         </div>
       )}
       <footer className="migration-actions">
-        <button type="button" className="btn btn-ghost" onClick={close}>Cancel</button>
+        <button type="button" className="btn btn-ghost" onClick={close}>Close</button>
         <span role="status">
           {w.checking
             ? "Checking changes…"
             : [
-              countLabel(readyUnreviewed.length, "ready account"),
+              countLabel(visibleReadyUnreviewed.length, isFiltered ? "visible ready account" : "ready account"),
               attentionCount > 0 && attentionCount + " need" + (attentionCount === 1 ? "s" : "") + " individual review",
             ].filter(Boolean).join(" · ")}
         </span>
         <button
           type="button"
           className="btn btn-primary"
-          disabled={!readyUnreviewed.length || w.checking || w.stale}
-          onClick={() => onConfirmReady(readyUnreviewed)}
+          disabled={!visibleReadyUnreviewed.length || w.checking || w.stale}
+          onClick={() => onConfirmReady(visibleReadyUnreviewed)}
         >
-          Confirm {countLabel(readyUnreviewed.length, "ready account")}
+          Confirm {countLabel(visibleReadyUnreviewed.length, isFiltered ? "visible ready account" : "ready account")}
         </button>
       </footer>
     </dialog>

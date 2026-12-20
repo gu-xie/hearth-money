@@ -176,6 +176,9 @@ struct AccountPlan {
     candidates: Vec<suggestions::Candidate>,
     same_source_as: Option<String>,
     issues: Vec<String>,
+    bulk_ready: bool,
+    #[serde(skip)]
+    bulk_blocked: bool,
     remembered_id: Option<String>,
     account_type: AccountType,
     asset_kind: Option<AssetKind>,
@@ -268,6 +271,8 @@ pub(super) struct Receipt {
     pub created_categories: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_tag_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -277,6 +282,7 @@ struct Options {
     manual_ids: Vec<String>,
     link_suggestions: bool,
     saved_imports: bool,
+    session_tags: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     decision_review: Option<decisions::Disclosure>,
 }
@@ -299,6 +305,7 @@ fn load_options(conn: &Connection, user_id: &str) -> ApiResult<Options> {
         manual_ids,
         link_suggestions: true,
         saved_imports: true,
+        session_tags: true,
         decision_review: None,
     })
 }

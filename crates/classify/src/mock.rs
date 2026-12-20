@@ -82,7 +82,9 @@ impl MockDecisionProvider {
                 ];
                 let has_debt_or_expense = has(DEBT_OR_EXPENSE);
                 let has_vehicle_make = has(VEHICLE_MAKES);
-                let has_street_suffix = has(STREET_SUFFIXES);
+                let has_street_suffix = req.context["has_street_suffix"]
+                    .as_bool()
+                    .unwrap_or_else(|| has(STREET_SUFFIXES));
 
                 Some(if has(&["mortgage"]) {
                     "mortgage"
@@ -164,8 +166,9 @@ impl MockDecisionProvider {
                     "vehicle"
                 } else if !balance_negative
                     && !has_debt_or_expense
-                    && ((balance_only && starts_with_street_number)
-                        || (!has_transactions && starts_with_street_number && has_street_suffix))
+                    && starts_with_street_number
+                    && has_street_suffix
+                    && !has_transactions
                 {
                     "real_estate"
                 } else if !balance_negative
@@ -527,6 +530,24 @@ mod tests {
                     "product": "mystery account", "institution": "", "type": "", "subtype": "",
                     "balance_sign": "positive", "has_transactions": false, "has_balances": true,
                     "starts_with_year": false, "starts_with_street_number": false
+                }),
+                "unsure",
+            ),
+            (
+                serde_json::json!({
+                    "product": "", "institution": "", "type": "", "subtype": "",
+                    "balance_sign": "positive", "has_transactions": false, "has_balances": true,
+                    "starts_with_year": false, "starts_with_street_number": true,
+                    "has_street_suffix": true
+                }),
+                "real_estate",
+            ),
+            (
+                serde_json::json!({
+                    "product": "", "institution": "", "type": "", "subtype": "",
+                    "balance_sign": "positive", "has_transactions": false, "has_balances": true,
+                    "starts_with_year": false, "starts_with_street_number": true,
+                    "has_street_suffix": false
                 }),
                 "unsure",
             ),

@@ -41,7 +41,15 @@ export function DraftBar({ w }: { w: Wizard }) {
       if (alive.current) setReloading(false);
     }
   }
-  if (!d.enabled) return null;
+  if (!d.enabled) {
+    if (!w.draftOptOut) return null;
+    return <div className="migration-between draft-bar">
+      <span className="migration-icon-line" role="status">
+        <Icon name="alert" />
+        Continuing without saving a draft. Keep this tab open until you finish importing.
+      </span>
+    </div>;
+  }
   const statusText = d.error || (
     w.stale && !w.checking && d.stamp ? "Your last saved draft is safe. Refresh the preview to save these changes."
       : d.pending ? "Saving progress…"
@@ -67,6 +75,11 @@ export function DraftBar({ w }: { w: Wizard }) {
       {!d.conflict && (!d.stamp || d.error) && !confirmDiscard && (
         <button type="button" className="btn btn-sm" disabled={disabled} onClick={() => void d.save()}>
           {d.error ? "Retry save" : "Save progress"}
+        </button>
+      )}
+      {!d.stamp && d.error && !confirmDiscard && (
+        <button type="button" className="btn btn-sm" disabled={w.saving} onClick={w.continueWithoutDraft}>
+          Continue without saving draft
         </button>
       )}
       {d.error && !confirmDiscard && (

@@ -97,33 +97,35 @@ export function CategoryStep({ w, plan }: StepProps) {
       {hasPrivateAccounts && (
         <p>Everyone in your household can see category and tag names, even for private accounts. Check any new names before saving.</p>
       )}
-      <div className="migration-cutoff">
-        <label>
-          <strong>Session tag</strong>
-          <div className="migration-inline">
-            <input
-              type="text"
-              className="input"
-              aria-label="Session tag"
-              placeholder={suggestedTag}
-              value={tagDraft}
-              onChange={(e) => updateSessionTag(e.target.value)}
-            />
-            {tagDraft.trim() !== suggestedTag && (
-              <button type="button" className="btn btn-sm" onClick={() => updateSessionTag(suggestedTag)}>
-                Use “{suggestedTag}”
-              </button>
-            )}
-            {tagDraft && (
-              <button type="button" className="migration-link" onClick={() => updateSessionTag("")}>Clear</button>
-            )}
-          </div>
-        </label>
-        <p>Applied to every imported and matched transaction in this batch so you can filter or clean up this session later. Tag names are visible to your household.</p>
-        {hasPrivateAccounts && tagDraft.trim() && (
-          <p className="migration-warning">“{tagDraft.trim()}” will be visible to everyone in your household, including on private accounts.</p>
-        )}
-      </div>
+      {w.options.session_tags === true && (
+        <div className="migration-cutoff">
+          <label>
+            <strong>Session tag</strong>
+            <div className="migration-inline">
+              <input
+                type="text"
+                className="input"
+                aria-label="Session tag"
+                placeholder={suggestedTag}
+                value={tagDraft}
+                onChange={(e) => updateSessionTag(e.target.value)}
+              />
+              {tagDraft.trim() !== suggestedTag && (
+                <button type="button" className="btn btn-sm" onClick={() => updateSessionTag(suggestedTag)}>
+                  Use “{suggestedTag}”
+                </button>
+              )}
+              {tagDraft && (
+                <button type="button" className="migration-link" onClick={() => updateSessionTag("")}>Clear</button>
+              )}
+            </div>
+          </label>
+          <p>Applied to every imported and matched transaction in this batch so you can filter or clean up this session later. Tag names are visible to your household.</p>
+          {hasPrivateAccounts && tagDraft.trim() && (
+            <p className="migration-warning">“{tagDraft.trim()}” will be visible to everyone in your household, including on private accounts.</p>
+          )}
+        </div>
+      )}
       <div className="migration-between migration-counts">
         <div><h3>Category mapping</h3><p>Override the method for any category. The preview excludes duplicate rows from the final totals.</p></div>
         <input className="input" type="search" aria-label="Search categories" placeholder="Find a category" value={search} onChange={(e) => setSearch(e.target.value)} />

@@ -5,26 +5,79 @@ import type { AccountMapping, MonarchAccount, MonarchPreview } from "../../contr
 import { Icon } from "../shared/Icon";
 import { MoneyCell } from "../shared/MoneyCell";
 import { accountLabel, countLabel, Diagnostics, evidence } from "./shared";
-import { accountTypes, autoFillBadgeText, typeChoice, typeLabel, type AutoFillBadge } from "./accountReview";
+import { accountTypes, autoFillBadgeText, typeChoice, typeLabel, type AutoFillAccountEntry, type AutoFillBadge, type AutoFillFieldOwnership } from "./accountReview";
 import { BulkAccounts } from "./BulkAccounts";
 import type { Wizard } from "./useMonarch";
+import { reviewKey } from "./accountReview";
 import { accountQuestions, confidence, DecisionAssist, questionKey, useDecisionAssist, type Advisor } from "./DecisionAssist";
 import "./accountReview.css";
 
-interface AutoFillSnapshot {
-  previous: Map<string, AccountMapping | undefined>;
-  badges: Map<string, AutoFillBadge>;
+interface AccountBaseline {
+  mappingKey: string;
+  accountKey: string;
+  reviewedEntry: string | undefined;
+  wasReviewed: boolean;
 }
 
-function nextDayClamped(isoDate: string, today: string): string {
-  const parsed = Date.parse(isoDate + "T00:00:00Z");
-  if (!Number.isFinite(parsed)) return today;
-  const next = new Date(parsed + 86400000).toISOString().slice(0, 10);
-  return next > today ? today : next;
+function serializeMapping(m: AccountMapping | undefined): string {
+  if (!m) return "none";
+  return JSON.stringify([
+    m.target,
+    m.account_type ?? null,
+    m.asset_kind ?? null,
+    m.visibility ?? null,
+    m.before ?? null,
+    m.closed_on ?? null,
+    m.invert_balances ?? null,
+    m.skip_balances ?? null,
+    m.replace_imported_balances ?? null,
+  ]);
+}
+
+function serializeAccount(a: MonarchAccount): string {
+  return JSON.stringify([
+    a.target,
+    a.account_type,
+    a.asset_kind ?? null,
+    a.visibility,
+    a.invert_balances,
+    a.closed_on ?? null,
+    a.skip_balances,
+    a.balances,
+    a.latest_balance,
+    a.metadata?.status ?? null,
+    a.metadata?.closed_on ?? null,
+    a.metadata?.suggested_closed_on ?? null,
+    a.source_mask ?? null,
+    a.from,
+    a.to,
+    a.same_source_as ?? null,
+  ]);
+}
+
+function isAccountReviewed(a: MonarchAccount, reviewed: ReadonlyMap<string, string>): boolean {
+  return Boolean(a.target && !a.issues?.length && reviewed.get(a.name) === reviewKey(a));
+}
+
+function hasOwnedFields(fields: AutoFillFieldOwnership): boolean {
+  return Boolean(fields.type || fields.invert_balances || fields.closed_on);
+}
+
+function rebuildBadge(badge: AutoFillBadge, fields: AutoFillFieldOwnership): AutoFillBadge {
+  const next: AutoFillBadge = { confidence: badge.confidence };
+  if (fields.type && badge.typeLabel) next.typeLabel = badge.typeLabel;
+  if (fields.invert_balances && badge.inverted) next.inverted = true;
+  if (fields.closed_on && badge.closedOn) next.closedOn = badge.closedOn;
+  return next;
+}
+
+function isValidIsoDate(value: string | null | undefined): value is string {
+  return Boolean(value && /^\d{4}-\d{2}-\d{2}$/.test(value));
 }
 
 function typeHint(account: MonarchAccount, advisor: Advisor) {
-  const answer = advisor.answer(accountQuestions(account).find((q) => q.kind === "account"));
+  const structuralClues = advisor.provider?.structural_clues === true;
+  const answer = advisor.answer(accountQuestions(account, structuralClues).find((q) => q.kind === "account"));
   return answer && typeLabel(answer.label) && answer.confidence >= (advisor.provider?.minimum ?? 1) ? answer : null;
 }
 
@@ -40,130 +93,190 @@ function shortDestination(row: MonarchAccount, accounts: Map<string, Account>) {
 export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPreview; connect: () => void }) {
   const rows = plan.accounts;
   const advisor = useDecisionAssist(!w.example && w.isWritable ? w.options.decision_review : undefined);
-  const [autoFill, setAutoFill] = useState<AutoFillSnapshot | null>(null);
+  const structuralClues = advisor.provider?.structural_clues === true;
+  const questionsFor = (a: MonarchAccount) => accountQuestions(a, structuralClues);
+  const [autoFill, setAutoFill] = useState<Map<string, AutoFillAccountEntry>>(() => new Map());
+  const autoFillRef = useRef<Map<string, AutoFillAccountEntry>>(autoFill);
+  const baselineRef = useRef<Map<string, AccountBaseline> | null>(null);
   const [bulkOpen, setBulkOpen] = useState(false);
 
-  const clearAutoFillBadge = (name: string) => {
-    setAutoFill((prev) => {
-      if (!prev || !prev.badges.has(name)) return prev;
-      const badges = new Map(prev.badges);
-      const previous = new Map(prev.previous);
-      badges.delete(name);
-      previous.delete(name);
-      return badges.size ? { previous, badges } : null;
-    });
+  const setAutoFillSync = (next: Map<string, AutoFillAccountEntry>) => {
+    autoFillRef.current = next;
+    setAutoFill(next);
+  };
+
+  const captureClassificationBaseline = () => {
+    const latest = w.getLatestState ? w.getLatestState() : { input: w.input, reviewed: new Map<string, string>(), preview: plan };
+    const liveAccounts = latest.preview?.accounts ?? rows;
+    const snap = new Map<string, AccountBaseline>();
+    for (const a of liveAccounts) {
+      const mapping = Object.hasOwn(latest.input.mappings, a.name) ? latest.input.mappings[a.name] : undefined;
+      snap.set(a.name, {
+        mappingKey: serializeMapping(mapping),
+        accountKey: serializeAccount(a),
+        reviewedEntry: latest.reviewed.get(a.name),
+        wasReviewed: latest.reviewed.size > 0 ? isAccountReviewed(a, latest.reviewed) : w.isReviewed(a),
+      });
+    }
+    baselineRef.current = snap;
   };
 
   const applyAutoFill = (collected: Map<string, { label: string; confidence: number }>) => {
     const min = advisor.provider?.minimum ?? 1;
     const today = new Date().toISOString().slice(0, 10);
-    const updatedMappings: Record<string, AccountMapping> = { ...w.input.mappings };
-    const previous = new Map(autoFill?.previous);
-    const badges = new Map(autoFill?.badges);
-    let anyChanged = false;
+    const baseline = baselineRef.current;
 
-    for (const a of rows) {
-      if (a.target !== "new" || w.isReviewed(a)) continue;
-      const existing = Object.hasOwn(w.input.mappings, a.name) ? w.input.mappings[a.name] : undefined;
-      const questions = accountQuestions(a);
-      const acctQ = questions.find((q) => q.kind === "account");
-      const acctAnswer = acctQ ? (collected.get(questionKey(acctQ)) ?? advisor.answer(acctQ)) : undefined;
-      const closeQ = questions.find((q) => q.kind === "closure");
-      const closeAnswer = closeQ ? (collected.get(questionKey(closeQ)) ?? advisor.answer(closeQ)) : undefined;
+    w.edit((liveInput, latest) => {
+      const liveAccounts = latest.preview?.accounts ?? rows;
+      const updatedMappings: Record<string, AccountMapping> = { ...liveInput.mappings };
+      const nextAutoFill = new Map(autoFillRef.current);
+      let anyChanged = false;
 
-      const validType = acctAnswer && acctAnswer.label !== "unsure" && typeLabel(acctAnswer.label) && acctAnswer.confidence >= min
-        ? acctAnswer
-        : null;
-      const next: AccountMapping = { ...(existing ?? {}), target: "new" };
-      const existingBadge = badges.get(a.name);
-      const badge: AutoFillBadge = { confidence: existingBadge?.confidence ?? 0, ...(existingBadge ?? {}) };
-      let changed = false;
+      for (const a of liveAccounts) {
+        if (baseline) {
+          const base = baseline.get(a.name);
+          if (!base) continue;
+          const liveMapping = Object.hasOwn(liveInput.mappings, a.name) ? liveInput.mappings[a.name] : undefined;
+          if (serializeMapping(liveMapping) !== base.mappingKey) continue;
+          if (serializeAccount(a) !== base.accountKey) continue;
+          if (latest.reviewed.get(a.name) !== base.reviewedEntry) continue;
+          if (isAccountReviewed(a, latest.reviewed) !== base.wasReviewed) continue;
+        }
+        if (a.target !== "new" || isAccountReviewed(a, latest.reviewed)) continue;
+        const existing = Object.hasOwn(liveInput.mappings, a.name) ? liveInput.mappings[a.name] : undefined;
+        const questions = questionsFor(a);
+        const acctQ = questions.find((q) => q.kind === "account");
+        const acctAnswer = acctQ ? (collected.get(questionKey(acctQ)) ?? advisor.answer(acctQ)) : undefined;
+        const closeQ = questions.find((q) => q.kind === "closure");
+        const closeAnswer = closeQ ? (collected.get(questionKey(closeQ)) ?? advisor.answer(closeQ)) : undefined;
 
-      if (validType && !existing?.account_type && validType.label !== (a.asset_kind ?? a.account_type)) {
-        Object.assign(next, typeChoice(validType.label));
-        badge.typeLabel = typeLabel(validType.label)!;
-        badge.confidence = Math.max(badge.confidence, validType.confidence);
-        changed = true;
+        const validType = acctAnswer && acctAnswer.label !== "unsure" && typeLabel(acctAnswer.label) && acctAnswer.confidence >= min
+          ? acctAnswer
+          : null;
+        const next: AccountMapping = { ...(existing ?? {}), target: "new" };
+        const priorEntry = nextAutoFill.get(a.name);
+        const fields: AutoFillFieldOwnership = { ...(priorEntry?.fields ?? {}) };
+        const badge: AutoFillBadge = { confidence: priorEntry?.badge.confidence ?? 0, ...(priorEntry?.badge ?? {}) };
+        let changed = false;
+
+        if (validType && !existing?.account_type && validType.label !== (a.asset_kind ?? a.account_type)) {
+          if (!fields.type) {
+            fields.type = { beforeType: existing?.account_type, beforeAsset: existing?.asset_kind };
+          }
+          Object.assign(next, typeChoice(validType.label));
+          badge.typeLabel = typeLabel(validType.label)!;
+          badge.confidence = Math.max(badge.confidence, validType.confidence);
+          changed = true;
+        }
+
+        const effectiveType = next.account_type ?? a.account_type;
+        const effectiveAsset = next.account_type ? (next.asset_kind ?? null) : (a.asset_kind ?? null);
+        const isDebt = ["credit", "loan", "mortgage"].includes(effectiveType) && !effectiveAsset;
+        if (
+          validType &&
+          ["credit", "loan", "mortgage"].includes(validType.label) &&
+          isDebt &&
+          (a.latest_balance ?? 0) > 0 &&
+          a.balances > 0 &&
+          !a.skip_balances &&
+          existing?.invert_balances === undefined &&
+          !a.invert_balances
+        ) {
+          if (!fields.invert_balances) {
+            fields.invert_balances = { before: existing?.invert_balances };
+          }
+          next.invert_balances = true;
+          badge.inverted = true;
+          badge.confidence = Math.max(badge.confidence, validType.confidence);
+          changed = true;
+        }
+
+        const meta = a.metadata;
+        const suggestedDate = meta?.suggested_closed_on;
+        const validSuggestedDate = isValidIsoDate(suggestedDate) && suggestedDate >= a.to && suggestedDate <= today;
+        const closedByMeta = Boolean(meta?.closed_on || (meta?.status === "closed" && validSuggestedDate));
+        const closedByDecision = Boolean(
+          closeAnswer &&
+          closeAnswer.label === "closed" &&
+          closeAnswer.confidence >= min &&
+          meta?.status === "unknown" &&
+          (meta.closed_label || (meta.ended_early && a.latest_balance === 0)),
+        );
+        if (
+          a.balances > 0 &&
+          !a.skip_balances &&
+          existing?.closed_on === undefined &&
+          !a.closed_on &&
+          meta?.status !== "open" &&
+          meta?.status !== "conflict" &&
+          validSuggestedDate &&
+          (closedByMeta || closedByDecision)
+        ) {
+          if (!fields.closed_on) {
+            fields.closed_on = { before: existing?.closed_on };
+          }
+          next.closed_on = suggestedDate;
+          badge.closedOn = suggestedDate;
+          if (closedByDecision && closeAnswer) badge.confidence = Math.max(badge.confidence, closeAnswer.confidence);
+          changed = true;
+        }
+
+        if (changed) {
+          nextAutoFill.set(a.name, { badge: rebuildBadge(badge, fields), fields });
+          updatedMappings[a.name] = next;
+          anyChanged = true;
+        }
       }
 
-      const effectiveType = next.account_type ?? a.account_type;
-      const effectiveAsset = next.account_type ? (next.asset_kind ?? null) : (a.asset_kind ?? null);
-      const isDebt = ["credit", "loan", "mortgage"].includes(effectiveType) && !effectiveAsset;
-      if (
-        validType &&
-        ["credit", "loan", "mortgage"].includes(validType.label) &&
-        isDebt &&
-        (a.latest_balance ?? 0) > 0 &&
-        a.balances > 0 &&
-        !a.skip_balances &&
-        existing?.invert_balances === undefined &&
-        !a.invert_balances
-      ) {
-        next.invert_balances = true;
-        badge.inverted = true;
-        badge.confidence = Math.max(badge.confidence, validType.confidence);
-        changed = true;
-      }
-
-      const meta = a.metadata;
-      const closedByMeta = Boolean(meta?.closed_on);
-      const closedByDecision = Boolean(
-        closeAnswer &&
-        closeAnswer.label === "closed" &&
-        closeAnswer.confidence >= min &&
-        meta?.status === "unknown" &&
-        (meta.closed_label || (meta.ended_early && a.latest_balance === 0))
-      );
-      if (
-        a.balances > 0 &&
-        !a.skip_balances &&
-        existing?.closed_on === undefined &&
-        !a.closed_on &&
-        meta?.status !== "open" &&
-        meta?.status !== "conflict" &&
-        (closedByMeta || closedByDecision)
-      ) {
-        const suggestedDate = meta?.closed_on && meta.closed_on >= a.to && meta.closed_on <= today
-          ? meta.closed_on
-          : (a.latest_balance ?? 0) !== 0 && a.to < today
-            ? nextDayClamped(a.to, today)
-            : (a.to <= today ? a.to : today);
-        next.closed_on = suggestedDate;
-        badge.closedOn = suggestedDate;
-        if (closedByDecision && closeAnswer) badge.confidence = Math.max(badge.confidence, closeAnswer.confidence);
-        changed = true;
-      }
-
-      if (changed) {
-        if (!previous.has(a.name)) previous.set(a.name, existing ? { ...existing } : undefined);
-        badges.set(a.name, badge);
-        updatedMappings[a.name] = next;
-        anyChanged = true;
-      }
-    }
-
-    if (anyChanged) {
-      setAutoFill({ previous, badges });
-      w.edit({ mappings: updatedMappings });
-    }
+      if (!anyChanged) return null;
+      setAutoFillSync(nextAutoFill);
+      return { mappings: updatedMappings };
+    });
   };
 
   const undoAutoFill = () => {
-    if (!autoFill) return;
-    const restored: Record<string, AccountMapping> = { ...w.input.mappings };
-    for (const [name, prevMapping] of autoFill.previous) {
-      if (prevMapping === undefined) delete restored[name];
-      else restored[name] = prevMapping;
-    }
-    setAutoFill(null);
-    w.edit({ mappings: restored });
+    const snapshot = autoFillRef.current;
+    if (!snapshot.size) return;
+    setAutoFillSync(new Map());
+    w.edit((liveInput) => {
+      const restored: Record<string, AccountMapping> = { ...liveInput.mappings };
+      let changed = false;
+      for (const [name, entry] of snapshot) {
+        const current = Object.hasOwn(restored, name) ? restored[name] : undefined;
+        if (!current) continue;
+        const next: AccountMapping = { ...current };
+        if (entry.fields.type) {
+          if (entry.fields.type.beforeType === undefined) delete next.account_type;
+          else next.account_type = entry.fields.type.beforeType;
+          if (entry.fields.type.beforeAsset === undefined) delete next.asset_kind;
+          else next.asset_kind = entry.fields.type.beforeAsset;
+          changed = true;
+        }
+        if (entry.fields.invert_balances) {
+          if (entry.fields.invert_balances.before === undefined) delete next.invert_balances;
+          else next.invert_balances = entry.fields.invert_balances.before;
+          changed = true;
+        }
+        if (entry.fields.closed_on) {
+          if (entry.fields.closed_on.before === undefined) delete next.closed_on;
+          else next.closed_on = entry.fields.closed_on.before;
+          changed = true;
+        }
+        if (Object.keys(next).length === 1 && next.target === "new") delete restored[name];
+        else restored[name] = next;
+      }
+      return changed ? { mappings: restored } : null;
+    });
   };
 
-  const autoFillCounts = autoFill
-    ? Array.from(autoFill.badges.values()).reduce((acc, badge) => {
-      if (badge.typeLabel) acc.types++;
-      if (badge.closedOn) acc.closures++;
-      if (badge.inverted) acc.signFlips++;
+  const badgeMap = new Map<string, AutoFillBadge>();
+  for (const [name, entry] of autoFill) badgeMap.set(name, entry.badge);
+
+  const autoFillCounts = autoFill.size
+    ? Array.from(autoFill.values()).reduce((acc, entry) => {
+      if (entry.fields.type) acc.types++;
+      if (entry.fields.closed_on) acc.closures++;
+      if (entry.fields.invert_balances) acc.signFlips++;
       return acc;
     }, { types: 0, closures: 0, signFlips: 0 })
     : null;
@@ -182,26 +295,64 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
     return [{ account, hint }];
   });
   const applyTypes = () => {
-    const mappings = new Map(Object.entries(w.input.mappings));
-    for (const { account, hint } of hints) {
-      mappings.set(account.name, { ...mappings.get(account.name), target: "new", ...typeChoice(hint.label) });
-    }
-    w.edit({ mappings: Object.fromEntries(mappings) });
+    w.edit((liveInput) => {
+      const mappings = new Map(Object.entries(liveInput.mappings));
+      for (const { account, hint } of hints) {
+        mappings.set(account.name, { ...mappings.get(account.name), target: "new", ...typeChoice(hint.label) });
+      }
+      return { mappings: Object.fromEntries(mappings) };
+    });
   };
   const editAccount = (name: string, changes: Partial<AccountMapping>) => {
-    const a = rows.find((item) => item.name === name);
-    if (!a) return;
-    const local = Object.hasOwn(w.input.mappings, name) ? w.input.mappings[name] : undefined;
-    const target = (!w.stale && !w.checking ? a.target : local?.target ?? a.target) ?? "";
-    const updated = changes.target !== undefined
-      ? { target: changes.target }
-      : { ...local, target, ...changes };
-    const resolutions = { ...w.input.resolutions };
-    if (changes.target !== undefined || changes.before !== undefined) {
-      for (const row of plan.rows) if (row.account_name === name) delete resolutions[row.row_index];
-    }
-    clearAutoFillBadge(name);
-    w.edit({ mappings: { ...w.input.mappings, [name]: updated }, resolutions });
+    w.edit((liveInput, latest) => {
+      const liveRows = latest.preview?.accounts ?? rows;
+      const a = liveRows.find((item) => item.name === name);
+      if (!a) return null;
+      const local = Object.hasOwn(liveInput.mappings, name) ? liveInput.mappings[name] : undefined;
+      const target = (!w.stale && !w.checking ? a.target : local?.target ?? a.target) ?? "";
+      const updated: AccountMapping = changes.target !== undefined
+        ? { target: changes.target }
+        : { ...local, target, ...changes };
+
+      const priorEntry = autoFillRef.current.get(name);
+      if (priorEntry) {
+        const nextAutoFill = new Map(autoFillRef.current);
+        if (changes.target !== undefined) {
+          nextAutoFill.delete(name);
+        } else {
+          const fields: AutoFillFieldOwnership = { ...priorEntry.fields };
+          if (changes.account_type !== undefined || changes.asset_kind !== undefined) {
+            delete fields.type;
+            const newType = changes.account_type ?? local?.account_type ?? a.account_type;
+            const newAsset = changes.account_type !== undefined
+              ? (changes.asset_kind ?? null)
+              : (changes.asset_kind !== undefined ? changes.asset_kind : (local?.asset_kind ?? a.asset_kind ?? null));
+            const isDebt = ["credit", "loan", "mortgage"].includes(newType) && !newAsset;
+            if (!isDebt && fields.invert_balances && changes.invert_balances === undefined) {
+              if (fields.invert_balances.before === undefined) delete updated.invert_balances;
+              else updated.invert_balances = fields.invert_balances.before;
+              delete fields.invert_balances;
+            }
+          }
+          if (changes.invert_balances !== undefined) delete fields.invert_balances;
+          if (changes.closed_on !== undefined) delete fields.closed_on;
+          if (hasOwnedFields(fields)) {
+            nextAutoFill.set(name, { badge: rebuildBadge(priorEntry.badge, fields), fields });
+          } else {
+            nextAutoFill.delete(name);
+          }
+        }
+        setAutoFillSync(nextAutoFill);
+      }
+
+      const resolutions = { ...liveInput.resolutions };
+      if (changes.target !== undefined || changes.before !== undefined) {
+        for (const row of (latest.preview?.rows ?? plan.rows)) {
+          if (row.account_name === name) delete resolutions[row.row_index];
+        }
+      }
+      return { mappings: { ...liveInput.mappings, [name]: updated }, resolutions };
+    });
   };
   const { currentAccount: current, setCurrentAccount: setCurrent } = w;
   const [filter, setFilter] = useState("");
@@ -260,8 +411,9 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           <p>{matched ? matched + " of " + rows.length + " matched to existing accounts. " : ""}Review each destination before importing.</p>
         </div>
         <div className="migration-inline">
-          <DecisionAssist advisor={advisor} accounts questions={rows.flatMap(accountQuestions)}
-            disabled={w.stale || w.checking} onRefresh={() => void w.refreshOptions()} onRunComplete={applyAutoFill} />
+          <DecisionAssist advisor={advisor} accounts questions={rows.flatMap(questionsFor)}
+            disabled={w.stale || w.checking} onRefresh={() => void w.refreshOptions()}
+            onRunStart={captureClassificationBaseline} onRunComplete={applyAutoFill} />
           {unreviewedCount >= 2 && (
             <button type="button" className="btn btn-sm" disabled={w.checking || w.stale} onClick={() => setBulkOpen(true)}>
               Review in bulk ({unreviewedCount})
@@ -270,7 +422,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           <button className="btn btn-sm" disabled={w.checking || !w.isWritable} onClick={connect}><Icon name="plus" size={13} /> Connect a bank</button>
         </div>
       </header>
-      {autoFill && autoFillSummary && (
+      {autoFill.size > 0 && autoFillSummary && (
         <div className="migration-note migration-between autofill-banner" role="status">
           <span className="migration-icon-line">
             <Icon name="sparkles" size={14} /> Auto-filled {autoFillSummary}
@@ -297,7 +449,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
             value={filter} onChange={(e) => setFilter(e.target.value)} />}
           <div className="match-list" ref={list}>
             {shown.map(({ a, index }) => {
-              const badge = autoFill?.badges.get(a.name);
+              const badge = badgeMap.get(a.name);
               return (
                 <button type="button" key={a.name} aria-current={active === a}
                   aria-label={"Review " + a.name + (w.isReviewed(a) ? ", reviewed" : "")}
@@ -321,7 +473,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
             {w.isReviewed(active) && <span className="match-done"><Icon name="check" size={14} /> Reviewed</span>}
           </h3>
           <AccountRow key={active.name} advisor={advisor} w={w} account={active} plan={plan}
-            autoFillBadge={autoFill?.badges.get(active.name)} onManualEdit={clearAutoFillBadge} />
+            autoFillBadge={badgeMap.get(active.name)} onEditAccount={editAccount} />
           {issues.length > 0 && <div className="migration-note warning" role="alert">{issues.join(" ")}</div>}
           {plan.warnings.length > 0 && <Diagnostics plan={plan} />}
           <footer className="migration-actions">
@@ -342,7 +494,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
         <BulkAccounts
           w={w}
           plan={plan}
-          badges={autoFill?.badges}
+          badges={badgeMap}
           onEditAccount={editAccount}
           onConfirmReady={(readyAccounts) => {
             w.confirmAccounts(readyAccounts);
@@ -355,17 +507,17 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
   );
 }
 
-function AccountRow({ w, account: a, plan, advisor, autoFillBadge, onManualEdit }: {
+function AccountRow({ w, account: a, plan, advisor, autoFillBadge, onEditAccount }: {
   w: Wizard;
   account: MonarchAccount;
   plan: MonarchPreview;
   advisor: Advisor;
   autoFillBadge?: AutoFillBadge;
-  onManualEdit: (name: string) => void;
+  onEditAccount: (name: string, changes: Partial<AccountMapping>) => void;
 }) {
   const meta = a.metadata;
   const hint = typeHint(a, advisor);
-  const status = advisor.answer(accountQuestions(a).find((q) => q.kind === "closure"));
+  const status = advisor.answer(accountQuestions(a, advisor.provider?.structural_clues === true).find((q) => q.kind === "closure"));
   const likelyClosed = status?.label === "closed" && status.confidence >= (advisor.provider?.minimum ?? 1);
   const closure = meta?.status === "closed" || meta?.closed_label || likelyClosed;
   const local = Object.hasOwn(w.input.mappings, a.name) ? w.input.mappings[a.name] : undefined;
@@ -387,15 +539,7 @@ function AccountRow({ w, account: a, plan, advisor, autoFillBadge, onManualEdit 
   const skipBalances = local?.skip_balances ?? a.skip_balances;
   const positiveDebt = ["credit", "loan", "mortgage"].includes(a.account_type) && (a.latest_balance ?? 0) > 0;
   const patch = (changes: Partial<AccountMapping>) => {
-    const updated = changes.target !== undefined
-      ? { target: changes.target }
-      : { ...local, target, ...changes };
-    const resolutions = { ...w.input.resolutions };
-    if (changes.target !== undefined || changes.before !== undefined) {
-      for (const row of plan.rows) if (row.account_name === a.name) delete resolutions[row.row_index];
-    }
-    onManualEdit(a.name);
-    w.edit({ mappings: { ...w.input.mappings, [a.name]: updated }, resolutions });
+    onEditAccount(a.name, changes);
   };
   const candidates = a.candidates ?? [];
   const selectedHint = candidates.find((c) => c.id === target);
@@ -492,10 +636,12 @@ function AccountRow({ w, account: a, plan, advisor, autoFillBadge, onManualEdit 
                 </span>
               </div>
             )}
-            {hint && <div className="migration-note migration-between">
-              <span className="migration-icon-line"><Icon name="sparkles" size={14} /> Decision API suggests {typeLabel(hint.label)} · {confidence(hint)}</span>
-              {hint.label !== (asset ?? type) && <button className="btn btn-sm" disabled={w.checking || w.stale} onClick={() => patch(typeChoice(hint.label))}>Use {typeLabel(hint.label)}</button>}
-            </div>}
+            {hint && !(autoFillBadge?.typeLabel && autoFillBadge.typeLabel === typeLabel(hint.label)) && (
+              <div className="migration-note migration-between">
+                <span className="migration-icon-line"><Icon name="sparkles" size={14} /> Decision API suggests {typeLabel(hint.label)} · {confidence(hint)}</span>
+                {hint.label !== (asset ?? type) && <button className="btn btn-sm" disabled={w.checking || w.stale} onClick={() => patch(typeChoice(hint.label))}>Use {typeLabel(hint.label)}</button>}
+              </div>
+            )}
             <div className="migration-field-pair">
               <label>Account type
                 <select className="select" aria-label={"Type for " + a.name} value={asset ?? type} onChange={(e) => {
@@ -524,7 +670,11 @@ function AccountRow({ w, account: a, plan, advisor, autoFillBadge, onManualEdit 
                   <input type="date" aria-label={"Closing date for " + a.name} className="input" min={a.to}
                     max={new Date().toISOString().slice(0, 10)} value={local?.closed_on ?? ""}
                     onChange={(e) => patch({ closed_on: e.target.value || null })} />
-                  {meta?.closed_on && meta.closed_on !== local?.closed_on && <button className="btn btn-sm" disabled={w.checking || w.stale} onClick={() => patch({ closed_on: meta.closed_on })}>Use {meta.closed_on}</button>}
+                  {(meta?.suggested_closed_on ?? meta?.closed_on) && (meta?.suggested_closed_on ?? meta?.closed_on) !== local?.closed_on && (
+                    <button className="btn btn-sm" disabled={w.checking || w.stale} onClick={() => patch({ closed_on: (meta?.suggested_closed_on ?? meta?.closed_on)! })}>
+                      Use {meta?.suggested_closed_on ?? meta?.closed_on}
+                    </button>
+                  )}
                   {local?.closed_on && <button className="migration-link" onClick={() => patch({ closed_on: null })}>Clear</button>}
                 </div>
               </details>
@@ -547,7 +697,7 @@ function AccountRow({ w, account: a, plan, advisor, autoFillBadge, onManualEdit 
         {linkFirst && (
           <div className="migration-note warning">
             <p>{prior.name} already holds this history.</p>
-            {selected.connection_id && prior.owner_user_id === selected.owner_user_id && prior.visibility === selected.visibility && !selected.is_hidden &&
+            {!w.previewOnly && !w.example && selected.connection_id && prior.owner_user_id === selected.owner_user_id && prior.visibility === selected.visibility && !selected.is_hidden &&
               <button type="button" className="btn btn-sm" disabled={w.checking} onClick={() => w.attach(prior.id, selected.id)}>Compare before linking</button>}
             <button type="button" className="btn btn-sm btn-ghost" onClick={() => patch({ target: prior.id })}>Keep previous account</button>
           </div>

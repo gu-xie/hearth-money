@@ -501,7 +501,20 @@ pub fn monarch_type_hint(name: &str) -> Option<AccountType> {
         AccountType::Savings
     } else if lower.contains("mortgage") {
         AccountType::Mortgage
-    } else if lower.contains("loan") || lower.contains("line of credit") || lower.contains("heloc")
+    } else if lower.contains("loan")
+        || lower.contains("line of credit")
+        || lower.contains("heloc")
+        || lower.contains("auto finance")
+        || lower.contains("auto financing")
+        || (is_auto
+            && has_word(&[
+                "finance",
+                "financial",
+                "financing",
+                "lending",
+                "credit",
+                "acceptance",
+            ]))
     {
         AccountType::Loan
     } else if lower.contains("vanguard")
@@ -568,17 +581,31 @@ pub fn monarch_asset_kind(name: &str) -> Option<AssetKind> {
     let words: BTreeSet<_> = lower.split(|c: char| !c.is_alphanumeric()).collect();
     let has = |list: &[&str]| list.iter().any(|s| words.contains(s));
     if has(&[
+        "financial",
+        "finance",
+        "financing",
+        "services",
+        "servicing",
+        "capital",
+        "bank",
+        "funding",
+        "lending",
+        "lender",
+        "acceptance",
+        "motors",
+        "credit",
         "loan",
+        "lease",
         "mortgage",
         "heloc",
         "line",
         "debt",
         "card",
-        "credit",
         "savings",
         "checking",
         "fund",
         "insurance",
+        "payment",
     ]) {
         return None;
     }
@@ -664,10 +691,29 @@ pub fn monarch_asset_kind(name: &str) -> Option<AssetKind> {
             .get(digit_len)
             .is_some_and(|b| b.is_ascii_whitespace());
     let has_vehicle_make = has(VEHICLE_MAKES);
+    let has_model_year = words.iter().any(|w| {
+        w.len() == 4
+            && w.bytes().all(|b| b.is_ascii_digit())
+            && w.parse::<u16>().is_ok_and(|y| (1980..=2035).contains(&y))
+    });
+    let explicit_vehicle_word = has(&[
+        "vehicle",
+        "vehicles",
+        "car",
+        "truck",
+        "suv",
+        "sedan",
+        "coupe",
+        "van",
+        "auto",
+        "automobile",
+        "motorcycle",
+    ]);
+    let non_empty_word_count = words.iter().filter(|w| !w.is_empty()).count();
     let starts_with_model_year = digit_len == 4
         && trimmed[..4]
             .parse::<u16>()
-            .is_ok_and(|y| (1900..=2100).contains(&y))
+            .is_ok_and(|y| (1980..=2035).contains(&y))
         && has_vehicle_make;
 
     if has(&["home", "house", "residence", "property", "condo"])
@@ -675,15 +721,7 @@ pub fn monarch_asset_kind(name: &str) -> Option<AssetKind> {
         || lower == "realestate"
     {
         Some(AssetKind::RealEstate)
-    } else if has(&[
-        "vehicle",
-        "vehicles",
-        "car",
-        "truck",
-        "auto",
-        "automobile",
-        "motorcycle",
-    ]) {
+    } else if explicit_vehicle_word {
         Some(AssetKind::Vehicle)
     } else if starts_with_street_num
         && !starts_with_model_year
@@ -691,7 +729,9 @@ pub fn monarch_asset_kind(name: &str) -> Option<AssetKind> {
         && !has(&["rent", "hoa", "utility", "utilities"])
     {
         Some(AssetKind::RealEstate)
-    } else if has_vehicle_make && !has(&["lease", "payment"]) {
+    } else if has_vehicle_make
+        && (has_model_year || explicit_vehicle_word || non_empty_word_count >= 2)
+    {
         Some(AssetKind::Vehicle)
     } else if has(&["valuables", "valuable", "collectibles", "jewelry"]) {
         Some(AssetKind::Valuable)
@@ -921,8 +961,22 @@ mod tests {
             assert_eq!(monarch_asset_kind(name), expected, "{name}");
         }
 
-        assert_eq!(monarch_type_hint("Capital One Auto Finance"), Some(AccountType::Other));
+        assert_eq!(monarch_asset_kind("Toyota Financial Services"), None);
+        assert_eq!(monarch_asset_kind("Capital One Auto Finance"), None);
+        assert_eq!(monarch_asset_kind("Ford Credit"), None);
+        assert_eq!(monarch_asset_kind("Honda Financial"), None);
+        assert_eq!(monarch_asset_kind("Honda"), None);
+        assert_eq!(monarch_asset_kind("Tesla Motors"), None);
+        assert_eq!(monarch_asset_kind("2024 Lexus GX Luxury"), Some(AssetKind::Vehicle));
+        assert_eq!(monarch_asset_kind("2021 Tesla Model Y Long Range"), Some(AssetKind::Vehicle));
+        assert_eq!(monarch_asset_kind("10206 Hunters Run Dr"), Some(AssetKind::RealEstate));
+        assert_eq!(monarch_asset_kind("307 Ringtail Stream"), Some(AssetKind::RealEstate));
+        assert_eq!(monarch_asset_kind("Home Mortgage"), None);
+        assert_eq!(monarch_asset_kind("Auto Loan"), None);
+
+        assert_eq!(monarch_type_hint("Capital One Auto Finance"), Some(AccountType::Loan));
         assert_ne!(monarch_type_hint("Capital One Auto Finance"), Some(AccountType::Credit));
+        assert_eq!(monarch_type_hint("Toyota Financial Services"), None);
         assert_eq!(monarch_type_hint("Mystery Account"), None);
     }
 }
