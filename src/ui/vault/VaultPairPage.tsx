@@ -35,6 +35,7 @@ export const VaultPage: React.FC = () => {
     vaultConnectionPhase,
     connectingVaultName,
     beginVaultConnectionWatch,
+    stopVaultConnectionWatch,
     vaultOverview,
     refreshVaultOverview,
     vaultUpdateProgress,
@@ -363,12 +364,21 @@ export const VaultPage: React.FC = () => {
     setRevokingVaultId(vaultId);
     try {
       await api.revokeVault(vaultId);
+      // M38: Immediately stop any active watchers, clear local active primary, and force a
+      // fresh overview fetch (never reusing a stale pre-revocation in-flight request).
+      stopVaultConnectionWatch();
       clearOptimisticPrimary();
       hadActivePrimaryRef.current = false;
+      setVaults((prev) =>
+        prev.map((v) =>
+          v.id === vaultId ? { ...v, is_primary: false, revoked_at: new Date().toISOString() } : v,
+        ),
+      );
+      setConnected(false);
       setConfirmRevokeId(null);
       clearDataCache();
       pushToast("Vault revoked and disconnected");
-      await loadVaults(false);
+      await loadVaults(false, false, true);
       triggerRefresh();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to revoke vault");

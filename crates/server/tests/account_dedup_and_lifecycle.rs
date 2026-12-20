@@ -65,6 +65,33 @@ fn extract_cookie(headers: &axum::http::HeaderMap) -> String {
         .to_string()
 }
 
+async fn reset_vault_live(app: &Router, cookie: &str, clear_ai_keys: bool) -> (StatusCode, Value) {
+    let (st, _, summary) = send_json(
+        app,
+        Method::GET,
+        "/api/v1/privacy/vault-summary",
+        Some(cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "vault-summary failed: {summary}");
+    let (st, _, res) = send_json(
+        app,
+        Method::POST,
+        "/api/v1/privacy/reset-vault",
+        Some(cookie),
+        Some(json!({
+            "confirm_phrase": "RESET VAULT",
+            "acknowledge_permanent": true,
+            "clear_ai_keys": clear_ai_keys,
+            "expected_vault_instance_id": summary["vault_instance_id"],
+            "expected_vault_generation": summary["vault_generation"]
+        })),
+    )
+    .await;
+    (st, res)
+}
+
 /// Starts a local mock SimpleFIN server serving `/feed/{name}/accounts` from shared mutable payloads.
 async fn start_fake_simplefin(
     feeds: Arc<Mutex<HashMap<String, Value>>>,
@@ -740,18 +767,7 @@ async fn reset_vault_requires_admin_and_exact_confirmation_then_wipes_cleanly() 
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
     // Valid reset without clear_ai_keys wipes financial data & connector secrets, preserves AI key & sessions
-    let (st, _, res) = send_json(
-        &app,
-        Method::POST,
-        "/api/v1/privacy/reset-vault",
-        Some(&cookie_a),
-        Some(json!({
-            "confirm_phrase": "RESET VAULT",
-            "acknowledge_permanent": true,
-            "clear_ai_keys": false
-        })),
-    )
-    .await;
+    let (st, res) = reset_vault_live(&app, &cookie_a, false).await;
     assert_eq!(st, StatusCode::OK, "{res}");
     assert_eq!(res["reset"], true);
     assert_eq!(res["wiped_accounts"], 1);
@@ -771,18 +787,7 @@ async fn reset_vault_requires_admin_and_exact_confirmation_then_wipes_cleanly() 
     assert!(!cats.as_array().unwrap().is_empty(), "default categories must be re-seeded");
 
     // Reset with clear_ai_keys: true also purges AI secrets
-    let (st, _, res2) = send_json(
-        &app,
-        Method::POST,
-        "/api/v1/privacy/reset-vault",
-        Some(&cookie_a),
-        Some(json!({
-            "confirm_phrase": "RESET VAULT",
-            "acknowledge_permanent": true,
-            "clear_ai_keys": true
-        })),
-    )
-    .await;
+    let (st, res2) = reset_vault_live(&app, &cookie_a, true).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(res2["cleared_ai_keys"], true);
     assert!(state.vault.get("ai.insights.api_key").unwrap().is_none());
@@ -1052,14 +1057,7 @@ async fn astra_h1_h2_h3_h4_h5_h7_m8_m13_security_privacy_dedup_and_reset_guards(
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    let (st, _, _) = send_json(
-        &app,
-        Method::POST,
-        "/api/v1/privacy/reset-vault",
-        Some(&cookie_a),
-        Some(json!({ "confirm_phrase": "RESET VAULT", "acknowledge_permanent": true })),
-    )
-    .await;
+    let (st, _) = reset_vault_live(&app, &cookie_a, false).await;
     assert_eq!(st, StatusCode::OK);
     assert!(!state.is_plaid_byo_configured());
     assert!(state.vault.get("plaid.byo.client_id").unwrap().is_none());
@@ -2375,14 +2373,7 @@ async fn astra_r3_hidden_private_links_detached_privacy_merge_conflicts_provenan
     });
     claim_started.notified().await;
 
-    let (st, _, _) = send_json(
-        &app,
-        Method::POST,
-        "/api/v1/privacy/reset-vault",
-        Some(&cookie_admin),
-        Some(json!({ "confirm_phrase": "RESET VAULT", "acknowledge_permanent": true })),
-    )
-    .await;
+    let (st, _) = reset_vault_live(&app, &cookie_admin, false).await;
     assert_eq!(st, StatusCode::OK);
     claim_continue.notify_one();
 
@@ -3138,14 +3129,7 @@ async fn test_astra_round5_privacy_dedup_merge_and_reset_hardening() {
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
     // Reset Vault while categorization is actively blocked in-flight!
-    let (st, _, reset_resp) = send_json(
-        &app,
-        Method::POST,
-        "/api/v1/privacy/reset-vault",
-        Some(&cookie_admin),
-        Some(json!({ "confirm_phrase": "RESET VAULT", "acknowledge_permanent": true })),
-    )
-    .await;
+    let (st, reset_resp) = reset_vault_live(&app, &cookie_admin, false).await;
     assert_eq!(st, StatusCode::OK);
     assert!(reset_resp["wiped_accounts"].as_i64().unwrap() > 0);
     assert!(reset_resp["wiped_transactions"].as_i64().unwrap() >= 14);
@@ -3601,14 +3585,7 @@ async fn test_astra_round6_h30_to_h35_and_m26() {
 
     // Perform TWO consecutive idle resets (zero active watch subscribers) retaining AI settings!
     for _ in 0..2 {
-        let (st, _, _) = send_json(
-            &app,
-            Method::POST,
-            "/api/v1/privacy/reset-vault",
-            Some(&cookie_admin),
-            Some(json!({ "confirm_phrase": "RESET VAULT", "acknowledge_permanent": true, "clear_ai_keys": false })),
-        )
-        .await;
+        let (st, _) = reset_vault_live(&app, &cookie_admin, false).await;
         assert_eq!(st, StatusCode::OK);
     }
 
@@ -3753,14 +3730,7 @@ async fn test_astra_round6_h30_to_h35_and_m26() {
         .await
     });
     h34_entered.notified().await;
-    let (st, _, _) = send_json(
-        &app,
-        Method::POST,
-        "/api/v1/privacy/reset-vault",
-        Some(&cookie_admin),
-        Some(json!({ "confirm_phrase": "RESET VAULT", "acknowledge_permanent": true })),
-    )
-    .await;
+    let (st, _) = reset_vault_live(&app, &cookie_admin, false).await;
     assert_eq!(st, StatusCode::OK);
     h34_release.notify_waiters();
     let (manual_st, _, manual_body) = manual_task.await.unwrap();
@@ -3802,14 +3772,7 @@ async fn test_astra_round6_h30_to_h35_and_m26() {
         let (_, _, cfg1) = send_json(&app1, Method::GET, "/api/v1/connections/plaid/config", Some(&ck), None).await;
         let gen0 = cfg1["vault_generation"].as_u64().unwrap();
         assert_eq!(gen0, 0);
-        let (st, _, _) = send_json(
-            &app1,
-            Method::POST,
-            "/api/v1/privacy/reset-vault",
-            Some(&ck),
-            Some(json!({ "confirm_phrase": "RESET VAULT", "acknowledge_permanent": true })),
-        )
-        .await;
+        let (st, _) = reset_vault_live(&app1, &ck, false).await;
         assert_eq!(st, StatusCode::OK);
         (gen0, ck)
     };
@@ -4400,14 +4363,7 @@ async fn test_astra_round7_h36_to_h40_and_m30_to_m32() {
         .await;
         assert_eq!(st, StatusCode::OK);
         let ck = extract_cookie(&hdrs);
-        let (st, _, res) = send_json(
-            &app2,
-            Method::POST,
-            "/api/v1/privacy/reset-vault",
-            Some(&ck),
-            Some(json!({ "confirm_phrase": "RESET VAULT", "acknowledge_permanent": true })),
-        )
-        .await;
+        let (st, res) = reset_vault_live(&app2, &ck, false).await;
         assert_eq!(st, StatusCode::OK, "M30: upgraded v8 DB must reset cleanly: {res}");
     }
 
@@ -4888,6 +4844,491 @@ async fn test_astra_round8_h41_to_h44_and_m36() {
             .any(|d| d["primary_account_id"] == "a-m36-1" && d["duplicate_account_id"] == "a-m36-2"),
         "M36: USD vs EUR transactions must not satisfy manual duplicate suggestion overlap: {m36_dupes}"
     );
+
+    server_handle.abort();
+}
+
+/// Regression suite covering Astra Round-9 findings (H45–H49):
+/// - H45: Deleting a private account and syncing a replacement external ID (and simultaneous
+///        original + extra ID) preserves Private visibility via detached retained_private markers.
+/// - H46: SimpleFIN balance-sign change flipping inferred account_type (checking -> credit) on a
+///        replacement external ID still preserves Private visibility.
+/// - H47: Undo after feed promotion clears stale external_id so colliding provider IDs never
+///        overwrite restored purchases, and Undo rechecks account visibility (403 if now private).
+/// - H48: Same-state historical matches reserve before fuzzy pending promotion in BOTH input
+///        orders so posted + pending rows at the same merchant never duplicate into 3 rows.
+/// - H49: Reset Vault requires `expected_vault_instance_id` and `expected_vault_generation` from
+///        `vault-summary`, rejecting missing preconditions (400) and mismatched vault/generation (409).
+#[tokio::test]
+async fn test_astra_round9_h45_to_h49() {
+    use hearth_connectors::reconcile::{apply_reconciliation_to_db, ReconcileConfig};
+    use hearth_connectors::ConnectorTransaction;
+
+    let (state, app, cookie_admin, cookie_sam) = setup_household_with_two_users().await;
+    let feeds: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_fake_simplefin(Arc::clone(&feeds)).await;
+
+    let alex_id: String = {
+        let db = state.lock_db().unwrap();
+        db.conn()
+            .query_row("SELECT id FROM users WHERE email = 'alex@household.test'", [], |r| r.get(0))
+            .unwrap()
+    };
+
+    // --- H45: Deleted private account reappearing under replacement + extra external IDs stays Private ---
+    feeds.lock().unwrap().insert(
+        "h45_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h45-old",
+                "name": "Chase Checking 8899",
+                "currency": "USD",
+                "balance": "1000.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Chase", "domain": "chase.com" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (_, _, c_h45) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_sam),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Sam H45",
+            "credentials": { "access_url": format!("{base_url}/feed/h45_feed") }
+        })),
+    )
+    .await;
+    let h45_conn = c_h45["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h45_conn}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, sam_h45) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_sam), None).await;
+    let h45_acct = sam_h45
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["connection_id"] == h45_conn)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h45_acct}"),
+        Some(&cookie_sam),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Delete private account, then sync replacement + original simultaneously!
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/accounts/{h45_acct}"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    feeds.lock().unwrap().insert(
+        "h45_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [
+                {
+                    "id": "sf-h45-replacement",
+                    "name": "Chase Checking 8899",
+                    "currency": "USD",
+                    "balance": "1000.00",
+                    "balance-date": 1739577600,
+                    "org": { "name": "Chase", "domain": "chase.com" },
+                    "transactions": [{
+                        "id": "tx-h45-rep",
+                        "posted": 1739491200,
+                        "amount": "-77.00",
+                        "description": "H45 PRIVATE REPLACEMENT"
+                    }]
+                },
+                {
+                    "id": "sf-h45-old",
+                    "name": "Chase Checking 8899",
+                    "currency": "USD",
+                    "balance": "1000.00",
+                    "balance-date": 1739577600,
+                    "org": { "name": "Chase", "domain": "chase.com" },
+                    "transactions": []
+                }
+            ]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h45_conn}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, admin_h45_accts) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_admin), None).await;
+    assert!(
+        !admin_h45_accts.as_array().unwrap().iter().any(|a| a["connection_id"] == h45_conn),
+        "H45: deleted private account reappearing under replacement ID must stay Private: {admin_h45_accts}"
+    );
+    let (_, _, admin_h45_txs) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_admin), None).await;
+    assert!(!admin_h45_txs.to_string().contains("H45 PRIVATE REPLACEMENT"));
+
+    // --- H46: SimpleFIN balance sign flipping inferred account_type (checking -> credit) stays Private ---
+    feeds.lock().unwrap().insert(
+        "h46_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h46-pos",
+                "name": "Everyday 7171",
+                "currency": "USD",
+                "balance": "250.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Ally Bank", "domain": "ally.com" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (_, _, c_h46) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_sam),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Sam H46",
+            "credentials": { "access_url": format!("{base_url}/feed/h46_feed") }
+        })),
+    )
+    .await;
+    let h46_conn = c_h46["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h46_conn}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, sam_h46) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_sam), None).await;
+    let h46_acct = sam_h46
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["connection_id"] == h46_conn)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h46_acct}"),
+        Some(&cookie_sam),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Replacement ID arrives with negative balance (SimpleFIN infers `credit` instead of `checking`).
+    feeds.lock().unwrap().insert(
+        "h46_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h46-neg",
+                "name": "Everyday 7171",
+                "currency": "USD",
+                "balance": "-120.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Ally Bank", "domain": "ally.com" },
+                "transactions": [{
+                    "id": "tx-h46-neg",
+                    "posted": 1739491200,
+                    "amount": "-88.00",
+                    "description": "H46 NEGATIVE SIGN SECRET"
+                }]
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h46_conn}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, admin_h46_accts) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_admin), None).await;
+    assert!(
+        !admin_h46_accts.as_array().unwrap().iter().any(|a| a["connection_id"] == h46_conn),
+        "H46: balance-sign inferred type change on replacement ID must stay Private: {admin_h46_accts}"
+    );
+    let (_, _, admin_h46_txs) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_admin), None).await;
+    assert!(!admin_h46_txs.to_string().contains("H46 NEGATIVE SIGN SECRET"));
+
+    // --- H47: Undo after feed promotion clears stale external_id & rechecks visibility ---
+    feeds.lock().unwrap().insert(
+        "h47_a".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h47-a",
+                "name": "H47 Joint 3131",
+                "currency": "USD",
+                "balance": "500.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Chase", "domain": "chase.com" },
+                "transactions": [{
+                    "id": "123",
+                    "posted": 1739145600,
+                    "amount": "-10.00",
+                    "description": "H47 BAKERY"
+                }]
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "h47_b".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h47-b",
+                "name": "H47 Joint 3131",
+                "currency": "USD",
+                "balance": "500.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Chase", "domain": "chase.com" },
+                "transactions": [{
+                    "id": "123",
+                    "posted": 1739491200,
+                    "amount": "-99.00",
+                    "description": "H47 HARDWARE"
+                }]
+            }]
+        }),
+    );
+    let (_, _, h47_ca) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H47 A",
+            "credentials": { "access_url": format!("{base_url}/feed/h47_a") }
+        })),
+    )
+    .await;
+    let h47_conn_a = h47_ca["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h47_conn_a}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, h47_cb) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_sam),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H47 B",
+            "credentials": { "access_url": format!("{base_url}/feed/h47_b") }
+        })),
+    )
+    .await;
+    let h47_conn_b = h47_cb["id"].as_str().unwrap().to_string();
+    let (st, _, h47_sb) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h47_conn_b}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h47_sb["deduplicated_accounts"], 1);
+
+    // Delete Bakery (creating an undo snapshot), then disconnect A (promoting B), then Undo!
+    let (h47_acct_id, h47_tx_id): (String, String) = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT t.account_id, t.id FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE a.connection_id = ?1",
+            [&h47_conn_a],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/transactions/{h47_tx_id}"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/connections/{h47_conn_a}"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::POST, "/api/v1/undo", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    // Sync promoted Feed B with colliding external_id '123' (-$99 Hardware) -> Bakery MUST NOT be overwritten!
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h47_conn_b}/sync"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h47_rows: Vec<(i64, String)> = {
+        let db = state.lock_db().unwrap();
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT amount_cents, raw_name FROM transactions WHERE account_id = ?1 ORDER BY amount_cents ASC")
+            .unwrap();
+        stmt.query_map([&h47_acct_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        h47_rows,
+        vec![
+            (-9900, "H47 HARDWARE".to_string()),
+            (-1000, "H47 BAKERY".to_string()),
+        ],
+        "H47: Undo after promotion must clear stale external_id so Hardware never overwrites Bakery: {h47_rows:?}"
+    );
+
+    // H47b: Sam deletes a transaction on Alex's shared account -> Alex makes account private -> Sam's Undo is 403!
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/transactions/{h47_tx_id}"), Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h47_acct_id}"),
+        Some(&cookie_admin),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::POST, "/api/v1/undo", Some(&cookie_sam), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "H47: Undo must recheck visibility and reject private account restore");
+
+    // --- H48: Same-state historical matches reserve before fuzzy pending promotion in BOTH orders ---
+    for (suffix, reverse_order) in [("fwd", false), ("rev", true)] {
+        let acct = format!("a-h48-{suffix}");
+        let posted_id = format!("t-h48-posted-{suffix}");
+        let pending_id = format!("t-h48-pending-{suffix}");
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, created_at, updated_at)
+             VALUES (?1, ?2, 'shared', 'H48 Card', 'Chase', 'credit', 'USD', -2000, 0, 0, 0, '2025-12-01T00:00:00Z', '2025-12-01T00:00:00Z')",
+            rusqlite::params![&acct, &alex_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, is_pending, is_hidden, is_reviewed, created_at, updated_at)
+             VALUES (?1, ?2, NULL, ?3, '2025-12-10', -1000, 'USD', 'CAFE', 'Cafe', 'dec10-note', 0, 0, 0, '2025-12-10T00:00:00Z', '2025-12-10T00:00:00Z'),
+                    (?4, ?2, NULL, ?5, '2025-12-11', -1000, 'USD', 'CAFE', 'Cafe', 'dec11-note', 1, 0, 0, '2025-12-11T00:00:00Z', '2025-12-11T00:00:00Z')",
+            rusqlite::params![&posted_id, &acct, format!("fp-p-{suffix}"), &pending_id, format!("fp-pend-{suffix}")],
+        )
+        .unwrap();
+        let mut batch = vec![
+            ConnectorTransaction {
+                external_id: Some(format!("B10-{suffix}")),
+                account_external_id: "ext".to_string(),
+                posted_date: "2025-12-10".to_string(),
+                authorized_date: None,
+                amount_cents: -1000,
+                currency: "USD".to_string(),
+                raw_name: "CAFE".to_string(),
+                merchant_name: "Cafe".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: Vec::new(),
+            },
+            ConnectorTransaction {
+                external_id: Some(format!("B11-{suffix}")),
+                account_external_id: "ext".to_string(),
+                posted_date: "2025-12-11".to_string(),
+                authorized_date: None,
+                amount_cents: -1000,
+                currency: "USD".to_string(),
+                raw_name: "CAFE".to_string(),
+                merchant_name: "Cafe".to_string(),
+                is_pending: true,
+                category_hint: None,
+                notes: None,
+                tags: Vec::new(),
+            },
+        ];
+        if reverse_order {
+            batch.reverse();
+        }
+        let sum = apply_reconciliation_to_db(conn, &acct, &batch, &[], &ReconcileConfig::default()).unwrap();
+        assert_eq!(sum.inserted, 0, "H48 ({suffix}): must NOT duplicate into a 3rd row: {sum:?}");
+        assert_eq!(sum.promoted_pending, 0, "H48 ({suffix}): must NOT hijack Dec 11 pending row for Dec 10 posted: {sum:?}");
+        // Verify annotations and rebound external_ids stay on the right rows + pending removal works!
+        let sum_rem = apply_reconciliation_to_db(
+            conn,
+            &acct,
+            &[],
+            &[format!("B11-{suffix}")],
+            &ReconcileConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(sum_rem.removed, 1, "H48 ({suffix}): pending B11 must remove cleanly");
+        let remaining: Vec<(String, String, Option<String>)> = conn
+            .prepare("SELECT id, notes, external_id FROM transactions WHERE account_id = ?1")
+            .unwrap()
+            .query_map([&acct], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            remaining,
+            vec![(posted_id, "dec10-note".to_string(), Some(format!("B10-{suffix}")))],
+            "H48 ({suffix}): posted Dec 10 row must keep its note and rebound ID: {remaining:?}"
+        );
+    }
+
+    // --- H49: Reset Vault requires valid vault_instance_id & vault_generation precondition ---
+    let (_, _, sum_a) = send_json(&app, Method::GET, "/api/v1/privacy/vault-summary", Some(&cookie_admin), None).await;
+    let inst_a = sum_a["vault_instance_id"].as_str().unwrap().to_string();
+    let gen_a = sum_a["vault_generation"].as_u64().unwrap();
+
+    // Missing precondition -> 400 Bad Request
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/privacy/reset-vault",
+        Some(&cookie_admin),
+        Some(json!({ "confirm_phrase": "RESET VAULT", "acknowledge_permanent": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "H49: missing reset precondition must return 400");
+
+    // Different newly paired vault instance (Vault B) rejects Vault A's precondition with 409!
+    let (state_b, app_b, cookie_b_admin, _) = setup_household_with_two_users().await;
+    {
+        let db_b = state_b.lock_db().unwrap();
+        let u_b: String = db_b
+            .conn()
+            .query_row("SELECT id FROM users WHERE email = 'alex@household.test'", [], |r| r.get(0))
+            .unwrap();
+        db_b.conn()
+            .execute(
+                "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, created_at, updated_at)
+                 VALUES ('a-vault-b', ?1, 'shared', 'Vault B Checking', 'Chase', 'checking', 'USD', 50000, 1, 0, 0, '2025-12-01T00:00:00Z', '2025-12-01T00:00:00Z')",
+                [&u_b],
+            )
+            .unwrap();
+    }
+    let (st, _, _) = send_json(
+        &app_b,
+        Method::POST,
+        "/api/v1/privacy/reset-vault",
+        Some(&cookie_b_admin),
+        Some(json!({
+            "confirm_phrase": "RESET VAULT",
+            "acknowledge_permanent": true,
+            "expected_vault_instance_id": inst_a,
+            "expected_vault_generation": gen_a
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "H49: Vault B must reject Vault A's reset precondition with 409");
+    let b_accts: i64 = state_b
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(b_accts, 1, "H49: Vault B's data must remain untouched");
+
+    // Stale generation on the same vault after a reset also returns 409!
+    let (st, _) = reset_vault_live(&app, &cookie_admin, false).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/privacy/reset-vault",
+        Some(&cookie_admin),
+        Some(json!({
+            "confirm_phrase": "RESET VAULT",
+            "acknowledge_permanent": true,
+            "expected_vault_instance_id": inst_a,
+            "expected_vault_generation": gen_a
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "H49: replaying pre-reset generation must return 409");
 
     server_handle.abort();
 }

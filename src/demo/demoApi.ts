@@ -76,6 +76,7 @@ interface OpUndoEntry {
 interface DemoState {
   migration: ReturnType<typeof emptyMigration>;
   currentUserId: string;
+  demoVaultGeneration?: number;
   localOnlyMode: boolean;
   syncSettings: SyncSettings;
   plaidByoConfigured: boolean;
@@ -3432,6 +3433,8 @@ export const demoApi = {
 
   async getVaultSummary(): Promise<VaultResetSummary> {
     return {
+      vault_instance_id: "demo-vault-instance",
+      vault_generation: state.demoVaultGeneration ?? 0,
       accounts: state.accounts.length,
       transactions: state.transactions.length,
       connections: state.connections.length,
@@ -3445,11 +3448,23 @@ export const demoApi = {
     confirm_phrase: string;
     acknowledge_permanent: boolean;
     clear_ai_keys?: boolean;
+    expected_vault_instance_id: string;
+    expected_vault_generation: number;
   }): Promise<ResetVaultResult> {
     const caller = state.users.find((u) => u.id === state.currentUserId);
     if (!caller || caller.role !== "admin") {
       throw new Error("admin privileges required");
     }
+    const currentGen = state.demoVaultGeneration ?? 0;
+    if (
+      payload.expected_vault_instance_id !== "demo-vault-instance" ||
+      payload.expected_vault_generation !== currentGen
+    ) {
+      throw new Error(
+        "The target vault changed or was already reset since confirmation opened. Reload vault summary and confirm again.",
+      );
+    }
+    state.demoVaultGeneration = currentGen + 1;
     if (!payload.acknowledge_permanent || payload.confirm_phrase !== "RESET VAULT") {
       throw new Error('Explicit confirmation required: set acknowledge_permanent=true and exact confirm_phrase="RESET VAULT".');
     }

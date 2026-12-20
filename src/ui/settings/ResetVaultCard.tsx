@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { api } from "../../contracts/api";
 import type { VaultResetSummary } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
@@ -16,14 +16,18 @@ export const ResetVaultCard: React.FC<ResetVaultCardProps> = ({
   disabled = false,
   disabledReason,
 }) => {
-  const { currentUser, demoMode, pushToast, triggerRefresh } = useApp();
+  const { currentUser, demoMode, pushToast, triggerRefresh, vaultOverview } = useApp();
   const isAdmin = currentUser?.role === "admin";
+  const activePrimaryVaultId =
+    vaultOverview?.vaults.find((v) => v.is_primary && !v.revoked_at)?.id ?? null;
 
   const [modalOpen, setModalOpen] = useState(false);
+  const [summaryReloadTick, setSummaryReloadTick] = useState(0);
   const [loadingSummary, setLoadingSummary] = useState(false);
   const [summary, setSummary] = useState<VaultResetSummary | null>(null);
   const [summaryError, setSummaryError] = useState<string | null>(null);
   const [exportingBackup, setExportingBackup] = useState(false);
+  const openedPrimaryIdRef = useRef<string | null>(null);
 
   const [ackPermanent, setAckPermanent] = useState(false);
   const [ackBackup, setAckBackup] = useState(false);
@@ -37,6 +41,7 @@ export const ResetVaultCard: React.FC<ResetVaultCardProps> = ({
     let active = true;
     setLoadingSummary(true);
     setSummaryError(null);
+    setSummary(null);
     api
       .getVaultSummary()
       .then((res) => {
@@ -54,7 +59,24 @@ export const ResetVaultCard: React.FC<ResetVaultCardProps> = ({
     return () => {
       active = false;
     };
-  }, [modalOpen]);
+  }, [modalOpen, summaryReloadTick]);
+
+  // H49: If the household's active primary vault changes while the reset modal is open,
+  // clear all confirmation inputs and reload the new target's summary/precondition.
+  useEffect(() => {
+    if (!modalOpen) return;
+    if (openedPrimaryIdRef.current !== activePrimaryVaultId) {
+      openedPrimaryIdRef.current = activePrimaryVaultId;
+      setAckPermanent(false);
+      setAckBackup(false);
+      setConfirmPhrase("");
+      setSummary(null);
+      setResetError(
+        "The connected Privacy Vault changed. Review the updated summary and confirm again before resetting.",
+      );
+      setSummaryReloadTick((t) => t + 1);
+    }
+  }, [modalOpen, activePrimaryVaultId]);
 
   useEffect(() => {
     if (!modalOpen) return;
@@ -70,10 +92,13 @@ export const ResetVaultCard: React.FC<ResetVaultCardProps> = ({
   if (!isAdmin) return null;
 
   const openModal = () => {
+    openedPrimaryIdRef.current = activePrimaryVaultId;
     setAckPermanent(false);
     setAckBackup(false);
     setClearAiKeys(false);
     setConfirmPhrase("");
+    setSummary(null);
+    setSummaryError(null);
     setResetError(null);
     setModalOpen(true);
   };
@@ -83,7 +108,14 @@ export const ResetVaultCard: React.FC<ResetVaultCardProps> = ({
     setModalOpen(false);
   };
 
+  const hasValidPrecondition =
+    Boolean(summary?.vault_instance_id) &&
+    typeof summary?.vault_generation === "number" &&
+    !loadingSummary &&
+    !summaryError;
+
   const canSubmit =
+    hasValidPrecondition &&
     ackPermanent &&
     ackBackup &&
     confirmPhrase === REQUIRED_PHRASE &&
@@ -144,7 +176,7 @@ export const ResetVaultCard: React.FC<ResetVaultCardProps> = ({
 
   const handleReset = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canSubmit) return;
+    if (!canSubmit || !summary) return;
     setResetting(true);
     setResetError(null);
     try {
@@ -152,6 +184,8 @@ export const ResetVaultCard: React.FC<ResetVaultCardProps> = ({
         confirm_phrase: confirmPhrase,
         acknowledge_permanent: true,
         clear_ai_keys: clearAiKeys,
+        expected_vault_instance_id: summary.vault_instance_id,
+        expected_vault_generation: summary.vault_generation,
       });
       clearDataCache();
       setModalOpen(false);

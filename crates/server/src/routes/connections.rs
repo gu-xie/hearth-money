@@ -1357,7 +1357,11 @@ fn find_cross_connection_duplicate(
         if !cand.currency.eq_ignore_ascii_case(&acct.currency) {
             continue;
         }
-        if cand.account_type != inc_type {
+        let type_matches = cand.account_type == inc_type;
+        // Strict account-type matching is required for automatic linking, while same-owner
+        // private accounts still contribute conservative privacy evidence across unstable
+        // inferred SimpleFIN account types (e.g. balance sign flipping checking <-> credit, H46).
+        if !type_matches && !is_own_private {
             continue;
         }
         if !institutions_match(&cand.institution_name, &acct.institution_name) {
@@ -1399,19 +1403,59 @@ fn find_cross_connection_duplicate(
             if is_own_private {
                 any_matched_private = true;
             }
-            if !same_conn && !claimed_targets.contains(&cand.id) {
+            if type_matches && !same_conn && !claimed_targets.contains(&cand.id) {
                 unclaimed_matches.push((cand, r));
             }
         }
     }
 
+    // H45: Also evaluate detached same-owner retained/separated private link markers for
+    // conservative privacy evidence so a deleted private account reappearing under a
+    // replacement or additional external ID never defaults to Shared.
+    if !any_matched_private {
+        let mut marker_stmt = conn.prepare(
+            "SELECT l.source_name, l.source_institution, l.source_mask
+             FROM connection_account_links l
+             JOIN connections c ON c.id = l.connection_id
+             WHERE c.owner_user_id = ?1
+               AND l.match_reason IN ('retained_private', 'user_separated_private')",
+        )?;
+        let markers: Vec<(Option<String>, Option<String>, Option<String>)> = marker_stmt
+            .query_map([&record.owner_user_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (src_name, src_inst, src_mask) in markers {
+            let inst_ok = src_inst
+                .as_deref()
+                .is_some_and(|si| institutions_match(si, &acct.institution_name));
+            if !inst_ok {
+                continue;
+            }
+            let marker_mask = extract_last4_mask(
+                src_mask.as_deref(),
+                src_name.as_deref().unwrap_or(""),
+            );
+            if let (Some(a), Some(b)) = (&inc_mask, &marker_mask) {
+                if a != b {
+                    continue;
+                }
+            }
+            let marker_label = normalize_account_label(src_name.as_deref().unwrap_or(""));
+            let mask_ok = matches!((&inc_mask, &marker_mask), (Some(a), Some(b)) if a == b);
+            let name_ok = !inc_label.is_empty() && inc_label.len() >= 4 && inc_label == marker_label;
+            if mask_ok || name_ok {
+                any_matched_private = true;
+                break;
+            }
+        }
+    }
+
     // Require an unambiguous unique match across ALL matching targets (claimed or unclaimed)
-    // so previously claimed private accounts (e.g. provider replaced external_id or emitted
-    // a second matching external_id) still constrain fallback visibility to Private (H30/H36).
+    // so previously claimed or retained private accounts still constrain fallback visibility
+    // to Private (H30/H36/H41/H45/H46).
     if total_matches == 1 && unclaimed_matches.len() == 1 {
         let (cand, reason) = unclaimed_matches.into_iter().next().unwrap();
         Ok(DedupLookupResult::Unique(Box::new(cand), reason))
-    } else if total_matches > 0 {
+    } else if total_matches > 0 || any_matched_private {
         Ok(DedupLookupResult::Ambiguous {
             any_private: any_matched_private,
         })

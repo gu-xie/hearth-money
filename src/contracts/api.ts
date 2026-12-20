@@ -864,6 +864,8 @@ export const api = {
     confirm_phrase: string;
     acknowledge_permanent: boolean;
     clear_ai_keys?: boolean;
+    expected_vault_instance_id: string;
+    expected_vault_generation: number;
   }): Promise<ResetVaultResult> =>
     withFallback(
       () =>

@@ -192,6 +192,7 @@ interface AppContextValue {
   vaultConnectionPhase: VaultConnectionPhase;
   connectingVaultName: string | null;
   beginVaultConnectionWatch: (deviceName?: string) => void;
+  stopVaultConnectionWatch: () => void;
   vaultOverview: VaultListResponse | null;
   refreshVaultOverview: (options?: {
     refresh?: boolean;
@@ -697,6 +698,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     },
     [],
   );
+
+  const stopVaultConnectionWatch = useCallback(() => {
+    vaultWatchSeqRef.current += 1;
+    vaultUpdateWatchSeqRef.current += 1;
+    setVaultConnectionPhase("idle");
+    setConnectingVaultName(null);
+  }, []);
 
   const beginVaultConnectionWatch = useCallback(
     (deviceName?: string) => {
@@ -1316,6 +1324,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
         vaultConnectionPhase,
         connectingVaultName,
         beginVaultConnectionWatch,
+        stopVaultConnectionWatch,
         vaultOverview,
         refreshVaultOverview,
         vaultUpdateProgress,

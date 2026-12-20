@@ -1072,16 +1072,134 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
       }),
     );
     await new Promise((r) => setTimeout(r, 30));
-    // Must still NOT have switched to stale online state
+    // M39: Assert BOTH toast variants AND absence of Online badge after stale watcher response!
+    expect(screen.queryByText(/Preempt Mac" is online/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/is online and connected/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Online$/)).not.toBeInTheDocument();
 
     // Subsequent ordinary refresh (without manual focus) still executes and transitions online!
+    const fetchesBeforeRecovery = vaultFetches;
     vaultOnlineNow = true;
     await waitFor(
       () => {
+        expect(vaultFetches).toBeGreaterThan(fetchesBeforeRecovery);
         expect(screen.getAllByText(/Online/).length).toBeGreaterThan(0);
       },
       { timeout: 3000 },
     );
+  });
+
+  it("M38: revoking a vault ignores a delayed pre-revocation online overview response", async () => {
+    setDemoAdapterMode(false);
+    window.location.hash = "#/vault";
+    let revoked = false;
+    let resolveDelayedRefresh: ((res: Response) => void) | null = null;
+    let vaultFetches = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/auth/status")) {
+          return Promise.resolve(
+            jsonResponse({
+              edition: "saas",
+              auth_mode: "google_oauth",
+              setup_required: false,
+              vault_locked: false,
+              demo_mode: false,
+              current_user: {
+                id: "u1",
+                email: "alex@example.com",
+                display_name: "Alex",
+                role: "admin",
+                platform_role: "user",
+                created_at: "2026-12-01T00:00:00Z",
+                updated_at: "2026-12-01T00:00:00Z",
+              },
+            }),
+          );
+        }
+        if (url.endsWith("/vaults/v-live") && init?.method === "DELETE") {
+          revoked = true;
+          return Promise.resolve(jsonResponse({ ok: true }));
+        }
+        if (url.includes("/vaults")) {
+          vaultFetches += 1;
+          // Hold the manual Refresh call (fetch #3, ?refresh=1) until AFTER revoke finishes
+          if (url.includes("refresh=1")) {
+            return new Promise<Response>((resolve) => {
+              resolveDelayedRefresh = resolve;
+            });
+          }
+          return Promise.resolve(
+            jsonResponse({
+              connected: !revoked,
+              vaults: revoked
+                ? []
+                : [
+                    {
+                      id: "v-live",
+                      household_id: "hh-1",
+                      device_name: "Live Mac",
+                      os: "macos",
+                      app_version: "0.14.3",
+                      is_primary: true,
+                      last_seen_at: "2026-12-20T00:00:00Z",
+                      revoked_at: null,
+                      created_at: "2026-12-20T00:00:00Z",
+                      connected: true,
+                    },
+                  ],
+            }),
+          );
+        }
+        if (url.endsWith("/household/users")) return Promise.resolve(jsonResponse([]));
+        if (url.includes("/transactions")) return Promise.resolve(jsonResponse([]));
+        if (url.endsWith("/sandbox/status")) {
+          return Promise.resolve(jsonResponse({ has_sample_data: false }));
+        }
+        return Promise.resolve(jsonResponse({}));
+      }),
+    );
+
+    render(<App />);
+    expect(await screen.findByText("Live Mac")).toBeInTheDocument();
+
+    // Start a slow manual Refresh before revoking
+    fireEvent.click(screen.getByRole("button", { name: /Refresh|Check/i }));
+    await waitFor(() => {
+      expect(resolveDelayedRefresh).not.toBeNull();
+    });
+
+    // Revoke the vault while that earlier refresh is still in flight
+    fireEvent.click(screen.getByRole("button", { name: /Revoke/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Confirm Revoke/i }));
+    expect(await screen.findByText(/No Privacy Vault is paired yet/)).toBeInTheDocument();
+
+    // Release the delayed pre-revocation response reporting Live Mac online -> MUST NOT restore it!
+    resolveDelayedRefresh!(
+      jsonResponse({
+        connected: true,
+        vaults: [
+          {
+            id: "v-live",
+            household_id: "hh-1",
+            device_name: "Live Mac",
+            os: "macos",
+            app_version: "0.14.3",
+            is_primary: true,
+            last_seen_at: "2026-12-20T00:00:00Z",
+            revoked_at: null,
+            created_at: "2026-12-20T00:00:00Z",
+            connected: true,
+          },
+        ],
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.getByText(/No Privacy Vault is paired yet/)).toBeInTheDocument();
+    expect(screen.queryByText("Live Mac")).not.toBeInTheDocument();
+    expect(vaultFetches).toBeGreaterThanOrEqual(3);
   });
 });

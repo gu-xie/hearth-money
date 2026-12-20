@@ -95,6 +95,8 @@ async fn set_local_only_mode(
 
 #[derive(Debug, Serialize)]
 struct VaultSummaryResponse {
+    vault_instance_id: String,
+    vault_generation: u64,
     accounts: i64,
     transactions: i64,
     connections: i64,
@@ -115,6 +117,8 @@ async fn get_vault_summary(
         Ok(conn.query_row(&sql, [], |r| r.get(0))?)
     };
     Ok(Json(VaultSummaryResponse {
+        vault_instance_id: state.vault_instance_id().to_string(),
+        vault_generation: state.vault_generation(),
         accounts: count("accounts")?,
         transactions: count("transactions")?,
         connections: count("connections")?,
@@ -130,6 +134,10 @@ struct ResetVaultRequest {
     acknowledge_permanent: bool,
     #[serde(default)]
     clear_ai_keys: bool,
+    #[serde(default)]
+    expected_vault_instance_id: Option<String>,
+    #[serde(default)]
+    expected_vault_generation: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -153,10 +161,45 @@ async fn reset_vault(
             "Explicit confirmation required: set acknowledge_permanent=true and exact confirm_phrase=\"RESET VAULT\".",
         ));
     }
+    let expected_instance_id = req
+        .expected_vault_instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "Reset confirmation must include expected_vault_instance_id and expected_vault_generation from vault-summary.",
+            )
+        })?;
+    let expected_generation = req.expected_vault_generation.ok_or_else(|| {
+        ApiError::bad_request(
+            "Reset confirmation must include expected_vault_instance_id and expected_vault_generation from vault-summary.",
+        )
+    })?;
 
     let (wiped_accounts, wiped_transactions, wiped_connections, wiped_imports) = {
         let mut db = state.lock_db()?;
         let tx = db.conn_mut().transaction()?;
+        use rusqlite::OptionalExtension;
+        let live_instance_id: String = tx.query_row(
+            "SELECT value FROM vault_state WHERE key = 'vault_instance_id'",
+            [],
+            |r| r.get(0),
+        )?;
+        let live_generation: u64 = tx
+            .query_row(
+                "SELECT value FROM vault_state WHERE key = 'vault_generation'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        if live_instance_id != expected_instance_id || live_generation != expected_generation {
+            return Err(ApiError::conflict(
+                "The target vault changed or was already reset since confirmation opened. Reload vault summary and confirm again.",
+            ));
+        }
         let count_in = |table: &str| -> ApiResult<i64> {
             let sql = format!("SELECT COUNT(*) FROM {table}");
             Ok(tx.query_row(&sql, [], |r| r.get(0))?)

@@ -682,6 +682,8 @@ export interface DeleteConnectionResult {
 }
 
 export interface VaultResetSummary {
+  vault_instance_id: string;
+  vault_generation: number;
   accounts: number;
   transactions: number;
   connections: number;

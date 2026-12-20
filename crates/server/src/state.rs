@@ -97,6 +97,8 @@ pub struct AppStateInner {
     pub cloud_relay: Option<CloudRelayConfig>,
     /// Cached flag indicating whether shared BYO Plaid credentials are saved in SQLCipher.
     pub plaid_byo_configured: AtomicBool,
+    /// Persistent unique identifier for this physical SQLCipher vault instance (stored in `vault_state`).
+    pub vault_instance_id: String,
     /// Monotonic generation bumped inside the DB lock on every vault reset so in-flight
     /// async credential workflows (SimpleFIN claim / Plaid exchange) and queued background
     /// categorization work can never commit stale data or keep calling AI after a reset.
@@ -213,12 +215,22 @@ impl AppState {
             }
         }
 
-        let persisted_gen: u64 = {
+        let (vault_instance_id, persisted_gen): (String, u64) = {
             use rusqlite::OptionalExtension;
             let guard = db
                 .lock()
                 .map_err(|_| anyhow::anyhow!("database lock poisoned during startup"))?;
-            match guard
+            let generated_id = uuid::Uuid::new_v4().to_string();
+            guard.conn().execute(
+                "INSERT OR IGNORE INTO vault_state (key, value) VALUES ('vault_instance_id', ?1)",
+                [&generated_id],
+            )?;
+            let instance_id: String = guard.conn().query_row(
+                "SELECT value FROM vault_state WHERE key = 'vault_instance_id'",
+                [],
+                |r| r.get(0),
+            )?;
+            let gen = match guard
                 .conn()
                 .query_row(
                     "SELECT value FROM vault_state WHERE key = 'vault_generation'",
@@ -231,7 +243,8 @@ impl AppState {
                     anyhow::anyhow!("invalid persisted vault_generation '{raw}': {err}")
                 })?,
                 None => 0,
-            }
+            };
+            (instance_id, gen)
         };
 
         let decision_provider =
@@ -256,6 +269,7 @@ impl AppState {
             tunnel_auth_secret,
             cloud_relay,
             plaid_byo_configured: AtomicBool::new(plaid_byo_configured),
+            vault_instance_id,
             vault_generation: AtomicU64::new(persisted_gen),
             vault_generation_tx,
             decision_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
@@ -365,6 +379,10 @@ impl AppState {
 
     pub fn set_plaid_byo_configured(&self, configured: bool) {
         self.plaid_byo_configured.store(configured, Ordering::Relaxed);
+    }
+
+    pub fn vault_instance_id(&self) -> &str {
+        &self.vault_instance_id
     }
 
     pub fn vault_generation(&self) -> u64 {

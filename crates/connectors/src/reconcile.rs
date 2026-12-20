@@ -348,7 +348,7 @@ fn plan_with_imports(
             pending.push(t);
         }
     }
-    let mut decisions = Vec::with_capacity(incoming.len());
+    let mut decisions_by_row: Vec<Option<ReconcileDecision>> = vec![None; incoming.len()];
     let mut summary = ReconcileSummary::default();
     let mut matched_existing_ids: HashSet<String> = HashSet::new();
     let mut rebound_external_ids: HashSet<String> = HashSet::new();
@@ -371,6 +371,11 @@ fn plan_with_imports(
             .or_insert(0) += 1;
     }
 
+    // Pass 1 (H48): Resolve Stage 1 exact (account_id, external_id) matches AND reserve
+    // same-state (ex.is_pending == inc.is_pending) Stage 3a/3b historical matches across the
+    // canonical batch BEFORE Stage 2 fuzzy pending promotion runs, so an incoming posted row
+    // that already exists as posted can never hijack an unrelated pending row in either order.
+    let mut pass1_resolved: Vec<bool> = vec![false; incoming.len()];
     for (row, inc) in incoming.iter().enumerate() {
         if inc
             .external_id
@@ -379,6 +384,7 @@ fn plan_with_imports(
             .is_some_and(|last| *last != row)
         {
             summary.skipped_duplicates += 1;
+            pass1_resolved[row] = true;
             continue;
         }
         let fp = compute_fingerprint(
@@ -402,7 +408,7 @@ fn plan_with_imports(
                     || ex.raw_name != inc.raw_name;
                 if changed {
                     summary.updated_in_place += 1;
-                    decisions.push(ReconcileDecision {
+                    decisions_by_row[row] = Some(ReconcileDecision {
                         incoming: inc.clone(),
                         action: ReconcileAction::UpdateInPlace {
                             existing_id: ex.id.clone(),
@@ -411,7 +417,7 @@ fn plan_with_imports(
                     });
                 } else {
                     summary.skipped_duplicates += 1;
-                    decisions.push(ReconcileDecision {
+                    decisions_by_row[row] = Some(ReconcileDecision {
                         incoming: inc.clone(),
                         action: ReconcileAction::SkipDuplicate {
                             existing_id: ex.id.clone(),
@@ -420,9 +426,157 @@ fn plan_with_imports(
                         },
                     });
                 }
+                pass1_resolved[row] = true;
                 continue;
             }
         }
+
+        // Same-state Stage 3a/3b reservation (posted <-> posted, pending <-> pending).
+        let raw_fp = compute_fingerprint(
+            account_id,
+            &inc.posted_date,
+            inc.amount_cents,
+            &inc.raw_name,
+        );
+        let same_state_overlaps = by_date_amount
+            .get(&(
+                inc.posted_date.as_str(),
+                inc.amount_cents,
+                inc.currency.as_str(),
+            ))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|t| {
+                t.is_pending == inc.is_pending
+                    && !(matched_existing_ids.contains(&t.id)
+                        || (imported.contains(&t.id)
+                            && t.external_id.is_some()
+                            && inc.external_id.is_some()))
+            });
+        let has_merchant = !normalize_merchant(if inc.merchant_name.is_empty() {
+            &inc.raw_name
+        } else {
+            &inc.merchant_name
+        })
+        .is_empty();
+        let has_statement = !normalize_merchant(&inc.raw_name).is_empty();
+        let fp_matches: Vec<&Transaction> = same_state_overlaps
+            .clone()
+            .filter(|t| {
+                (has_merchant
+                    && (t.fingerprint == fp
+                        || compute_fingerprint(
+                            account_id,
+                            &t.posted_date,
+                            t.amount_cents,
+                            &t.merchant_name,
+                        ) == fp))
+                    || (has_statement
+                        && (t.fingerprint == raw_fp
+                            || compute_fingerprint(
+                                account_id,
+                                &t.posted_date,
+                                t.amount_cents,
+                                &t.raw_name,
+                            ) == raw_fp))
+            })
+            .collect();
+        if let Some(&ex) = fp_matches.first() {
+            matched_existing_ids.insert(ex.id.clone());
+            summary.skipped_duplicates += 1;
+            let bucket_count = incoming_bucket_counts
+                .get(&(
+                    inc.posted_date.as_str(),
+                    inc.amount_cents,
+                    inc.currency.as_str(),
+                ))
+                .copied()
+                .unwrap_or(0);
+            let rebind_external_id = !imported.contains(&ex.id)
+                && ex.external_id.is_none()
+                && fp_matches.len() == 1
+                && bucket_count == 1
+                && inc
+                    .external_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|bank_id| {
+                        !by_external.contains_key(bank_id)
+                            && rebound_external_ids.insert(bank_id.to_string())
+                    });
+            decisions_by_row[row] = Some(ReconcileDecision {
+                incoming: inc.clone(),
+                action: ReconcileAction::SkipDuplicate {
+                    existing_id: ex.id.clone(),
+                    stage: MatchStage::FingerprintOverlap,
+                    rebind_external_id,
+                },
+            });
+            pass1_resolved[row] = true;
+            continue;
+        }
+
+        let fuzzy_matches: Vec<&Transaction> = same_state_overlaps
+            .into_iter()
+            .filter(|t| {
+                let sim = merchant_similarity(&t.merchant_name, &inc.merchant_name)
+                    .max(merchant_similarity(&t.raw_name, &inc.raw_name))
+                    .max(merchant_similarity(&t.merchant_name, &inc.raw_name));
+                sim >= config.min_cross_connector_similarity
+            })
+            .collect();
+        if let Some(&ex) = fuzzy_matches.first() {
+            matched_existing_ids.insert(ex.id.clone());
+            summary.skipped_duplicates += 1;
+            let bucket_count = incoming_bucket_counts
+                .get(&(
+                    inc.posted_date.as_str(),
+                    inc.amount_cents,
+                    inc.currency.as_str(),
+                ))
+                .copied()
+                .unwrap_or(0);
+            let rebind_external_id = !imported.contains(&ex.id)
+                && ex.external_id.is_none()
+                && fuzzy_matches.len() == 1
+                && bucket_count == 1
+                && inc
+                    .external_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|bank_id| {
+                        !by_external.contains_key(bank_id)
+                            && rebound_external_ids.insert(bank_id.to_string())
+                    });
+            decisions_by_row[row] = Some(ReconcileDecision {
+                incoming: inc.clone(),
+                action: ReconcileAction::SkipDuplicate {
+                    existing_id: ex.id.clone(),
+                    stage: MatchStage::CrossConnectorFuzzy,
+                    rebind_external_id,
+                },
+            });
+            pass1_resolved[row] = true;
+        }
+    }
+
+    // Pass 2: Stage 2 pending-to-posted fuzzy promotion, cross-state Stage 3 overlaps (e.g.
+    // incoming bank pending matching imported posted CSV row), auth-date overlap, and Stage 4 Insert.
+    for (row, inc) in incoming.iter().enumerate() {
+        if pass1_resolved[row] {
+            continue;
+        }
+        let fp = compute_fingerprint(
+            account_id,
+            &inc.posted_date,
+            inc.amount_cents,
+            if inc.merchant_name.is_empty() {
+                &inc.raw_name
+            } else {
+                &inc.merchant_name
+            },
+        );
 
         // Stage 2: Pending-to-posted fuzzy match (same account, existing is_pending=true,
         // ±5 days, exact or tip-tolerant amount, normalized merchant similarity).
@@ -464,7 +618,7 @@ fn plan_with_imports(
             if let Some((ex, _, _)) = best_pending {
                 matched_existing_ids.insert(ex.id.clone());
                 summary.promoted_pending += 1;
-                decisions.push(ReconcileDecision {
+                decisions_by_row[row] = Some(ReconcileDecision {
                     incoming: inc.clone(),
                     action: ReconcileAction::PromotePending {
                         existing_id: ex.id.clone(),
@@ -475,7 +629,7 @@ fn plan_with_imports(
             }
         }
 
-        // Stage 3a: Exact cross-connector / CSV-overlap fingerprint match.
+        // Stage 3a: Remaining cross-state / CSV-overlap fingerprint match.
         let raw_fp = compute_fingerprint(
             account_id,
             &inc.posted_date,
@@ -530,40 +684,18 @@ fn plan_with_imports(
         if let Some(&ex) = fp_matches.first() {
             matched_existing_ids.insert(ex.id.clone());
             summary.skipped_duplicates += 1;
-            let bucket_count = incoming_bucket_counts
-                .get(&(
-                    inc.posted_date.as_str(),
-                    inc.amount_cents,
-                    inc.currency.as_str(),
-                ))
-                .copied()
-                .unwrap_or(0);
-            let rebind_external_id = !imported.contains(&ex.id)
-                && ex.external_id.is_none()
-                && ex.is_pending == inc.is_pending
-                && fp_matches.len() == 1
-                && bucket_count == 1
-                && inc
-                    .external_id
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .is_some_and(|bank_id| {
-                        !by_external.contains_key(bank_id)
-                            && rebound_external_ids.insert(bank_id.to_string())
-                    });
-            decisions.push(ReconcileDecision {
+            decisions_by_row[row] = Some(ReconcileDecision {
                 incoming: inc.clone(),
                 action: ReconcileAction::SkipDuplicate {
                     existing_id: ex.id.clone(),
                     stage: MatchStage::FingerprintOverlap,
-                    rebind_external_id,
+                    rebind_external_id: false,
                 },
             });
             continue;
         }
 
-        // Stage 3b: Cross-connector fuzzy overlap (same account, same posted_date, exact amount,
-        // high merchant similarity — handles e.g. Plaid vs SimpleFIN slightly different merchant strings).
+        // Stage 3b: Remaining cross-connector fuzzy overlap.
         let fuzzy_matches: Vec<&Transaction> = overlaps
             .into_iter()
             .filter(|t| {
@@ -576,33 +708,12 @@ fn plan_with_imports(
         if let Some(&ex) = fuzzy_matches.first() {
             matched_existing_ids.insert(ex.id.clone());
             summary.skipped_duplicates += 1;
-            let bucket_count = incoming_bucket_counts
-                .get(&(
-                    inc.posted_date.as_str(),
-                    inc.amount_cents,
-                    inc.currency.as_str(),
-                ))
-                .copied()
-                .unwrap_or(0);
-            let rebind_external_id = !imported.contains(&ex.id)
-                && ex.external_id.is_none()
-                && ex.is_pending == inc.is_pending
-                && fuzzy_matches.len() == 1
-                && bucket_count == 1
-                && inc
-                    .external_id
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .is_some_and(|bank_id| {
-                        !by_external.contains_key(bank_id)
-                            && rebound_external_ids.insert(bank_id.to_string())
-                    });
-            decisions.push(ReconcileDecision {
+            decisions_by_row[row] = Some(ReconcileDecision {
                 incoming: inc.clone(),
                 action: ReconcileAction::SkipDuplicate {
                     existing_id: ex.id.clone(),
                     stage: MatchStage::CrossConnectorFuzzy,
-                    rebind_external_id,
+                    rebind_external_id: false,
                 },
             });
             continue;
@@ -638,7 +749,7 @@ fn plan_with_imports(
                 if let (Some(ex), None) = (eligible.next(), eligible.next()) {
                     matched_existing_ids.insert(ex.id.clone());
                     summary.updated_in_place += 1;
-                    decisions.push(ReconcileDecision {
+                    decisions_by_row[row] = Some(ReconcileDecision {
                         incoming: inc.clone(),
                         action: ReconcileAction::UpdateInPlace {
                             existing_id: ex.id.clone(),
@@ -652,12 +763,13 @@ fn plan_with_imports(
 
         // No match -> Insert new transaction.
         summary.inserted += 1;
-        decisions.push(ReconcileDecision {
+        decisions_by_row[row] = Some(ReconcileDecision {
             incoming: inc.clone(),
             action: ReconcileAction::Insert { fingerprint: fp },
         });
     }
 
+    let decisions = decisions_by_row.into_iter().flatten().collect();
     ReconcilePlan { decisions, summary }
 }
 

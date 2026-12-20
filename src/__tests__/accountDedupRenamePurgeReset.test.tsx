@@ -166,8 +166,10 @@ describe("Account rename, joint-account dedup links, connection purge, and Reset
     );
   });
 
-  it("ResetVaultCard requires both acknowledgements and exact RESET VAULT phrase before resetting", async () => {
+  it("ResetVaultCard requires valid summary precondition, both acknowledgements, and exact RESET VAULT phrase", async () => {
     vi.spyOn(api, "getVaultSummary").mockResolvedValue({
+      vault_instance_id: "vault-inst-1",
+      vault_generation: 2,
       accounts: 5,
       transactions: 412,
       connections: 2,
@@ -222,8 +224,27 @@ describe("Account rename, joint-account dedup links, connection purge, and Reset
         confirm_phrase: "RESET VAULT",
         acknowledge_permanent: true,
         clear_ai_keys: true,
+        expected_vault_instance_id: "vault-inst-1",
+        expected_vault_generation: 2,
       }),
     );
+  });
+
+  it("Astra H49: ResetVaultCard blocks submission when vault-summary fails to load a precondition", async () => {
+    vi.spyOn(api, "getVaultSummary").mockRejectedValue(new Error("Vault offline"));
+    const resetSpy = vi.spyOn(api, "resetVault");
+
+    render(<AppProvider><ResetVaultCard /></AppProvider>);
+    fireEvent.click(await screen.findByTestId("open-reset-vault-modal"));
+
+    await waitFor(() => expect(screen.getByText(/Vault offline/)).toBeInTheDocument());
+    fireEvent.click(screen.getByLabelText(/all accounts, transactions, bank feeds, rules/i));
+    fireEvent.click(screen.getByLabelText(/I have exported a backup/i));
+    fireEvent.change(screen.getByLabelText(/Type RESET VAULT to confirm/i), {
+      target: { value: "RESET VAULT" },
+    });
+    expect(screen.getByTestId("confirm-reset-vault-btn")).toBeDisabled();
+    expect(resetSpy).not.toHaveBeenCalled();
   });
 
   it("Astra M11: discards stale purge preview from a previously opened feed and blocks purge until current preview resolves", async () => {

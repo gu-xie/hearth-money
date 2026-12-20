@@ -751,6 +751,16 @@ async fn delete_transaction(
     let before = load_visible_transaction_by_id(db.conn(), &id, &user.id)?
         .ok_or_else(|| ApiError::not_found(format!("transaction '{id}' not found")))?;
 
+    let acct_conn_id: Option<String> = db
+        .conn()
+        .query_row(
+            "SELECT connection_id FROM accounts WHERE id = ?1",
+            [&before.account_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+
     db.conn()
         .execute("DELETE FROM transactions WHERE id = ?1", [&id])?;
     record_op_log(
@@ -760,7 +770,7 @@ async fn delete_transaction(
         &id,
         "delete",
         Some(serde_json::to_string(&before)?),
-        None,
+        Some(serde_json::json!({ "connection_id": acct_conn_id }).to_string()),
     )?;
 
     Ok(Json(serde_json::json!({ "deleted": true, "id": id })))
@@ -1117,15 +1127,42 @@ async fn undo_last_operation(
         }
         ("transaction", "delete") => {
             if let Some(raw) = before_json {
-                let prev: Transaction = serde_json::from_str(&raw)?;
-                let acct_exists: bool = conn
+                let mut prev: Transaction = serde_json::from_str(&raw)?;
+                let acct_meta: Option<(Option<String>, String, String)> = conn
                     .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM accounts WHERE id = ?1)",
+                        "SELECT connection_id, visibility, owner_user_id FROM accounts WHERE id = ?1",
                         [&prev.account_id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
-                    .unwrap_or(false);
-                if acct_exists {
+                    .optional()?;
+                if let Some((current_conn_id, vis, owner_id)) = acct_meta {
+                    // H47: Recheck account visibility on Undo so a member cannot restore
+                    // into an account that became private to another household member.
+                    if vis == "private" && owner_id != user.id {
+                        return Err(ApiError::forbidden(
+                            "Cannot undo a deletion on another household member's private account.",
+                        ));
+                    }
+                    // H47: Only preserve `external_id` if the account still belongs to the
+                    // exact same provider connection recorded at delete time AND the ID is not
+                    // already claimed; otherwise clear it so stale provider IDs from a detached
+                    // or replaced feed can never collide on a promoted feed's backfill.
+                    let recorded_conn_id = after_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                        .and_then(|v| v.get("connection_id").and_then(|c| c.as_str()).map(str::to_string));
+                    let same_feed = recorded_conn_id.is_some() && recorded_conn_id == current_conn_id;
+                    let id_in_use = prev.external_id.as_deref().is_some_and(|ext| {
+                        conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM transactions WHERE account_id = ?1 AND external_id = ?2)",
+                            rusqlite::params![&prev.account_id, ext],
+                            |r| r.get::<_, bool>(0),
+                        )
+                        .unwrap_or(true)
+                    });
+                    if !same_feed || id_in_use {
+                        prev.external_id = None;
+                    }
                     insert_transaction_row(conn, &prev)?;
                     format!("Restored deleted transaction {}", prev.merchant_name)
                 } else {
