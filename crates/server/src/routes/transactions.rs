@@ -760,6 +760,26 @@ async fn delete_transaction(
         )
         .optional()?
         .flatten();
+    // H76: Record existing sibling transaction IDs on this (account, date, amount) at delete
+    // time so post-delete Undo fallback only reconciles onto rows genuinely inserted by a
+    // bank sync AFTER this deletion (immune to SQLite rowid reuse and clock granularity).
+    let sibling_ids_at_delete: Vec<String> = {
+        let mut stmt = db.conn().prepare(
+            "SELECT id FROM transactions
+             WHERE account_id = ?1
+               AND parent_transaction_id IS NULL
+               AND posted_date = ?2
+               AND amount_cents = ?3
+               AND id != ?4",
+        )?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![&before.account_id, &before.posted_date, before.amount_cents, &id],
+                |r| r.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
 
     db.conn()
         .execute("DELETE FROM transactions WHERE id = ?1", [&id])?;
@@ -770,7 +790,13 @@ async fn delete_transaction(
         &id,
         "delete",
         Some(serde_json::to_string(&before)?),
-        Some(serde_json::json!({ "connection_id": acct_conn_id }).to_string()),
+        Some(
+            serde_json::json!({
+                "connection_id": acct_conn_id,
+                "sibling_ids_at_delete": sibling_ids_at_delete
+            })
+            .to_string(),
+        ),
     )?;
 
     Ok(Json(serde_json::json!({ "deleted": true, "id": id })))
@@ -1040,11 +1066,12 @@ async fn undo_last_operation(
         op_kind: String,
         before_json: Option<String>,
         after_json: Option<String>,
+        created_at: String,
     }
 
     let row: Option<OpLogRow> = conn
         .query_row(
-            "SELECT id, entity_type, entity_id, op_kind, before_json, after_json
+            "SELECT id, entity_type, entity_id, op_kind, before_json, after_json, created_at
              FROM op_log
              WHERE user_id = ?1 AND undone_at IS NULL
                AND op_kind NOT IN ('purge', 'reset')
@@ -1059,6 +1086,7 @@ async fn undo_last_operation(
                     op_kind: r.get(3)?,
                     before_json: r.get(4)?,
                     after_json: r.get(5)?,
+                    created_at: r.get(6)?,
                 })
             },
         )
@@ -1071,6 +1099,7 @@ async fn undo_last_operation(
         op_kind,
         before_json,
         after_json,
+        created_at: op_created_at,
     }) = row
     else {
         return Ok(Json(UndoResponse {
@@ -1147,10 +1176,20 @@ async fn undo_last_operation(
                     // exact same provider connection recorded at delete time AND the ID is not
                     // already claimed; otherwise clear it so stale provider IDs from a detached
                     // or replaced feed can never collide on a promoted feed's backfill.
-                    let recorded_conn_id = after_json
+                    let after_val = after_json
                         .as_deref()
-                        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+                    let recorded_conn_id = after_val
+                        .as_ref()
                         .and_then(|v| v.get("connection_id").and_then(|c| c.as_str()).map(str::to_string));
+                    let sibling_ids_at_delete: Option<std::collections::HashSet<String>> = after_val
+                        .as_ref()
+                        .and_then(|v| v.get("sibling_ids_at_delete").and_then(|a| a.as_array()))
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        });
                     let same_feed = recorded_conn_id.is_some() && recorded_conn_id == current_conn_id;
                     let existing_same_ext_id: Option<String> = prev
                         .external_id
@@ -1170,59 +1209,77 @@ async fn undo_last_operation(
                     } else {
                         None
                     };
-                    // H75: Even when the account switched feeds (e.g. primary A disconnected and
-                    // secondary B promoted) or external_id rotated before Undo, check whether a
-                    // matching reimported transaction already exists on the account so Undo
-                    // reconciles onto it (with full H58/H64/M48 conflict checks) instead of
-                    // inserting a duplicate purchase.
+                    // H75/H76: Only check for cross-feed / rotated-ID reimports when the deleted
+                    // transaction itself was a synced row (`prev.external_id.is_some()` &
+                    // `recorded_conn_id.is_some()`) AND the candidate is a synced row
+                    // (`external_id IS NOT NULL`) NOT present at delete time (`sibling_ids_at_delete`,
+                    // or `created_at > op_created_at` for legacy op_log entries). This prevents Undo
+                    // from ever collapsing two legitimate pre-existing manual or distinct synced purchases.
                     let reconcile_target_id = if let Some(id) = reconcile_target_id {
                         Some(id)
-                    } else {
-                        let mut cand_stmt = conn.prepare(
-                            "SELECT id, fingerprint, merchant_name, raw_name
-                             FROM transactions
-                             WHERE account_id = ?1
-                               AND parent_transaction_id IS NULL
-                               AND posted_date = ?2
-                               AND amount_cents = ?3
-                               AND UPPER(currency) = UPPER(?4)
-                               AND is_pending = ?5",
-                        )?;
-                        let cands: Vec<(String, String, String, String)> = cand_stmt
-                            .query_map(
-                                rusqlite::params![
-                                    &prev.account_id,
-                                    &prev.posted_date,
-                                    prev.amount_cents,
-                                    &prev.currency,
-                                    i32::from(prev.is_pending),
-                                ],
-                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                            )?
-                            .collect::<Result<Vec<_>, _>>()?;
+                    } else if prev.external_id.is_some() && recorded_conn_id.is_some() {
+                        let cands: Vec<(String, String, String, String, String)> = {
+                            let mut cand_stmt = conn.prepare(
+                                "SELECT id, fingerprint, merchant_name, raw_name, created_at
+                                 FROM transactions
+                                 WHERE account_id = ?1
+                                   AND parent_transaction_id IS NULL
+                                   AND external_id IS NOT NULL
+                                   AND posted_date = ?2
+                                   AND amount_cents = ?3
+                                   AND UPPER(currency) = UPPER(?4)
+                                   AND is_pending = ?5",
+                            )?;
+                            let rows = cand_stmt
+                                .query_map(
+                                    rusqlite::params![
+                                        &prev.account_id,
+                                        &prev.posted_date,
+                                        prev.amount_cents,
+                                        &prev.currency,
+                                        i32::from(prev.is_pending),
+                                    ],
+                                    |r| {
+                                        Ok((
+                                            r.get(0)?,
+                                            r.get(1)?,
+                                            r.get(2)?,
+                                            r.get(3)?,
+                                            r.get(4)?,
+                                        ))
+                                    },
+                                )?
+                                .collect::<Result<Vec<_>, _>>()?;
+                            rows
+                        };
                         let matching: Vec<String> = cands
                             .into_iter()
-                            .filter(|(_, fp, merch, raw)| {
-                                *fp == prev.fingerprint
-                                    || hearth_connectors::reconcile::merchant_similarity(
-                                        merch,
-                                        &prev.merchant_name,
-                                    )
-                                    .max(hearth_connectors::reconcile::merchant_similarity(
-                                        raw,
-                                        &prev.raw_name,
-                                    ))
-                                    .max(hearth_connectors::reconcile::merchant_similarity(
-                                        merch,
-                                        &prev.raw_name,
-                                    ))
-                                    .max(hearth_connectors::reconcile::merchant_similarity(
-                                        raw,
-                                        &prev.merchant_name,
-                                    ))
-                                        >= 0.80
+                            .filter(|(id, fp, merch, raw, created_at)| {
+                                let is_post_delete = match sibling_ids_at_delete.as_ref() {
+                                    Some(pre_ids) => !pre_ids.contains(id),
+                                    None => created_at.as_str() > op_created_at.as_str(),
+                                };
+                                is_post_delete
+                                    && (*fp == prev.fingerprint
+                                        || hearth_connectors::reconcile::merchant_similarity(
+                                            merch,
+                                            &prev.merchant_name,
+                                        )
+                                        .max(hearth_connectors::reconcile::merchant_similarity(
+                                            raw,
+                                            &prev.raw_name,
+                                        ))
+                                        .max(hearth_connectors::reconcile::merchant_similarity(
+                                            merch,
+                                            &prev.raw_name,
+                                        ))
+                                        .max(hearth_connectors::reconcile::merchant_similarity(
+                                            raw,
+                                            &prev.merchant_name,
+                                        ))
+                                            >= 0.80)
                             })
-                            .map(|(id, _, _, _)| id)
+                            .map(|(id, _, _, _, _)| id)
                             .collect();
                         if matching.len() > 1 {
                             return Err(ApiError::conflict(
@@ -1230,6 +1287,8 @@ async fn undo_last_operation(
                             ));
                         }
                         matching.into_iter().next()
+                    } else {
+                        None
                     };
 
                     if let Some(existing_id) = reconcile_target_id {

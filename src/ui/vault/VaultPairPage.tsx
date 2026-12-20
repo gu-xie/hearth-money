@@ -216,12 +216,14 @@ export const VaultPage: React.FC = () => {
   }, [vaultConnectionPhase, loadVaults]);
 
   const activePrimary = vaults.find((v) => v.is_primary && !v.revoked_at);
+  const isManagedCloudVault = cloudHousehold?.storage_mode === "cloud_vault";
 
-  // Auto-refresh while unpaired, while relay reports online before vault metadata catches up,
-  // or while an optimistic confirmation is still awaiting authoritative metadata (M28/M29/M34).
-  // Uses serialized post-completion scheduling and cached release metadata (no `refresh=1`).
+  // Auto-refresh while unpaired (Privacy Vault mode only, M52), while relay reports online
+  // before vault metadata catches up, or while an optimistic confirmation is still awaiting
+  // authoritative metadata (M28/M29/M34). Uses serialized post-completion scheduling and cached
+  // release metadata (no `refresh=1`).
   useEffect(() => {
-    const needsPoll = !activePrimary || hasPendingOptimisticPrimary;
+    const needsPoll = !isManagedCloudVault && (!activePrimary || hasPendingOptimisticPrimary);
     if (!needsPoll || loading || pairing) return;
     let cancelled = false;
     let timer: number | null = null;
@@ -259,6 +261,7 @@ export const VaultPage: React.FC = () => {
       document.removeEventListener("visibilitychange", onFocusOrVisible);
     };
   }, [
+    isManagedCloudVault,
     activePrimary,
     hasPendingOptimisticPrimary,
     connected,
@@ -1059,6 +1062,7 @@ export const VaultPage: React.FC = () => {
 
       {isAdmin &&
         hasAuthoritativeLoad &&
+        !isManagedCloudVault &&
         !hasIncomingCode &&
         !(!activePrimary && connected) &&
         (!activePrimary ? (

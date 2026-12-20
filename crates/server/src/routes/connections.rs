@@ -1456,6 +1456,7 @@ fn find_cross_connection_duplicate(
     incoming_txs: &[&ConnectorTransaction],
     claimed_targets: &HashSet<String>,
     private_only: bool,
+    incoming_private_identities: &[(String, String, Option<String>)],
 ) -> ApiResult<DedupLookupResult> {
     // Inspect visible shared non-hidden accounts AND same-owner accounts (including already-hidden
     // private accounts and same-connection private accounts so a replacement or additional external
@@ -1613,6 +1614,30 @@ fn find_cross_connection_duplicate(
             let marker_label = normalize_account_label(src_name.as_deref().unwrap_or(""));
             let mask_ok = matches!((&inc_mask, &marker_mask), (Some(a), Some(b)) if a == b);
             let name_ok = !inc_label.is_empty() && inc_label == marker_label;
+            if mask_ok || name_ok {
+                any_matched_private = true;
+                break;
+            }
+        }
+    }
+
+    // H77: Also evaluate incoming provider metadata from existing same-owner private accounts
+    // (or live links to same-owner private accounts) present in the SAME sync batch so a
+    // simultaneous provider rename + new external ID never defaults to Shared.
+    if !any_matched_private {
+        for (src_name, src_inst, src_mask) in incoming_private_identities {
+            if !institutions_match(src_inst, &acct.institution_name) {
+                continue;
+            }
+            let fresh_mask = extract_last4_mask(src_mask.as_deref(), src_name);
+            if let (Some(a), Some(b)) = (&inc_mask, &fresh_mask) {
+                if a != b {
+                    continue;
+                }
+            }
+            let fresh_label = normalize_account_label(src_name);
+            let mask_ok = matches!((&inc_mask, &fresh_mask), (Some(a), Some(b)) if a == b);
+            let name_ok = !inc_label.is_empty() && inc_label == fresh_label;
             if mask_ok || name_ok {
                 any_matched_private = true;
                 break;
@@ -1812,6 +1837,50 @@ async fn run_connection_sync(
                         }
                     }
 
+                    // H77: Collect incoming batch metadata for existing same-owner private accounts
+                    // (and live links pointing to same-owner private accounts) before evaluating
+                    // new external IDs in the same batch so simultaneous rename + rotation stays Private.
+                    let mut incoming_private_identities: Vec<(String, String, Option<String>)> =
+                        Vec::new();
+                    for acct in &batch.accounts {
+                        let is_existing_own_private: bool = conn
+                            .query_row(
+                                "SELECT EXISTS(
+                                    SELECT 1 FROM accounts
+                                    WHERE connection_id = ?1 AND external_id = ?2
+                                      AND visibility = 'private' AND owner_user_id = ?3
+                                )",
+                                rusqlite::params![&record.id, &acct.external_id, &record.owner_user_id],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(false);
+                        let is_linked_own_private: bool = if is_existing_own_private {
+                            false
+                        } else {
+                            conn.query_row(
+                                "SELECT EXISTS(
+                                    SELECT 1 FROM connection_account_links l
+                                    LEFT JOIN accounts a ON a.id = l.account_id
+                                    WHERE l.connection_id = ?1 AND l.external_id = ?2
+                                      AND (
+                                          l.match_reason IN ('retained_private', 'user_separated_private')
+                                          OR (l.action = 'linked' AND a.visibility = 'private' AND a.owner_user_id = ?3)
+                                      )
+                                )",
+                                rusqlite::params![&record.id, &acct.external_id, &record.owner_user_id],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(false)
+                        };
+                        if is_existing_own_private || is_linked_own_private {
+                            incoming_private_identities.push((
+                                acct.name.clone(),
+                                acct.institution_name.clone(),
+                                acct.mask.clone(),
+                            ));
+                        }
+                    }
+
                     let mut proposals_by_target: HashMap<String, Vec<(String, DedupCandidate, &'static str)>> =
                         HashMap::new();
                     for acct in &batch.accounts {
@@ -1832,6 +1901,7 @@ async fn run_connection_sync(
                             inc_txs,
                             &claimed_dedup_targets,
                             private_only,
+                            &incoming_private_identities,
                         )? {
                             DedupLookupResult::Unique(cand, reason) => {
                                 proposals_by_target

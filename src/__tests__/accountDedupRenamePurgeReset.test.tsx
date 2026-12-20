@@ -371,4 +371,24 @@ describe("Account rename, joint-account dedup links, connection purge, and Reset
     });
     expect(result.reset).toBe(true);
   });
+
+  it("M53: demo purge rejects stale preview_revision after account rename without count change", async () => {
+    await api.resetDemo();
+    const conns = await api.getConnections();
+    const conn = conns[0];
+    expect(conn).toBeDefined();
+    const preview = await api.getConnectionPurgePreview(conn.id);
+    expect(preview.accounts.length).toBeGreaterThan(0);
+
+    // Rename an affected account without changing transaction or account count
+    await api.updateAccount(preview.accounts[0].id, { name: "Renamed Before Purge" });
+
+    // Submitting original preview_revision must fail as stale!
+    await expect(
+      api.deleteConnection(conn.id, {
+        purge: true,
+        preview_revision: preview.preview_revision,
+      }),
+    ).rejects.toThrow(/changed since the purge preview/i);
+  });
 });

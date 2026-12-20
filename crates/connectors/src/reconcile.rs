@@ -416,7 +416,8 @@ fn plan_with_imports(
                             ) == o_raw_fp;
                         let sim = merchant_similarity(&ex.merchant_name, &other.merchant_name)
                             .max(merchant_similarity(&ex.raw_name, &other.raw_name))
-                            .max(merchant_similarity(&ex.merchant_name, &other.raw_name));
+                            .max(merchant_similarity(&ex.merchant_name, &other.raw_name))
+                            .max(merchant_similarity(&ex.raw_name, &other.merchant_name));
                         fp_hit || sim >= config.min_cross_connector_similarity
                     }
             })
@@ -585,10 +586,16 @@ fn plan_with_imports(
             matched_pairs
         };
 
-    // Pass 1b (H57 + H63 + H67 + H70): Solve exact maximum-cardinality, maximum-weight
-    // bipartite matching between unresolved posted incoming rows and unmatched explicitly
-    // removed pending rows BEFORE any unbound historical overlap or ordinary duplicate check.
-    if !removed_external_ids.is_empty() {
+    // Pass 1b (H57 + H63 + H67 + H70 + H73 + H78): Unified global maximum-cardinality,
+    // maximum-weight bipartite matching for ALL pending-to-posted settlements (both explicitly
+    // removed pending rows AND unbound/non-removed pending rows together!) BEFORE unbound
+    // historical backfill runs.
+    //   - Maximizing total promoted pending rows ALWAYS comes strictly first (H70/H73/H78),
+    //     so mixed removed + unbound pending rows find the complete 1-to-1 assignment.
+    //   - To preserve H48 backfill, an edge to a NON-removed pending row `ex` is excluded
+    //     from Pass 1b when `inc` already has an exact same-date unbound posted match OR
+    //     when an unresolved incoming pending row in the same batch still reports `ex` pending.
+    {
         let mut left_rows: Vec<(usize, String)> = incoming
             .iter()
             .enumerate()
@@ -621,17 +628,38 @@ fn plan_with_imports(
         let mut right_pending: Vec<&Transaction> = pending
             .iter()
             .copied()
-            .filter(|ex| {
-                !matched_existing_ids.contains(&ex.id)
-                    && ex
-                        .external_id
-                        .as_deref()
-                        .is_some_and(|id| removed_external_ids.contains(id))
-            })
+            .filter(|ex| !matched_existing_ids.contains(&ex.id))
             .collect();
         right_pending.sort_by(|a, b| a.id.cmp(&b.id));
 
         if !left_rows.is_empty() && !right_pending.is_empty() {
+            // Identify non-removed pending rows that are STILL actively reported as pending
+            // in this same incoming batch (H48).
+            let still_pending_in_batch: Vec<bool> = right_pending
+                .iter()
+                .map(|&ex| {
+                    let is_removed = ex
+                        .external_id
+                        .as_deref()
+                        .is_some_and(|id| removed_external_ids.contains(id));
+                    if is_removed {
+                        return false;
+                    }
+                    incoming.iter().enumerate().any(|(row, inc)| {
+                        !pass1_resolved[row]
+                            && inc.is_pending
+                            && inc.posted_date == ex.posted_date
+                            && inc.amount_cents == ex.amount_cents
+                            && inc.currency == ex.currency
+                            && merchant_similarity(&ex.merchant_name, &inc.merchant_name)
+                                .max(merchant_similarity(&ex.raw_name, &inc.raw_name))
+                                .max(merchant_similarity(&ex.merchant_name, &inc.raw_name))
+                                .max(merchant_similarity(&ex.raw_name, &inc.merchant_name))
+                                >= config.min_cross_connector_similarity
+                    })
+                })
+                .collect();
+
             let mut edges: Vec<(usize, usize, i128)> = Vec::new();
             for (i, (row, fp)) in left_rows.iter().enumerate() {
                 let inc = &incoming[*row];
@@ -680,10 +708,18 @@ fn plan_with_imports(
                                 || merchant_similarity(&t.merchant_name, &inc.merchant_name)
                                     .max(merchant_similarity(&t.raw_name, &inc.raw_name))
                                     .max(merchant_similarity(&t.merchant_name, &inc.raw_name))
+                                    .max(merchant_similarity(&t.raw_name, &inc.merchant_name))
                                     >= config.min_cross_connector_similarity)
                     });
 
                 for (j, &ex) in right_pending.iter().enumerate() {
+                    let is_removed = ex
+                        .external_id
+                        .as_deref()
+                        .is_some_and(|id| removed_external_ids.contains(id));
+                    if !is_removed && (has_unbound_exact_match || still_pending_in_batch[j]) {
+                        continue;
+                    }
                     if inc.currency != ex.currency {
                         continue;
                     }
@@ -710,10 +746,11 @@ fn plan_with_imports(
                     });
                     let posted_on_or_after = inc.posted_date.as_str() >= ex.posted_date.as_str();
                     let weight: i128 = (if !has_unbound_exact_match {
-                        10_000_000_000
+                        100_000_000_000
                     } else {
                         0
-                    }) + (if exact_amount_match { 1_000_000_000 } else { 0 })
+                    }) + (if is_removed { 10_000_000_000 } else { 0 })
+                        + (if exact_amount_match { 1_000_000_000 } else { 0 })
                         + (if auth_date_matches { 100_000_000 } else { 0 })
                         + (if posted_on_or_after { 10_000_000 } else { 0 })
                         + ((sim * 1_000_000.0).round() as i128) * 10
@@ -840,7 +877,8 @@ fn plan_with_imports(
                                 ) == raw_fp));
                     let sim = merchant_similarity(&ex.merchant_name, &inc.merchant_name)
                         .max(merchant_similarity(&ex.raw_name, &inc.raw_name))
-                        .max(merchant_similarity(&ex.merchant_name, &inc.raw_name));
+                        .max(merchant_similarity(&ex.merchant_name, &inc.raw_name))
+                        .max(merchant_similarity(&ex.raw_name, &inc.merchant_name));
                     if fp_hit || sim >= config.min_cross_connector_similarity {
                         let weight = (if fp_hit { 10_000_000_000i128 } else { 0 })
                             + (sim * 1_000_000.0).round() as i128;
@@ -851,18 +889,39 @@ fn plan_with_imports(
                 }
             }
 
-            for (i, j) in
-                solve_max_card_max_weight_matching(left_rows.len(), right_unbound.len(), &edges)
-            {
+            let matched_pairs =
+                solve_max_card_max_weight_matching(left_rows.len(), right_unbound.len(), &edges);
+            let max_card = matched_pairs.len();
+            for (i, j) in matched_pairs {
                 let row = left_rows[i];
                 let inc = &incoming[row];
                 let ex = right_unbound[j];
                 let fp_hit = edge_is_fp.get(&(i, j)).copied().unwrap_or(false);
                 matched_existing_ids.insert(ex.id.clone());
                 summary.skipped_duplicates += 1;
+                // H79: An assignment `(i, j)` in a maximum-cardinality matching of size `k` is
+                // uniquely forced across the bucket iff removing `(i, j)` strictly reduces the
+                // maximum cardinality to `< k`. This cleanly binds forced asymmetric assignments
+                // (e.g. `Metro` + `Metro Coffee` -> `Metro Transit` + `Metro Coffee`) while
+                // keeping genuinely interchangeable repeated purchases safely unbound.
+                let uniquely_assigned = if edges.len() <= 128 {
+                    let without_edge: Vec<(usize, usize, i128)> = edges
+                        .iter()
+                        .copied()
+                        .filter(|&(ei, ej, _)| !(ei == i && ej == j))
+                        .collect();
+                    solve_max_card_max_weight_matching(
+                        left_rows.len(),
+                        right_unbound.len(),
+                        &without_edge,
+                    )
+                    .len()
+                        < max_card
+                } else {
+                    left_deg[i] == 1 && count_competing_incoming(ex) == 1
+                };
                 let rebind_external_id = !imported.contains(&ex.id)
-                    && left_deg[i] == 1
-                    && count_competing_incoming(ex) == 1
+                    && uniquely_assigned
                     && inc
                         .external_id
                         .as_deref()
@@ -1083,7 +1142,8 @@ fn plan_with_imports(
             .filter(|t| {
                 let sim = merchant_similarity(&t.merchant_name, &inc.merchant_name)
                     .max(merchant_similarity(&t.raw_name, &inc.raw_name))
-                    .max(merchant_similarity(&t.merchant_name, &inc.raw_name));
+                    .max(merchant_similarity(&t.merchant_name, &inc.raw_name))
+                    .max(merchant_similarity(&t.raw_name, &inc.merchant_name));
                 sim >= config.min_cross_connector_similarity
             })
             .collect();

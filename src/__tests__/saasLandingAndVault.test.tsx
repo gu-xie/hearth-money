@@ -1563,4 +1563,60 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
     await waitFor(() => expect(screen.getByText("Recovered Mac")).toBeInTheDocument());
     expect(screen.queryByTestId("vault-load-error")).not.toBeInTheDocument();
   });
+
+  it("M52: Managed Cloud Vault admin does not show Privacy Vault provisioning wizard or run 3s unpaired polling", async () => {
+    setDemoAdapterMode(false);
+    window.location.hash = "#/vault";
+    let vaultFetches = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/auth/status")) {
+          return Promise.resolve(
+            jsonResponse({
+              edition: "saas",
+              auth_mode: "google_oauth",
+              setup_required: false,
+              vault_locked: false,
+              demo_mode: false,
+              household: {
+                id: "hh-cloud",
+                name: "Cloud Household",
+                storage_mode: "cloud_vault",
+              },
+              current_user: {
+                id: "u1",
+                email: "alex@example.com",
+                display_name: "Alex",
+                role: "admin",
+                platform_role: "user",
+                created_at: "2026-12-01T00:00:00Z",
+                updated_at: "2026-12-01T00:00:00Z",
+              },
+            }),
+          );
+        }
+        if (url.includes("/vaults")) {
+          vaultFetches += 1;
+          return Promise.resolve(jsonResponse({ connected: false, vaults: [] }));
+        }
+        return Promise.resolve(jsonResponse({}));
+      }),
+    );
+
+    render(
+      <AppProvider initialRoute="vault">
+        <VaultPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByTestId("reset-vault-card")).toBeInTheDocument());
+    expect(screen.queryByText(/Link Your Computer/i)).not.toBeInTheDocument();
+    const callsAfterMount = vaultFetches;
+    // Verify no 3-second polling fires for Managed Cloud Vault
+    await new Promise((r) => setTimeout(r, 150));
+    expect(vaultFetches).toBe(callsAfterMount);
+  });
 });

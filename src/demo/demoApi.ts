@@ -2452,10 +2452,22 @@ export const demoApi = {
     const transaction_count = accounts.reduce((sum, a) => sum + a.transaction_count, 0);
     const revisionParts = [...allAccts]
       .sort((a, b) => a.id.localeCompare(b.id))
-      .map(
-        (a) =>
-          `${a.id}:${a.owner_user_id}:${a.visibility}:${state.transactions.filter((t) => t.account_id === a.id).length}`,
-      )
+      .map((a) => {
+        const acctTxs = state.transactions
+          .filter((t) => t.account_id === a.id)
+          .sort((x, y) => x.id.localeCompare(y.id))
+          .map(
+            (t) =>
+              `${t.id}:${t.posted_date}:${t.amount_cents}:${t.merchant_name}:${t.category_id ?? ""}:${t.notes}:${t.is_reviewed ? 1 : 0}:${t.updated_at}`,
+          )
+          .join(",");
+        const acctRecs = state.recurring
+          .filter((r) => r.account_id === a.id)
+          .sort((x, y) => x.id.localeCompare(y.id))
+          .map((r) => `${r.id}:${r.updated_at}`)
+          .join(",");
+        return `${a.id}:${a.name}:${a.owner_user_id}:${a.visibility}:${a.updated_at}:[${acctTxs}]:[${acctRecs}]`;
+      })
       .join("|");
     return {
       connection_id: conn.id,
