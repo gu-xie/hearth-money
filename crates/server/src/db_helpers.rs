@@ -293,6 +293,38 @@ pub fn attach_tags_to_transactions(
     Ok(())
 }
 
+pub fn attach_tags_to_visible_transactions(
+    conn: &Connection,
+    user_id: &str,
+    txs: &mut [Transaction],
+) -> ApiResult<()> {
+    if txs.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT tt.transaction_id, tt.tag_id
+         FROM transaction_tags tt
+         JOIN transactions t ON t.id = tt.transaction_id
+         JOIN accounts a ON a.id = t.account_id
+         WHERE a.visibility = 'shared' OR a.owner_user_id = ?1",
+    )?;
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    let pairs = stmt
+        .query_map([user_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (tx_id, tag_id) in pairs {
+        map.entry(tx_id).or_default().push(tag_id);
+    }
+    for tx in txs {
+        if let Some(tags) = map.remove(&tx.id) {
+            tx.tag_ids = tags;
+        }
+    }
+    Ok(())
+}
+
 pub fn load_visible_transactions(
     conn: &Connection,
     user_id: &str,
@@ -314,7 +346,7 @@ pub fn load_visible_transactions(
     let mut txs = stmt
         .query_map([user_id], row_to_transaction)?
         .collect::<Result<Vec<_>, _>>()?;
-    attach_tags_to_transactions(conn, &mut txs)?;
+    attach_tags_to_visible_transactions(conn, user_id, &mut txs)?;
     Ok(txs)
 }
 

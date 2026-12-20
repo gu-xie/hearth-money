@@ -34,7 +34,8 @@ function AccountTotals({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
   const replace = (name: string, checked: boolean) => {
     const target = plan.accounts.find((a) => a.name === name)?.target;
     if (!target) return;
-    const choice = { ...w.input.mappings[name], target, replace_imported_balances: checked };
+    const existing = Object.hasOwn(w.input.mappings, name) ? w.input.mappings[name] : undefined;
+    const choice = { ...existing, target, replace_imported_balances: checked };
     w.edit({ mappings: { ...w.input.mappings, [name]: choice } });
   };
   return (
@@ -51,7 +52,7 @@ function AccountTotals({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
           <div key={a.name} className="migration-destination-total">
             <div>
               <strong>{a.name}</strong>
-              <p>{skip ? "Skipped" : target ? "→ " + accountLabel(target) : combined ? "→ " + combined + " · Combined history" : (a.asset_kind ? "New · " + assetLabels[a.asset_kind] : "New manual account") + " · " + (a.visibility === "private" ? "Only me" : "Household")}</p>
+              <p>{skip ? "Skipped" : target ? "→ " + accountLabel(target, a.visibility) + " · " + (a.visibility === "private" ? "Only me" : "Household") : combined ? "→ " + combined + " · Combined history" : (a.asset_kind ? "New · " + assetLabels[a.asset_kind] : "New manual account") + " · " + (a.visibility === "private" ? "Only me" : "Household")}</p>
             </div>
             <div>{a.from}{a.to !== a.from && " – " + a.to}
               {!skip && <p>{[a.transactions ? a.new_rows.toLocaleString() + (w.input.attach ? " moved" : " new") + " · " + a.matched_rows.toLocaleString() + " matched" : "",
@@ -67,7 +68,7 @@ function AccountTotals({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
           <p>Hearth fills missing dates. Saved balances take priority. If files disagree on a new date, the first row wins.</p>
           {!w.input.attach && [...correctable].map((name) => (
             <label key={name} className="migration-check">
-              <input type="checkbox" disabled={w.saving} checked={!!w.input.mappings[name]?.replace_imported_balances} onChange={(e) => replace(name, e.target.checked)} />
+              <input type="checkbox" disabled={w.saving} checked={Object.hasOwn(w.input.mappings, name) && !!w.input.mappings[name]?.replace_imported_balances} onChange={(e) => replace(name, e.target.checked)} />
               <span>Replace conflicting balances from earlier Monarch imports for {name}
                 <span>Only these imported dates will change. Bank and manually entered balances stay in place.</span>
               </span>
@@ -136,7 +137,9 @@ export function ReviewStep({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
           <p>Hearth remembers your account matches. It checks transaction IDs first, then looks for the same date, signed amount and merchant or statement within each account. You can check exact matches in Transactions. Similar entries need your decision.</p>
           <p>Hearth fills missing balance dates. A saved bank or manual balance wins when amounts disagree. Importing never changes a bank connection or starts a new sync.</p>
         </details>}
-        {s.balance_replaced > 0 && <p className="migration-warning">{countLabel(s.balance_replaced, "previously imported balance")} will be replaced. You can’t undo these changes.</p>}
+        {s.balance_replaced > 0 && <p className="migration-warning">{countLabel(s.balance_replaced, "previously imported balance")} will be replaced. {w.options.saved_imports && !linking
+          ? "You can reverse this by purging this import while no later changes depend on it."
+          : "You can’t undo these changes."}</p>}
         {plan.created_categories.length > 0 && <details className="migration-cutoff" open={privateHistory}>
           <summary>{countLabel(plan.created_categories.length, "new category", "new categories")}</summary>
           <p>{plan.created_categories.join(", ")}</p>
@@ -176,7 +179,10 @@ export function ReviewStep({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
           onClick={linking ? w.resumeFiles : () => w.setStep(w.queue && plan.rows.length ? "transactions" : plan.rows.some((row) => row.status !== "excluded") ? "categories" : "accounts")}>{linking ? "Cancel merge" : "Back"}</button>
         <span role="status">{w.saving ? "Saving history to your vault…" : w.checking ? "Rechecking choices…" :
           w.stale ? "Refresh your preview first" : s.needs_review ? countLabel(s.needs_review, "decision") + " left" :
-          w.noChanges ? (s.excluded_rows || s.balance_excluded ? "No changes in the selected history" : "Everything is already up to date") : plan.warnings.length && !w.acknowledged ? "Review warnings first" :
+          w.noChanges ? (s.excluded_rows || s.balance_excluded ? "No changes in the selected history" : "Everything is already up to date") :
+          w.draft.enabled && w.draft.error ? "Resolve the save issue before importing." :
+          w.draft.enabled && (w.draft.pending || w.draft.dirty) ? "Waiting for draft to finish saving…" :
+          plan.warnings.length && !w.acknowledged ? "Review warnings first" :
           linking ? "One connected account will remain" : changes}</span>
         {w.previewOnly ? <button className="btn btn-primary" onClick={w.reset}>Use my files</button> : w.noChanges && !s.needs_review && !linking
           ? <button className="btn" onClick={w.reset}>Import Another File</button>

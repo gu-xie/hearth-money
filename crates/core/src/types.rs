@@ -632,6 +632,8 @@ pub struct DecisionResponse {
     pub provider_id: String,
     pub privacy_scope: PrivacyScope,
     pub leaves_device: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncalibrated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

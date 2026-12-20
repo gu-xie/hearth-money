@@ -4,10 +4,10 @@
 use super::*;
 use futures_util::{stream, StreamExt};
 use hearth_classify::{
-    build_decision_router, DbNetworkAuditSink, DecisionProvider, MockDecisionProvider,
+    build_decision_router_with_policy, validate_decision_endpoint_scheme, DbNetworkAuditSink,
+    DecisionProvider, LocalOnlyCheck, MockDecisionProvider,
 };
 use hearth_core::config::{DecisionConfig, DecisionRouterMode};
-use hearth_core::privacy::classify_url;
 use hearth_core::types::{DecisionKind, DecisionRequest, PrivacyScope};
 use serde_json::json;
 use std::sync::Arc;
@@ -18,6 +18,7 @@ pub(super) struct Disclosure {
     providers: Vec<String>,
     minimum: f64,
     demo: bool,
+    mode: &'static str,
 }
 
 fn describe(
@@ -27,20 +28,30 @@ fn describe(
 ) -> ApiResult<Option<Disclosure>> {
     let mut providers = Vec::new();
     let mock = config.mode == DecisionRouterMode::Off && demo;
-    if mock {
+    let mode = if mock {
         providers.push("Local demo".to_string());
+        "demo"
     } else {
         if config.mode == DecisionRouterMode::Off {
             return Ok(None);
         }
         let mut endpoints = vec![config.primary.as_ref()];
-        match config.mode {
-            DecisionRouterMode::Compare => endpoints.push(config.shadow.as_ref()),
-            DecisionRouterMode::Fallback => endpoints.push(config.fallback.as_ref()),
-            _ => {}
-        }
+        let mode_str = match config.mode {
+            DecisionRouterMode::Compare => {
+                endpoints.push(config.shadow.as_ref());
+                "compare"
+            }
+            DecisionRouterMode::Fallback => {
+                endpoints.push(config.fallback.as_ref());
+                "fallback"
+            }
+            _ => "single",
+        };
         for endpoint in endpoints {
-            let Some(info) = endpoint.and_then(|e| classify_url(&e.endpoint).ok()) else {
+            let Some(ep) = endpoint else {
+                return Ok(None);
+            };
+            let Ok(info) = validate_decision_endpoint_scheme(&ep.endpoint) else {
                 return Ok(None);
             };
             let scope = match info.scope {
@@ -51,7 +62,8 @@ fn describe(
             };
             providers.push(format!("{} ({scope})", info.host));
         }
-    }
+        mode_str
+    };
     let revision = hex::encode(Sha256::digest(serde_json::to_vec(&(
         config, local_only, mock,
     ))?));
@@ -60,6 +72,7 @@ fn describe(
         providers,
         minimum: config.auto_apply_threshold.clamp(0.9, 1.0),
         demo: mock,
+        mode,
     }))
 }
 
@@ -119,11 +132,24 @@ pub(super) struct Answer {
     confidence: f64,
 }
 
+const MAX_QUESTION_FIELD_BYTES: usize = 512;
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 // Drop numeric tokens (including embedded masks, dates and reference IDs),
 // email/URL tokens and punctuation. Translate common retirement-plan names
 // before stripping digits so we keep the product signal.
 fn words(value: &str) -> String {
-    value
+    truncate_utf8(value, MAX_QUESTION_FIELD_BYTES)
         .split_whitespace()
         .filter(|s| !s.contains(['@', '/', '\\', ':', '=']))
         .flat_map(|s| s.split(|c: char| !c.is_alphanumeric()))
@@ -147,6 +173,27 @@ fn words(value: &str) -> String {
 }
 
 impl Question {
+    fn fields_within_limit(&self) -> bool {
+        match self {
+            Self::Account {
+                name,
+                institution,
+                declared_type,
+                subtype,
+                ..
+            } => [name, institution, declared_type, subtype]
+                .iter()
+                .all(|s| s.len() <= MAX_QUESTION_FIELD_BYTES),
+            Self::Closure { name, .. } => name.len() <= MAX_QUESTION_FIELD_BYTES,
+            Self::Pair {
+                monarch, hearth, ..
+            } => {
+                monarch.len() <= MAX_QUESTION_FIELD_BYTES
+                    && hearth.len() <= MAX_QUESTION_FIELD_BYTES
+            }
+        }
+    }
+
     fn request(self) -> Option<DecisionRequest> {
         let (task,instruction,data,labels):(&str,&str,_,&[&str]) = match self {
             Self::Account{name,institution,declared_type,subtype,balance} => (
@@ -192,6 +239,11 @@ pub(super) async fn review(
             "Ask about one to eight comparisons at a time.",
         ));
     }
+    if req.questions.iter().any(|q| !q.fields_within_limit()) {
+        return Err(ApiError::bad_request(
+            "Each question field must be 512 bytes or fewer.",
+        ));
+    }
     let (config, local_only) = {
         let cfg = state
             .config
@@ -209,14 +261,21 @@ pub(super) async fn review(
             "Decision settings changed. Refresh the provider details and review them again.",
         ));
     }
-    // Pin the provider to the exact configuration disclosed above. Do not
-    // use a fallback mock if building a real provider fails.
+    // Pin the provider to the exact configuration disclosed above, while checking
+    // live local_only_mode immediately before every primary/fallback/shadow call.
+    // Do not use a fallback mock if building a real provider fails.
     let router: Arc<dyn DecisionProvider> = if info.demo {
         Arc::new(MockDecisionProvider::new("mock-decision"))
     } else {
-        build_decision_router(
+        let weak_state = Arc::downgrade(&state.0);
+        let live_local_only: LocalOnlyCheck = Arc::new(move || {
+            weak_state
+                .upgrade()
+                .is_none_or(|s| AppState(s).local_only_mode())
+        });
+        build_decision_router_with_policy(
             &config,
-            local_only,
+            live_local_only,
             Some(state.vault.clone()),
             Some(Arc::new(DbNetworkAuditSink::new(state.db.clone()))),
         )
@@ -236,16 +295,24 @@ pub(super) async fn review(
             })
         })
         .collect::<Vec<_>>();
+    let semaphore = Arc::clone(&state.decision_semaphore);
     let answers: BTreeMap<_, _> = stream::iter(unique)
         .map(|(key, request)| {
             let provider = router.clone();
+            let semaphore = Arc::clone(&semaphore);
             async move {
+                let Ok(_permit) = semaphore.acquire_owned().await else {
+                    return (key, None);
+                };
                 let answer = provider
                     .decide(&request)
                     .await
                     .ok()
                     .filter(|r| {
-                        request.labels.contains(&r.label) && (0.0..=1.0).contains(&r.confidence)
+                        !r.uncalibrated
+                            && request.labels.contains(&r.label)
+                            && r.confidence.is_finite()
+                            && (0.0..=1.0).contains(&r.confidence)
                     })
                     .map(|r| Answer {
                         label: r.label,

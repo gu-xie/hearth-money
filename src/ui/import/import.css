@@ -10,7 +10,8 @@
 .migration :is(.migration-panel, .migration-note, .migration-actions, .migration-steps) { overflow-wrap: anywhere; }
 .migration :is(h2, h3) { margin: 0; letter-spacing: -.025em; line-height: 1.3; }
 .migration h2 { font: 630 21px/1.25 var(--font-display); }
-.migration h2:focus { outline: none; }
+.migration h2:focus:not(:focus-visible) { outline: none; }
+.migration h2:focus-visible { outline: 2px solid var(--green); outline-offset: 3px; border-radius: var(--radius-sm); }
 .migration h3 { font-size: 16px; font-weight: 620; }
 .migration strong { font-weight: 600; }
 .migration-panel p, .migration-note p {

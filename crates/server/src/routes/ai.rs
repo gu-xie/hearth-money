@@ -11,9 +11,9 @@ use axum::{Json, Router};
 use chrono::Utc;
 use hearth_classify::{
     build_decision_router, fetch_provider_models, parse_scan_target, probe_provider_models,
-    scan_ai_servers, AiDiscoveryResult, ClassifyError, DbNetworkAuditSink, NetworkAuditSink,
-    DEFAULT_GEMINI_DECISIONS_ENDPOINT, DEFAULT_GEMINI_DECISION_MODEL, DEFAULT_JEV_ENDPOINT,
-    DEFAULT_JEV_MODEL,
+    scan_ai_servers, validate_decision_endpoint_scheme, AiDiscoveryResult, ClassifyError,
+    DbNetworkAuditSink, NetworkAuditSink, DEFAULT_GEMINI_DECISIONS_ENDPOINT,
+    DEFAULT_GEMINI_DECISION_MODEL, DEFAULT_JEV_ENDPOINT, DEFAULT_JEV_MODEL,
 };
 use hearth_core::config::{DecisionConfig, DecisionEndpointConfig, DecisionRouterMode};
 use hearth_core::privacy::classify_url;
@@ -206,6 +206,14 @@ async fn update_ai_config(
                 "auto_apply_threshold must be between 0.0 and 1.0",
             ));
         }
+    }
+    if let Some(ep) = req
+        .decision_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_decision_endpoint_scheme(ep).map_err(|e| ApiError::bad_request(e.to_string()))?;
     }
 
     // Store any supplied API keys strictly in EncryptedSqlVault.
@@ -482,6 +490,24 @@ async fn check_ai_provider(
             }));
         }
     };
+
+    if is_decision {
+        if let Err(err) = validate_decision_endpoint_scheme(&endpoint) {
+            return Ok(Json(CheckAiProviderResponse {
+                ok: false,
+                host: classified.host,
+                privacy_scope: PrivacyScope::Blocked,
+                endpoint,
+                models_url: None,
+                http_status: None,
+                latency_ms: 0,
+                models: Vec::new(),
+                models_error: None,
+                decision: None,
+                error: Some(err.to_string()),
+            }));
+        }
+    }
 
     if local_only && classified.scope == PrivacyScope::ExternalHost {
         return Ok(Json(CheckAiProviderResponse {

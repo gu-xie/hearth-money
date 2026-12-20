@@ -277,7 +277,7 @@ async fn private_monarch_import_stays_scoped_to_the_verified_household_member() 
     let check = dispatch(&router, "first", &purger, Some(json!({"version":2})), 200).await;
     assert_eq!(check["blockers"], json!([]));
     let action = json!({"version":2,"revision":check["revision"]});
-    dispatch(&router, "second", &purger, Some(action.clone()), 409).await;
+    dispatch(&router, "second", &purger, Some(action.clone()), 404).await;
     dispatch(&router, "first", &purger, Some(action), 200).await;
     assert_eq!(
         dispatch(&router, "first", "import/monarch/history", None, 200).await,

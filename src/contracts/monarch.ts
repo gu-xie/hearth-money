@@ -104,13 +104,14 @@ export interface MonarchRow {
   row_index: number;
   posted_date: string;
   merchant_name: string;
+  merchant_from_statement?: boolean;
   account_name: string;
   amount_cents: number;
   source_category: string;
   category_name: string;
   category_reason: "" | "hearth" | "rule" | "history" | "mapped" | "monarch" | "existing" | "protected" | "review";
   status: "new" | "matched" | "pending" | "repeated" | "review" | "excluded";
-  reason: "new" | "account" | "cutoff" | "file" | "saved" | "exact" | "possible" | "identical" | "saved_changed" | "protected_source" | "bank_category" | "reviewed_source" | "split_source" | "transfer_source" | "omitted" | "picked" | "unavailable";
+  reason: "new" | "account" | "cutoff" | "file" | "saved" | "exact" | "possible" | "identical" | "ambiguous" | "saved_changed" | "protected_source" | "bank_category" | "reviewed_source" | "split_source" | "transfer_source" | "omitted" | "picked" | "unavailable";
   matched?: MonarchComparison;
   bulk_eligible?: boolean;
   nearby?: MonarchComparison[];
@@ -203,6 +204,7 @@ export interface PurgePreview {
 export interface DecisionReview {
   revision: string;
   providers: string[];
+  mode?: "single" | "fallback" | "compare" | "demo";
   minimum: number;
   demo: boolean;
 }

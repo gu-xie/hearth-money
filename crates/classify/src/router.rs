@@ -2,8 +2,8 @@
 //! and config-driven router factory.
 
 use crate::{
-    ClassifyError, DecisionProvider, GeminiDecisionProvider, JevProvider, LogprobProvider,
-    NetworkAuditSink,
+    ClassifyError, DecisionProvider, GeminiDecisionProvider, JevProvider, LocalOnlyCheck,
+    LogprobProvider, NetworkAuditSink,
 };
 use async_trait::async_trait;
 use hearth_core::config::{DecisionConfig, DecisionEndpointConfig, DecisionRouterMode};
@@ -187,28 +187,30 @@ impl DecisionProvider for CompareRouter {
 fn build_single_endpoint(
     cfg: &DecisionEndpointConfig,
     timeout_ms: u64,
-    local_only_mode: bool,
+    local_only_check: LocalOnlyCheck,
     secrets: Option<Arc<dyn SecretStore>>,
     audit: Option<Arc<dyn NetworkAuditSink>>,
 ) -> Result<Arc<dyn DecisionProvider>, ClassifyError> {
+    let initial_local_only = local_only_check();
     match cfg.kind {
         DecisionRouterMode::Jev | DecisionRouterMode::JevCompatible => Ok(Arc::new(
-            JevProvider::new(cfg.clone(), timeout_ms, local_only_mode, secrets, audit)?,
+            JevProvider::new(cfg.clone(), timeout_ms, initial_local_only, secrets, audit)?
+                .with_local_only_check(local_only_check),
         )),
-        DecisionRouterMode::Gemini => Ok(Arc::new(GeminiDecisionProvider::new(
-            cfg.clone(),
-            timeout_ms,
-            local_only_mode,
-            secrets,
-            audit,
-        )?)),
-        DecisionRouterMode::Logprob => Ok(Arc::new(LogprobProvider::new(
-            cfg.clone(),
-            timeout_ms,
-            local_only_mode,
-            secrets,
-            audit,
-        )?)),
+        DecisionRouterMode::Gemini => Ok(Arc::new(
+            GeminiDecisionProvider::new(
+                cfg.clone(),
+                timeout_ms,
+                initial_local_only,
+                secrets,
+                audit,
+            )?
+            .with_local_only_check(local_only_check),
+        )),
+        DecisionRouterMode::Logprob => Ok(Arc::new(
+            LogprobProvider::new(cfg.clone(), timeout_ms, initial_local_only, secrets, audit)?
+                .with_local_only_check(local_only_check),
+        )),
         DecisionRouterMode::Off => Ok(Arc::new(OffProvider)),
         DecisionRouterMode::Fallback | DecisionRouterMode::Compare => Err(ClassifyError::Config(
             "endpoint kind must be jev, jev_compatible, gemini, logprob, or off".to_string(),
@@ -216,10 +218,26 @@ fn build_single_endpoint(
     }
 }
 
-/// Builds a `DecisionProvider` router from `DecisionConfig`.
+/// Builds a `DecisionProvider` router from `DecisionConfig` with a static `local_only_mode` flag.
 pub fn build_decision_router(
     config: &DecisionConfig,
     local_only_mode: bool,
+    secrets: Option<Arc<dyn SecretStore>>,
+    audit: Option<Arc<dyn NetworkAuditSink>>,
+) -> Result<Arc<dyn DecisionProvider>, ClassifyError> {
+    build_decision_router_with_policy(
+        config,
+        Arc::new(move || local_only_mode),
+        secrets,
+        audit,
+    )
+}
+
+/// Builds a `DecisionProvider` router from `DecisionConfig` with a live `local_only_mode`
+/// policy check evaluated immediately before every primary, fallback, and shadow outbound attempt.
+pub fn build_decision_router_with_policy(
+    config: &DecisionConfig,
+    local_only_check: LocalOnlyCheck,
     secrets: Option<Arc<dyn SecretStore>>,
     audit: Option<Arc<dyn NetworkAuditSink>>,
 ) -> Result<Arc<dyn DecisionProvider>, ClassifyError> {
@@ -235,7 +253,7 @@ pub fn build_decision_router(
             build_single_endpoint(
                 primary_cfg,
                 config.timeout_ms,
-                local_only_mode,
+                local_only_check,
                 secrets,
                 audit,
             )
@@ -250,14 +268,14 @@ pub fn build_decision_router(
             let primary = build_single_endpoint(
                 primary_cfg,
                 config.timeout_ms,
-                local_only_mode,
+                Arc::clone(&local_only_check),
                 secrets.clone(),
                 audit.clone(),
             )?;
             let fallback = build_single_endpoint(
                 fallback_cfg,
                 config.timeout_ms,
-                local_only_mode,
+                local_only_check,
                 secrets,
                 audit,
             )?;
@@ -273,14 +291,14 @@ pub fn build_decision_router(
             let primary = build_single_endpoint(
                 primary_cfg,
                 config.timeout_ms,
-                local_only_mode,
+                Arc::clone(&local_only_check),
                 secrets.clone(),
                 audit.clone(),
             )?;
             let shadow = build_single_endpoint(
                 shadow_cfg,
                 config.timeout_ms,
-                local_only_mode,
+                local_only_check,
                 secrets,
                 audit,
             )?;

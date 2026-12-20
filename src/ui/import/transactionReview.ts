@@ -9,6 +9,7 @@ export const reasons: Record<MonarchRow["reason"], string> = {
   saved: "Previously linked", saved_changed: "Saved ID · keeping ledger values",
   file: "Already in these files", exact: "Same date, amount and merchant or statement",
   possible: "Similar bank entry", identical: "Identical rows without an ID",
+  ambiguous: "Many similar entries exist on this date. Link a bank entry below or keep this as a new transaction.",
   protected_source: "These edits can’t be combined safely. Keep both only if they are distinct payments, or cancel and check the ledger.",
   reviewed_source: "Your reviewed category can move to the bank transaction",
   bank_category: "Merging keeps the bank category and discards the manual category",
@@ -73,6 +74,9 @@ export function changeRows(choices: RowChoices, changes: RowChange[]): RowChoice
     else if ((action === "match" || action === "separate") && row.matched) {
       resolutions[i] = { action, match_id: row.matched.id, match_revision: row.matched.revision };
     }
+    else if (action === "separate" && row.reason === "ambiguous") {
+      resolutions[i] = { action, match_id: "ambiguous" };
+    }
   }
   return { resolutions, omitted_rows: [...omitted] };
 }
@@ -83,12 +87,12 @@ export interface BulkPair {
   source?: string;
 }
 
-export function bulkPairs(rows: MonarchRow[], advisor: Advisor, legacy: boolean): BulkPair[] {
+export function bulkPairs(rows: MonarchRow[], advisor: Advisor): BulkPair[] {
   return rows.flatMap((row): BulkPair[] => {
     const bank = row.matched;
     if (!bank || row.status !== "review" || row.reason !== "possible" || row.amount_cents !== bank.amount_cents) return [];
+    if (row.bulk_eligible !== true) return [];
     const same = row.merchant_name.trim().toLowerCase() === bank.merchant.trim().toLowerCase() && row.posted_date !== bank.date;
-    if (!row.bulk_eligible && !(legacy && same)) return [];
     const answer = advisor.answer(pairQuestion(row));
     if (answer && answer.confidence >= (advisor.provider?.minimum ?? 1) && ["same", "separate"].includes(answer.label)) {
       return [{ row, suggested: answer.label === "same" ? "match" : "separate", source: "Decision API · " + Math.round(answer.confidence * 100) + "%" }];

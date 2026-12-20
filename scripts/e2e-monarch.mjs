@@ -658,6 +658,8 @@ async function verifyLongReview(cdp, { get, click, has, ready, upload, fit, show
     await ready();
     await cdp.clickSelector('.migration-steps button[aria-label="Files"]');
     await click("Clear all");
+    await has("Discard changes");
+    await click("Discard changes");
     await has("Reopen for cleanup");
     await cdp.clickSelector(".saved-import .purge-link");
     await has("I understand this changes");
@@ -690,6 +692,11 @@ async function verifyLongReview(cdp, { get, click, has, ready, upload, fit, show
     for (const width of [390,320]) {
       await cdp.setViewport(width,844,true);
       await fit("Match comparison " + width);
+      // Verify filters and comparison cards stack to single column for readability at <=390px.
+      const cardWidths = await cdp.eval("Array.from(document.querySelectorAll('.entry-pair article'), el => Math.round(el.getBoundingClientRect().width))");
+      assert.ok(cardWidths.length === 2 && cardWidths.every((w) => w >= width - 90), "Comparison cards too narrow at " + width + "px: " + JSON.stringify(cardWidths));
+      const filterWidths = await cdp.eval("Array.from(document.querySelectorAll('.transaction-step .migration-filters select'), el => Math.round(el.getBoundingClientRect().width))");
+      assert.ok(filterWidths.length >= 2 && filterWidths.every((w) => w >= width - 90), "Filter selects too narrow at " + width + "px: " + JSON.stringify(filterWidths));
       await show(".comparison","center");
       await proof.take("31-mobile-review-" + width);
       await button("Review in bulk");

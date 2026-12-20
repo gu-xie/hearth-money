@@ -130,7 +130,10 @@
   .migration-steps { display: flex; justify-content: space-between; }
   .migration-steps button { padding-inline: 0; }
 }
-@container (max-width: 360px) {
+@container (max-width: 380px) {
+  .transaction-step .migration-filters { grid-template-columns: minmax(0, 1fr); }
+  .entry-pair { grid-template-columns: minmax(0, 1fr); }
+  .entry-pair article { grid-template-rows: auto; grid-row: auto; }
   .bulk-pair > div:last-child { grid-column: 1 / -1; }
   .bulk-pair { align-items: start; }
   .migration-steps button:not([aria-current]) b { display: none; }

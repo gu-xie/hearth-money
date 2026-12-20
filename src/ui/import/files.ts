@@ -1,6 +1,7 @@
-import type { MonarchFile, MonarchInput } from "../../contracts/monarch";
+import type { DraftStamp, ImportProgress, MonarchFile, MonarchInput } from "../../contracts/monarch";
 
 const maxBytes = 16 * 1024 * 1024;
+const metadataHeadroomBytes = 128 * 1024;
 const tooLarge = "These exports exceed 16 MB after encoding. Import smaller date ranges or one account at a time.";
 
 export async function readFile(file: File): Promise<string> {
@@ -30,11 +31,15 @@ export function looksLikeMonarch(content: string) {
   return headers.every((h) => balanceColumns.includes(h)) && headers.some((h) => ["amount", "balance", "account balance"].includes(h));
 }
 
-// Reserve space for the final request too. Embedded quotes, newlines and
-// non-ASCII names make the wire size different from the size on disk.
-export function validateBatch(input: MonarchInput) {
-  const body = JSON.stringify({ input, revision: "0".repeat(64) });
-  if (new TextEncoder().encode(body).length > maxBytes) throw new Error(tooLarge);
+// Reserve space for the final request too (including draft stamp & progress
+// metadata). Embedded quotes, newlines and non-ASCII names make the wire size
+// different from the size on disk.
+export function validateBatch(input: MonarchInput, progress?: ImportProgress, draft?: DraftStamp) {
+  const commitBody = JSON.stringify({ input, revision: "0".repeat(64), draft });
+  const draftBody = progress ? JSON.stringify({ input, progress, draft }) : "";
+  const bodySize = new TextEncoder().encode(commitBody.length >= draftBody.length ? commitBody : draftBody).length;
+  const reserve = progress ? 32 * 1024 : metadataHeadroomBytes;
+  if (bodySize + reserve > maxBytes) throw new Error(tooLarge);
 }
 
 export async function readMonarchFiles(files: File[]): Promise<MonarchFile[]> {

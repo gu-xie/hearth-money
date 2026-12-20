@@ -4,8 +4,14 @@
 use super::*;
 use axum::extract::Path;
 use rusqlite::{params, OptionalExtension};
-use serde_json::{json, Value};
+use serde_json::{json, value::RawValue, Value};
+use std::sync::Arc;
 use uuid::Uuid;
+
+const MAX_USER_DRAFTS: i64 = 25;
+const MAX_USER_DRAFT_BYTES: i64 = 64 * 1024 * 1024;
+const MAX_HYDRATED_BYTES: usize = 24 * 1024 * 1024;
+const MAX_SOURCE_CACHE_ENTRIES: usize = 4;
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()
@@ -103,49 +109,116 @@ async fn list(
 async fn open(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> ApiResult<Json<Value>> {
-    let (draft, files, choices, progress, completed) = state
-        .lock_db()?
-        .conn()
-        .query_row(
-            "SELECT version, files_json, choices_json, progress_json, summary_json IS NOT NULL, source_token
-             FROM monarch_imports i JOIN monarch_import_files f ON f.import_id=i.id WHERE id=?1 AND user_id=?2",
-            params![id, user.id],
-            |r| Ok((Stamp {id:id.clone(),version:r.get(0)?,source_token:r.get(5)?},
-                 r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,bool>(4)?)),
-        )
-        .optional()?
-        .ok_or_else(|| ApiError::not_found("These saved files are no longer available."))?;
-    let mut input: Value = serde_json::from_str(&choices)?;
-    input["files"] = serde_json::from_str(&files)?;
-    let progress: Value = serde_json::from_str(&progress)?;
-    Ok(Json(
-        json!({"draft":draft, "input":input, "progress":progress, "completed":completed}),
-    ))
+) -> ApiResult<Response> {
+    tokio::task::spawn_blocking(move || {
+        let (draft, files, choices, progress, completed) = state
+            .lock_db()?
+            .conn()
+            .query_row(
+                "SELECT version, files_json, choices_json, progress_json, summary_json IS NOT NULL, source_token
+                 FROM monarch_imports i JOIN monarch_import_files f ON f.import_id=i.id WHERE id=?1 AND user_id=?2",
+                params![id, user.id],
+                |r| Ok((Stamp {id:id.clone(),version:r.get(0)?,source_token:r.get(5)?},
+                     r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,bool>(4)?)),
+            )
+            .optional()?
+            .ok_or_else(|| ApiError::not_found("These saved files are no longer available."))?;
+        // Embed raw JSON strings directly to avoid DOM round-tripping large files_json payloads.
+        let mut input: BTreeMap<String, Box<RawValue>> = serde_json::from_str(&choices)?;
+        let raw_files = RawValue::from_string(files)?;
+        input.insert("files".to_string(), raw_files);
+        let raw_progress = RawValue::from_string(progress)?;
+        #[derive(Serialize)]
+        struct Opened<'a> {
+            draft: Stamp,
+            input: BTreeMap<String, Box<RawValue>>,
+            progress: &'a RawValue,
+            completed: bool,
+        }
+        let body = serde_json::to_vec(&Opened {
+            draft,
+            input,
+            progress: &raw_progress,
+            completed,
+        })?;
+        respond_json_or_gzip(body, &headers)
+    })
+    .await
+    .map_err(|_| ApiError::internal("Could not open this saved import."))?
 }
 
-// A saved import can re-preview thousands of rows by sending only its
-// choices. A token belongs to this user and exactly one version of the files.
-pub(super) fn hydrate(state: &AppState, user: &str, input: &mut MigrationInput) -> ApiResult<()> {
+// A saved import can re-preview or commit thousands of rows by sending only its
+// choices. A token belongs to this user and exactly one immutable version of the
+// files; parsed sources are cached in a small bounded LRU so repeated previews
+// skip DB blob reads and CSV re-parsing while always re-checking live ownership.
+pub(super) fn hydrate_cached(
+    state: &AppState,
+    user: &str,
+    input: &mut MigrationInput,
+) -> ApiResult<Option<Arc<CachedSources>>> {
     let Some(token) = input.saved_source.take() else {
-        return Ok(());
+        return Ok(None);
     };
     if !input.files.is_empty() || input.attach.is_some() {
         return Err(changed());
     }
-    let files: String = state.lock_db()?.conn().query_row(
-        "SELECT files_json FROM monarch_import_files f JOIN monarch_imports i ON i.id=f.import_id
-         WHERE user_id=?1 AND source_token=?2 AND summary_json IS NULL",
-        params![user,token],|r|r.get(0)
-    ).optional()?.ok_or_else(changed)?;
-    if files.len() + serde_json::to_vec(&input)?.len() > 16 * 1024 * 1024 {
+    let meta: Option<i64> = state
+        .lock_db()?
+        .conn()
+        .query_row(
+            "SELECT f.bytes FROM monarch_import_files f JOIN monarch_imports i ON i.id=f.import_id
+             WHERE user_id=?1 AND source_token=?2 AND summary_json IS NULL",
+            params![user, token],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(file_bytes) = meta else {
+        return Err(changed());
+    };
+    let choices_bytes = serde_json::to_vec(&input)?.len();
+    if (file_bytes.max(0) as usize).saturating_add(choices_bytes) > MAX_HYDRATED_BYTES {
         return Err(ApiError::bad_request(
-            "This preview exceeds 16 MB. Split the export into smaller batches.",
+            "This preview exceeds 24 MB. Split the export into smaller batches.",
         ));
     }
-    input.files = serde_json::from_str(&files)?;
-    Ok(())
+    let cache_key = (user.to_string(), token.clone());
+    if let Ok(mut cache) = state.monarch_source_cache.lock() {
+        if let Some(pos) = cache.iter().position(|(k, _)| *k == cache_key) {
+            let entry = cache.remove(pos).expect("position valid");
+            if let Ok(cached) = entry.1.clone().downcast::<CachedSources>() {
+                cache.push_back(entry);
+                return Ok(Some(cached));
+            }
+        }
+    }
+    let files_raw: String = state
+        .lock_db()?
+        .conn()
+        .query_row(
+            "SELECT files_json FROM monarch_import_files f JOIN monarch_imports i ON i.id=f.import_id
+             WHERE user_id=?1 AND source_token=?2 AND summary_json IS NULL",
+            params![user, token],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(changed)?;
+    let files: Vec<SourceFile> = serde_json::from_str(&files_raw)?;
+    let parsed = parse_source_files(&files)?;
+    let digest = files_digest(&files)?;
+    let cached = Arc::new(CachedSources {
+        files,
+        parsed,
+        files_digest: digest,
+    });
+    if let Ok(mut cache) = state.monarch_source_cache.lock() {
+        if cache.len() >= MAX_SOURCE_CACHE_ENTRIES {
+            cache.pop_front();
+        }
+        cache.push_back((cache_key, cached.clone()));
+    }
+    Ok(Some(cached))
 }
 
 async fn checkpoint(
@@ -175,6 +248,16 @@ async fn checkpoint(
     let tx = db.conn_mut().transaction()?;
     let mut stamp = match req.draft {
         None => {
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM monarch_imports WHERE user_id=?1 AND choices_json IS NOT NULL",
+                [&user.id],
+                |r| r.get(0),
+            )?;
+            if count >= MAX_USER_DRAFTS {
+                return Err(ApiError::bad_request(
+                    "You have reached the limit of 25 saved imports. Remove an old draft to save another.",
+                ));
+            }
             let id = Uuid::new_v4().to_string();
             tx.execute(
                 "INSERT INTO monarch_imports (id,user_id,version,updated_at,name,file_count,choices_json,progress_json)
@@ -232,6 +315,19 @@ async fn checkpoint(
             "This draft is too large. Split the files into smaller batches.",
         ));
     }
+    let total_bytes: i64 = tx.query_row(
+        "SELECT COALESCE(SUM(COALESCE(f.bytes,0) + COALESCE(length(i.choices_json),0) + COALESCE(length(i.progress_json),0)), 0)
+         FROM monarch_imports i
+         LEFT JOIN monarch_import_files f ON f.import_id=i.id
+         WHERE i.user_id=?1 AND i.choices_json IS NOT NULL",
+        [&user.id],
+        |r| r.get(0),
+    )?;
+    if total_bytes > MAX_USER_DRAFT_BYTES {
+        return Err(ApiError::bad_request(
+            "Your saved imports exceed the 64 MB storage limit. Remove an old draft to free space.",
+        ));
+    }
     tx.commit()?;
     Ok(Json(stamp))
 }
@@ -269,6 +365,7 @@ pub(super) fn start(
     conn: &Connection,
     user: &str,
     req: &CommitRequest,
+    cached: Option<&CachedSources>,
     summary: &Summary,
 ) -> ApiResult<Option<String>> {
     if req.input.attach.is_some() {
@@ -281,9 +378,12 @@ pub(super) fn start(
     }
     let now = Utc::now().to_rfc3339();
     let totals = serde_json::to_string(summary)?;
+    let source_files = cached.map_or(req.input.files.as_slice(), |c| c.files.as_slice());
     let id = if let Some(stamp) = &req.draft {
         let mut input = req.input.clone();
-        let files = serde_json::to_string(&std::mem::take(&mut input.files))?;
+        input.files.clear();
+        input.saved_source = None;
+        let files = serde_json::to_string(source_files)?;
         let choices = serde_json::to_string(&input)?;
         if conn.execute(
             "UPDATE monarch_imports SET version=version+1,updated_at=?4,summary_json=?5
@@ -296,7 +396,7 @@ pub(super) fn start(
         conn.execute(
             "INSERT INTO monarch_imports (id,user_id,version,updated_at,name,file_count,summary_json)
              VALUES (?1,?2,1,?3,'Monarch import',?4,?5)",
-            params![id,user,now,req.input.files.len(),totals],
+            params![id,user,now,source_files.len(),totals],
         )?;
         id
     };
@@ -321,10 +421,17 @@ async fn purge(
     tokio::task::spawn_blocking(move || {
         let mut db = state.lock_db()?;
         let tx = db.conn_mut().transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let (digest,saved): (String,bool) = tx.query_row(
-            "SELECT digest,choices_json IS NOT NULL FROM monarch_imports WHERE id=?1 AND user_id=?2 AND version=?3 AND digest IS NOT NULL",
-            params![id,user.id,req.version], |row| Ok((row.get(0)?,row.get(1)?))
-        ).optional()?.ok_or_else(changed)?;
+        let row: Option<(i64, Option<String>, bool)> = tx.query_row(
+            "SELECT version, digest, choices_json IS NOT NULL FROM monarch_imports WHERE id=?1 AND user_id=?2",
+            params![id, user.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?;
+        let Some((version, digest_opt, saved)) = row else {
+            return Err(ApiError::not_found("Import not found."));
+        };
+        let Some(digest) = digest_opt.filter(|_| version == req.version) else {
+            return Err(changed());
+        };
         let result = rollback::preview(&tx,&id,&user.id,&digest,req.version)?;
         if let Some(revision) = req.revision {
             if revision != result.revision || !result.blockers.is_empty() {

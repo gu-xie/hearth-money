@@ -39,7 +39,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
   const advisor = useDecisionAssist(!w.example && w.isWritable ? w.options.decision_review : undefined);
   const hints = rows.flatMap((account) => {
     const hint = typeHint(account, advisor);
-    if (account.target !== "new" || w.isReviewed(account) || w.input.mappings[account.name]?.account_type ||
+    if (account.target !== "new" || w.isReviewed(account) || (Object.hasOwn(w.input.mappings, account.name) && w.input.mappings[account.name]?.account_type) ||
         !hint || hint.label === (account.asset_kind ?? account.account_type)) return [];
     return [{ account, hint }];
   });
@@ -95,7 +95,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
   return (
     <section className="migration-panel match-panel" onKeyDown={(e) => {
       if (e.key === "Enter" && !e.repeat && !e.altKey && !e.metaKey && !e.ctrlKey &&
-        e.target instanceof HTMLElement && e.target.matches("h2,h3")) {
+        e.target instanceof HTMLElement && e.target.matches("[data-confirm-scope='true']")) {
         e.preventDefault();
         advance();
       }
@@ -105,7 +105,8 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           <h2 tabIndex={-1}>Match your accounts</h2>
           <p>{matched ? matched + " of " + rows.length + " matched to existing accounts. " : ""}Review each destination before importing.</p>
         </div>
-        <DecisionAssist advisor={advisor} accounts questions={rows.flatMap(accountQuestions)} disabled={w.stale || w.checking} />
+        <DecisionAssist advisor={advisor} accounts questions={rows.flatMap(accountQuestions)}
+          disabled={w.stale || w.checking} onRefresh={() => void w.refreshOptions()} />
         <button className="btn btn-sm" disabled={w.checking || !w.isWritable} onClick={connect}><Icon name="plus" size={13} /> Connect a bank</button>
       </header>
       {hints.length > 1 && <details className="migration-cutoff account-hints">
@@ -139,7 +140,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           </div>
         </aside>}
         <div className="match-main">
-          <h3 tabIndex={-1} ref={heading} className="match-heading">
+          <h3 tabIndex={-1} ref={heading} className="match-heading" data-confirm-scope="true">
             <span>Monarch · Account {index + 1} of {rows.length}</span>
             {w.isReviewed(active) && <span className="match-done"><Icon name="check" size={14} /> Reviewed</span>}
           </h3>
@@ -151,9 +152,12 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
               {index > 0 ? "Previous" : "Back to files"}
             </button>
             <span role="status">{w.checking ? "Checking matches…" : ""}</span>
-            <button className="btn btn-primary" title="Enter confirms the current account while the heading is focused" aria-keyshortcuts="Enter" disabled={!canProceed} onClick={advance}>
-              {action} <Icon name="chevron-right" />
-            </button>
+            <div className="migration-inline match-confirm-group">
+              <span className="match-shortcut"><kbd>Enter</kbd> confirms when account header is focused</span>
+              <button className="btn btn-primary" aria-keyshortcuts="Enter" disabled={!canProceed} onClick={advance}>
+                {action} <Icon name="chevron-right" />
+              </button>
+            </div>
           </footer>
         </div>
       </div>
@@ -172,6 +176,9 @@ function AccountRow({ w, account: a, plan, advisor }: { w: Wizard; account: Mona
   const joinable = plan.accounts.filter((other) => other.name !== a.name && other.target === "new");
   const combined = target.startsWith("source:") ? target.slice("source:".length) : "";
   const selected = w.options.accounts.find((item) => item.id === target);
+  const effectiveVisibility: AccountVisibility | undefined = selected
+    ? (a.target === selected.id ? a.visibility : selected.visibility)
+    : undefined;
 
   const prior = w.options.accounts.find((item) => item.id === a.remembered_id);
   const linkFirst = prior && w.options.manual_ids.includes(prior.id) && selected && selected.id !== prior.id;
@@ -230,7 +237,7 @@ function AccountRow({ w, account: a, plan, advisor }: { w: Wizard; account: Mona
               {(["Connected", "Manual & offline", "Hidden"] as const).map((group, i) => {
                 const accounts = options.filter((acct) => (acct.is_hidden ? 2 : acct.connection_id && !acct.is_manual ? 0 : 1) === i);
                 return accounts.length > 0 && <optgroup label={group} key={group}>
-                  {accounts.map((acct) => <option value={acct.id} key={acct.id}>{accountLabel(acct)}</option>)}
+                  {accounts.map((acct) => <option value={acct.id} key={acct.id}>{accountLabel(acct, acct.id === a.target ? a.visibility : undefined)}</option>)}
                 </optgroup>;
               })}
               {a.reason !== "remembered" && joinable.length > 0 && (
@@ -242,8 +249,8 @@ function AccountRow({ w, account: a, plan, advisor }: { w: Wizard; account: Mona
               <option value="skip">Skip this account</option>
             </select>
           </label>
-          {selected && <p className="match-small-detail">{accountLabel(selected)}</p>}
-          {selected && <p>{assetKindOf(selected) ? assetLabels[assetKindOf(selected)!] : accountTypes[selected.account_type]} · {selected.visibility === "private" ? "Only me" : "Household"}{selected.connection_id ? " · Bank sync continues" : ""}</p>}
+          {selected && <p className="match-small-detail">{accountLabel(selected, effectiveVisibility)}</p>}
+          {selected && <p>{assetKindOf(selected) ? assetLabels[assetKindOf(selected)!] : accountTypes[selected.account_type]} · {effectiveVisibility === "private" ? "Only me" : "Household"}{selected.connection_id ? " · Bank sync continues" : ""}</p>}
           {signals.length > 0 && <div className="match-evidence">{signals.map((s) => <span key={s}>{s}</span>)}</div>}
           {!target && <p className="migration-warning">{local?.target.startsWith("source:") ? "The combined destination changed. Choose another account." :
             choices.length ? "Check the possible matches below, or choose a different destination." : "Choose a destination or skip this account."}</p>}
@@ -255,7 +262,7 @@ function AccountRow({ w, account: a, plan, advisor }: { w: Wizard; account: Mona
             <span>{target && target !== "new" ? "Other possible matches" : "Possible matches"}</span>
             {choices.map(({ acct, hints }) => (
               <button type="button" key={acct.id} onClick={() => patch({ target: acct.id })}>
-                <span><strong>{accountLabel(acct)}</strong><small>{hints.join(" · ")}</small></span>
+                <span><strong>{accountLabel(acct, acct.id === a.target ? a.visibility : undefined)}</strong><small>{hints.join(" · ")}</small></span>
                 <span>Use <Icon name="chevron-right" size={13} /></span>
               </button>
             ))}

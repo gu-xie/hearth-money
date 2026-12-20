@@ -180,6 +180,7 @@ impl Plan {
                 },
                 file: 0,
                 original_id: Some(tx.id.clone()),
+                merchant_from_statement: false,
             });
         }
         let mut stmt = conn.prepare("SELECT as_of_date, balance_cents FROM account_balances WHERE account_id = ?1 ORDER BY as_of_date")?;
@@ -216,14 +217,20 @@ impl Plan {
                 }
             }
         }
-        let hints = if input.attach.is_some() {
+        let mut grouped = Vec::new();
+        let mut source_labels = HashMap::new();
+        let groups = summarize(sources);
+        let all_mapped = groups.values().all(|g| {
+            input
+                .mappings
+                .get(&g.name)
+                .is_some_and(|m| !m.target.trim().is_empty())
+        });
+        let hints = if input.attach.is_some() || all_mapped {
             HashMap::new()
         } else {
             suggestions::history(conn, ledger, sources)?
         };
-        let mut grouped = Vec::new();
-        let mut source_labels = HashMap::new();
-        let groups = summarize(sources);
         let horizon = groups
             .values()
             .map(|g| g.last.as_str())

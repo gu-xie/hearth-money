@@ -2,12 +2,13 @@
 //! supporting `logprobs: true` and `top_logprobs`.
 
 use crate::{
-    build_no_redirect_client, enforce_outbound_policy, ClassifyError, DecisionProvider,
-    NetworkAuditSink,
+    build_no_redirect_client, enforce_outbound_policy, read_bounded_body,
+    validate_decision_endpoint_scheme, ClassifyError, DecisionProvider, LocalOnlyCheck,
+    NetworkAuditSink, MAX_DECISION_RESPONSE_BYTES,
 };
 use async_trait::async_trait;
 use hearth_core::config::DecisionEndpointConfig;
-use hearth_core::privacy::{classify_url, RecordNetworkRequest};
+use hearth_core::privacy::RecordNetworkRequest;
 use hearth_core::types::{DecisionRequest, DecisionResponse, NetworkPurpose, PrivacyScope};
 use hearth_core::vault::SecretStore;
 use serde::{Deserialize, Serialize};
@@ -72,7 +73,7 @@ struct TopLogprobEntry {
 pub struct LogprobProvider {
     config: DecisionEndpointConfig,
     chat_url: String,
-    local_only_mode: bool,
+    local_only_check: LocalOnlyCheck,
     privacy_scope: PrivacyScope,
     client: reqwest::Client,
     secrets: Option<Arc<dyn SecretStore>>,
@@ -94,19 +95,23 @@ impl LogprobProvider {
             format!("{base}/chat/completions")
         };
 
-        let classified = classify_url(&chat_url)
-            .map_err(|e| ClassifyError::InvalidEndpoint(e.to_string()))?;
+        let classified = validate_decision_endpoint_scheme(&chat_url)?;
         let client = build_no_redirect_client(timeout_ms)?;
 
         Ok(Self {
             config,
             chat_url,
-            local_only_mode,
+            local_only_check: Arc::new(move || local_only_mode),
             privacy_scope: classified.scope,
             client,
             secrets,
             audit,
         })
+    }
+
+    pub fn with_local_only_check(mut self, check: LocalOnlyCheck) -> Self {
+        self.local_only_check = check;
+        self
     }
 
     fn resolve_bearer_token(&self) -> Result<Option<zeroize::Zeroizing<String>>, ClassifyError> {
@@ -124,11 +129,14 @@ impl LogprobProvider {
 }
 
 /// Maps single-letter option codes (`A`, `B`, `C`, ...) back to labels and
-/// converts raw token logprobs into a normalized probability distribution.
+/// converts raw token logprobs into probabilities without inflating single or
+/// uncalibrated fallback scores to 100% confidence.
+///
+/// Returns `(label, confidence, scores, uncalibrated)`.
 fn extract_scores_from_logprobs(
     labels: &[String],
     resp: &LogprobChatResponse,
-) -> Result<(String, f64, BTreeMap<String, f64>), ClassifyError> {
+) -> Result<(String, f64, BTreeMap<String, f64>, bool), ClassifyError> {
     let choice = resp
         .choices
         .first()
@@ -141,6 +149,8 @@ fn extract_scores_from_logprobs(
     }
 
     let mut raw_probs: BTreeMap<String, f64> = BTreeMap::new();
+    let mut saw_logprob_candidate = false;
+    let mut invalid_logprob = false;
 
     if let Some(first_tok) = choice
         .logprobs
@@ -151,20 +161,42 @@ fn extract_scores_from_logprobs(
             for entry in &first_tok.top_logprobs {
                 let cleaned = entry.token.trim().to_ascii_uppercase();
                 if let Some(label) = code_to_label.get(&cleaned) {
-                    let p = entry.logprob.exp();
+                    saw_logprob_candidate = true;
+                    if !entry.logprob.is_finite() || entry.logprob > 1e-6 {
+                        invalid_logprob = true;
+                        continue;
+                    }
+                    let p = entry.logprob.exp().clamp(0.0, 1.0);
                     *raw_probs.entry(label.clone()).or_insert(0.0) += p;
                 }
             }
         } else {
             let cleaned = first_tok.token.trim().to_ascii_uppercase();
             if let Some(label) = code_to_label.get(&cleaned) {
-                raw_probs.insert(label.clone(), first_tok.logprob.exp());
+                saw_logprob_candidate = true;
+                if !first_tok.logprob.is_finite() || first_tok.logprob > 1e-6 {
+                    invalid_logprob = true;
+                } else {
+                    raw_probs.insert(label.clone(), first_tok.logprob.exp().clamp(0.0, 1.0));
+                }
             }
         }
     }
 
+    if invalid_logprob {
+        return Err(ClassifyError::InvalidResponse(
+            "provider returned invalid non-finite or positive logprob".to_string(),
+        ));
+    }
+
     // Fallback to text content if logprobs were omitted or did not match a code.
-    if raw_probs.is_empty() {
+    // Never normalize a single uncalibrated fallback score by itself.
+    let (scores, uncalibrated) = if raw_probs.is_empty() {
+        if saw_logprob_candidate {
+            return Err(ClassifyError::InvalidResponse(
+                "no valid label probabilities in logprobs".to_string(),
+            ));
+        }
         let content = choice
             .message
             .content
@@ -188,23 +220,32 @@ fn extract_scores_from_logprobs(
                 "could not map completion '{content}' to any candidate label"
             )));
         }
-    }
-
-    let total: f64 = raw_probs.values().sum();
-    let mut normalized = BTreeMap::new();
-    if total > 0.0 {
-        for (k, v) in raw_probs {
-            normalized.insert(k, (v / total).clamp(0.0, 1.0));
+        (raw_probs, true)
+    } else {
+        let total: f64 = raw_probs.values().sum();
+        if !total.is_finite() || total <= 0.0 {
+            return Err(ClassifyError::InvalidResponse(
+                "invalid total probability mass in logprobs".to_string(),
+            ));
         }
-    }
+        // Only renormalize when summed duplicate/rounded option probabilities exceed 1.0.
+        // Never divide a partial distribution by itself, which inflates low confidence to 1.0.
+        let mut adjusted = BTreeMap::new();
+        for (k, v) in raw_probs {
+            let p = if total > 1.0 { v / total } else { v };
+            adjusted.insert(k, p.clamp(0.0, 1.0));
+        }
+        let uncalibrated = total < 0.5;
+        (adjusted, uncalibrated)
+    };
 
-    let (best_label, best_conf) = normalized
+    let (best_label, best_conf) = scores
         .iter()
         .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(k, v)| (k.clone(), *v))
         .ok_or_else(|| ClassifyError::InvalidResponse("no valid label scores".to_string()))?;
 
-    Ok((best_label, best_conf, normalized))
+    Ok((best_label, best_conf, scores, uncalibrated))
 }
 
 #[async_trait]
@@ -226,7 +267,7 @@ impl DecisionProvider for LogprobProvider {
 
         let classified = enforce_outbound_policy(
             &self.chat_url,
-            self.local_only_mode,
+            (self.local_only_check)(),
             &self.config.provider_id,
             "POST",
             NetworkPurpose::AiDecision,
@@ -315,7 +356,27 @@ impl DecisionProvider for LogprobProvider {
         };
 
         let status = resp.status();
-        let resp_bytes = resp.bytes().await?;
+        let resp_bytes = match read_bounded_body(resp, MAX_DECISION_RESPONSE_BYTES).await {
+            Ok(bytes) => bytes,
+            Err((received, err)) => {
+                let elapsed_ms = started.elapsed().as_millis() as i64;
+                if let Some(sink) = self.audit.as_ref() {
+                    sink.record(RecordNetworkRequest {
+                        purpose: NetworkPurpose::AiDecision,
+                        provider_id: self.config.provider_id.clone(),
+                        method: "POST".to_string(),
+                        raw_url: self.chat_url.clone(),
+                        status_code: Some(status.as_u16() as i32),
+                        bytes_sent: body_bytes.len() as i64,
+                        bytes_received: received as i64,
+                        duration_ms: elapsed_ms,
+                        blocked: false,
+                        error: Some(err.to_string()),
+                    });
+                }
+                return Err(err);
+            }
+        };
         let elapsed_ms = started.elapsed().as_millis() as u64;
 
         if let Some(sink) = self.audit.as_ref() {
@@ -350,7 +411,8 @@ impl DecisionProvider for LogprobProvider {
 
         let parsed: LogprobChatResponse = serde_json::from_slice(&resp_bytes)
             .map_err(|e| ClassifyError::InvalidResponse(e.to_string()))?;
-        let (label, confidence, scores) = extract_scores_from_logprobs(&req.labels, &parsed)?;
+        let (label, confidence, scores, uncalibrated) =
+            extract_scores_from_logprobs(&req.labels, &parsed)?;
 
         Ok(DecisionResponse {
             label,
@@ -360,6 +422,7 @@ impl DecisionProvider for LogprobProvider {
             provider_id: self.config.provider_id.clone(),
             privacy_scope: classified.scope,
             leaves_device: classified.scope.leaves_device(),
+            uncalibrated,
         })
     }
 
@@ -373,7 +436,7 @@ impl DecisionProvider for LogprobProvider {
         );
         let _ = enforce_outbound_policy(
             &models_url,
-            self.local_only_mode,
+            (self.local_only_check)(),
             &self.config.provider_id,
             "GET",
             NetworkPurpose::HealthCheck,
@@ -455,11 +518,77 @@ mod tests {
             }],
         };
 
-        let (label, conf, scores) = extract_scores_from_logprobs(&labels, &resp).unwrap();
+        let (label, conf, scores, uncalibrated) =
+            extract_scores_from_logprobs(&labels, &resp).unwrap();
         assert_eq!(label, "Coffee & Cafes");
         assert!(conf > 0.90);
+        assert!(!uncalibrated);
         assert_eq!(scores.len(), 3);
         let sum: f64 = scores.values().sum();
         assert!((sum - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn text_only_fallback_is_never_normalized_to_100_percent() {
+        let labels = vec!["same".to_string(), "separate".to_string()];
+        let resp = LogprobChatResponse {
+            choices: vec![LogprobChoice {
+                message: LogprobMessage {
+                    content: Some("A".to_string()),
+                },
+                logprobs: None,
+            }],
+        };
+        let (label, conf, scores, uncalibrated) =
+            extract_scores_from_logprobs(&labels, &resp).unwrap();
+        assert_eq!(label, "same");
+        assert!(uncalibrated);
+        assert!((conf - 0.80).abs() < 1e-6);
+        assert!((scores["same"] - 0.80).abs() < 1e-6);
+    }
+
+    #[test]
+    fn incomplete_probability_mass_is_not_inflated_and_flagged_uncalibrated() {
+        let labels = vec!["same".to_string(), "separate".to_string()];
+        let resp = LogprobChatResponse {
+            choices: vec![LogprobChoice {
+                message: LogprobMessage {
+                    content: Some("A".to_string()),
+                },
+                logprobs: Some(ChoiceLogprobs {
+                    content: vec![TokenLogprob {
+                        token: "A".to_string(),
+                        logprob: -2.0,
+                        top_logprobs: vec![TopLogprobEntry {
+                            token: "A".to_string(),
+                            logprob: -2.0,
+                        }],
+                    }],
+                }),
+            }],
+        };
+        let (label, conf, _scores, uncalibrated) =
+            extract_scores_from_logprobs(&labels, &resp).unwrap();
+        assert_eq!(label, "same");
+        assert!(uncalibrated);
+        assert!((conf - (-2.0_f64).exp()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rejects_external_http_endpoint() {
+        let err = LogprobProvider::new(
+            DecisionEndpointConfig {
+                provider_id: "ext-http".to_string(),
+                kind: hearth_core::config::DecisionRouterMode::Logprob,
+                endpoint: "http://api.example.com/v1".to_string(),
+                model: "test".to_string(),
+                secret_key_name: None,
+            },
+            2000,
+            false,
+            None,
+            None,
+        );
+        assert!(matches!(err, Err(ClassifyError::InvalidEndpoint(_))));
     }
 }

@@ -292,6 +292,7 @@ impl DecisionProvider for MockDecisionProvider {
             provider_id: self.provider_id.clone(),
             privacy_scope: PrivacyScope::OnThisHost,
             leaves_device: false,
+            uncalibrated: false,
         })
     }
 

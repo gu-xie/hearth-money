@@ -9,26 +9,87 @@ use hearth_connectors::reconcile::{
 };
 use uuid::Uuid;
 
+const MAX_BUCKET_CANDIDATES: usize = 32;
+
+struct NormNames {
+    raw_norm: String,
+    merchant_norm: String,
+    raw_key: String,
+    merchant_key: String,
+}
+
+impl NormNames {
+    fn new(raw: &str, merchant: &str) -> Self {
+        Self {
+            raw_norm: normalize_merchant(raw),
+            merchant_norm: normalize_merchant(merchant),
+            raw_key: key(raw),
+            merchant_key: key(merchant),
+        }
+    }
+
+    fn matches(&self, other: &NormNames) -> bool {
+        let pairs = [
+            (&self.raw_norm, &self.raw_key),
+            (&self.merchant_norm, &self.merchant_key),
+        ];
+        let other_pairs = [
+            (&other.raw_norm, &other.raw_key),
+            (&other.merchant_norm, &other.merchant_key),
+        ];
+        for (a_norm, a_key) in pairs {
+            for (b_norm, b_key) in other_pairs {
+                if (!a_norm.is_empty() && a_norm == b_norm)
+                    || (!a_key.is_empty() && a_key == b_key)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 struct Candidate<'a> {
     index: usize,
     account: String,
+    account_idx: usize,
     key: String,
     day: NaiveDate,
+    names: NormNames,
     previous: Option<usize>,
     found: Option<(&'a Transaction, &'static str)>,
 }
 
+struct LedgerEntry<'a> {
+    tx: &'a Transaction,
+    names: NormNames,
+}
+
+enum Possible<'a> {
+    None,
+    Found(&'a Transaction, bool),
+    Dense,
+}
+
 struct Index<'a> {
+    account_ids: HashMap<&'a str, usize>,
     by_id: HashMap<&'a str, &'a Transaction>,
-    by_day: HashMap<(String, NaiveDate, i64), Vec<&'a Transaction>>,
-    pending: HashMap<&'a str, Vec<&'a Transaction>>,
+    by_day: HashMap<(usize, NaiveDate, i64), Vec<LedgerEntry<'a>>>,
+    pending: HashMap<usize, Vec<(NaiveDate, LedgerEntry<'a>)>>,
     identified: HashSet<&'a str>,
     used: HashSet<&'a str>,
 }
 
 impl<'a> Index<'a> {
+    fn intern_account(map: &mut HashMap<&'a str, usize>, id: &'a str) -> usize {
+        let next = map.len();
+        *map.entry(id).or_insert(next)
+    }
+
     fn new(ledger: &'a Ledger) -> Self {
         let mut index = Self {
+            account_ids: HashMap::new(),
             by_id: HashMap::new(),
             by_day: HashMap::new(),
             pending: HashMap::new(),
@@ -45,16 +106,30 @@ impl<'a> Index<'a> {
                 continue;
             }
             index.by_id.insert(t.id.as_str(), t);
-            if let Ok(day) = NaiveDate::parse_from_str(&t.posted_date, "%Y-%m-%d") {
+            let acct_idx = Self::intern_account(&mut index.account_ids, t.account_id.as_str());
+            let parsed_day = NaiveDate::parse_from_str(&t.posted_date, "%Y-%m-%d").ok();
+            if let Some(day) = parsed_day {
                 index
                     .by_day
-                    .entry((t.account_id.clone(), day, t.amount_cents))
+                    .entry((acct_idx, day, t.amount_cents))
                     .or_default()
-                    .push(t);
+                    .push(LedgerEntry {
+                        tx: t,
+                        names: NormNames::new(&t.raw_name, &t.merchant_name),
+                    });
+                if t.is_pending {
+                    index.pending.entry(acct_idx).or_default().push((
+                        day,
+                        LedgerEntry {
+                            tx: t,
+                            names: NormNames::new(&t.raw_name, &t.merchant_name),
+                        },
+                    ));
+                }
             }
-            if t.is_pending {
-                index.pending.entry(&t.account_id).or_default().push(t);
-            }
+        }
+        for rows in index.pending.values_mut() {
+            rows.sort_by_key(|(day, _)| *day);
         }
         index
     }
@@ -67,67 +142,83 @@ impl<'a> Index<'a> {
     fn exact(&self, item: &Candidate, inc: &ConnectorTransaction) -> Option<&'a Transaction> {
         let same_day = self
             .by_day
-            .get(&(item.account.clone(), item.day, inc.amount_cents))?;
+            .get(&(item.account_idx, item.day, inc.amount_cents))?;
         same_day
             .iter()
-            .copied()
-            .filter(|t| self.eligible(item, t) && same_name(t, inc))
-            .min_by_key(|t| (t.is_pending, key(&t.raw_name) != key(&inc.raw_name)))
+            .filter(|e| self.eligible(item, e.tx) && e.names.matches(&item.names))
+            .min_by_key(|e| (e.tx.is_pending, e.names.raw_key != item.names.raw_key))
+            .map(|e| e.tx)
     }
 
-    fn possible(
-        &self,
-        item: &Candidate,
-        inc: &ConnectorTransaction,
-    ) -> Option<(&'a Transaction, bool)> {
+    fn possible(&self, item: &Candidate, inc: &ConnectorTransaction) -> Possible<'a> {
         let mut candidates = Vec::new();
+        let mut scanned = 0usize;
         for diff in -3..=3 {
             let Some(day) = item.day.checked_add_signed(chrono::Duration::days(diff)) else {
                 continue;
             };
             if let Some(rows) = self
                 .by_day
-                .get(&(item.account.clone(), day, inc.amount_cents))
+                .get(&(item.account_idx, day, inc.amount_cents))
             {
-                for t in rows {
-                    if !self.eligible(item, t) {
+                if rows.len() > MAX_BUCKET_CANDIDATES {
+                    return Possible::Dense;
+                }
+                for e in rows {
+                    if !self.eligible(item, e.tx) {
                         continue;
                     }
-                    let score = similarity(t, inc);
+                    scanned += 1;
+                    if scanned > MAX_BUCKET_CANDIDATES * 2 {
+                        return Possible::Dense;
+                    }
+                    let score = similarity_fast(e, &item.names, inc);
                     if score >= if diff == 0 { 0.70 } else { 0.85 } {
-                        candidates.push((*t, score, diff.abs()));
+                        candidates.push((e.tx, score, diff.abs()));
                     }
                 }
             }
         }
         let cfg = ReconcileConfig::default();
-        if let Some(rows) = self.pending.get(item.account.as_str()) {
-            for t in rows {
-                if !self.eligible(item, t)
-                    || !amount_matches_pending(t.amount_cents, inc.amount_cents, &cfg)
+        let window = cfg.pending_date_window_days;
+        if let (Some(rows), Some(min_day), Some(max_day)) = (
+            self.pending.get(&item.account_idx),
+            item.day.checked_sub_signed(chrono::Duration::days(window)),
+            item.day.checked_add_signed(chrono::Duration::days(window)),
+        ) {
+            let start = rows.partition_point(|(d, _)| *d < min_day);
+            let mut pending_eligible = 0usize;
+            for (day, e) in &rows[start..] {
+                if *day > max_day {
+                    break;
+                }
+                if !self.eligible(item, e.tx)
+                    || !amount_matches_pending(e.tx.amount_cents, inc.amount_cents, &cfg)
                 {
                     continue;
                 }
-                let Ok(day) = NaiveDate::parse_from_str(&t.posted_date, "%Y-%m-%d") else {
-                    continue;
-                };
-                let days = (day - item.day).num_days().abs();
-                if days > cfg.pending_date_window_days {
-                    continue;
+                pending_eligible += 1;
+                if pending_eligible > MAX_BUCKET_CANDIDATES {
+                    return Possible::Dense;
                 }
-                let score = similarity(t, inc);
+                let days = (*day - item.day).num_days().abs();
+                let score = similarity_fast(e, &item.names, inc);
                 if score >= cfg.min_merchant_similarity {
-                    candidates.push((*t, score, days));
+                    candidates.push((e.tx, score, days));
                 }
             }
         }
         let unique = candidates
             .first()
             .is_some_and(|first| candidates.iter().all(|c| c.0.id == first.0.id));
-        candidates
+        match candidates
             .into_iter()
             .max_by(|a, b| a.1.total_cmp(&b.1).then(b.2.cmp(&a.2)))
             .map(|(t, _, _)| (t, unique))
+        {
+            Some((t, u)) => Possible::Found(t, u),
+            None => Possible::None,
+        }
     }
 
     // Renamed merchants sometimes share no text with a bank statement. An
@@ -141,10 +232,10 @@ impl<'a> Index<'a> {
             let Some(day) = item.day.checked_add_signed(chrono::Duration::days(offset)) else {
                 continue;
             };
-            if let Some(entries) = self.by_day.get(&(item.account.clone(), day, cents)) {
-                for &tx in entries {
-                    if !tx.is_hidden && self.eligible(item, tx) {
-                        options.push(tx);
+            if let Some(entries) = self.by_day.get(&(item.account_idx, day, cents)) {
+                for e in entries {
+                    if !e.tx.is_hidden && self.eligible(item, e.tx) {
+                        options.push(e.tx);
                         if options.len() == 6 {
                             return options;
                         }
@@ -157,16 +248,65 @@ impl<'a> Index<'a> {
 }
 
 // Nearby options and accepted comparisons use the same revision. A saved
-// explicit pick must be rechecked after settlement or another ledger edit.
+// explicit pick or manual merge must be rechecked after settlement or any edit
+// to either the target or the manual source transaction.
 fn bind_comparison(
     matched: &mut MatchedRow,
     tx: Option<&Transaction>,
+    original: Option<&Transaction>,
     ledger: &Ledger,
     reason: &str,
 ) -> ApiResult<()> {
+    let source_state = original.map(|old| {
+        let mut children: Vec<_> = ledger
+            .existing
+            .iter()
+            .filter(|c| c.parent_transaction_id.as_deref() == Some(old.id.as_str()))
+            .map(|c| {
+                (
+                    c.id.as_str(),
+                    c.posted_date.as_str(),
+                    c.amount_cents,
+                    c.category_id.as_deref(),
+                    c.notes.as_str(),
+                    &c.tag_ids,
+                )
+            })
+            .collect();
+        children.sort_by_key(|c| c.0);
+        let peer = old.transfer_pair_id.as_deref().and_then(|pid| {
+            ledger.existing.iter().find(|p| p.id == pid).map(|p| {
+                (
+                    p.id.as_str(),
+                    p.account_id.as_str(),
+                    p.amount_cents,
+                    p.is_transfer,
+                    p.transfer_pair_id.as_deref(),
+                )
+            })
+        });
+        (
+            old.id.as_str(),
+            old.category_id.as_deref(),
+            old.is_reviewed,
+            old.user_locked_category,
+            old.is_hidden,
+            old.is_pending,
+            old.notes.as_str(),
+            &old.tag_ids,
+            old.amount_cents,
+            old.posted_date.as_str(),
+            old.merchant_name.as_str(),
+            old.is_transfer,
+            old.transfer_pair_id.as_deref(),
+            children,
+            peer,
+        )
+    });
     matched.revision = Some(hex::encode(Sha256::digest(serde_json::to_vec(&(
         &*matched,
         tx.map(|t| (t.is_pending, protected(t, ledger))),
+        source_state,
         reason,
     ))?)));
     Ok(())
@@ -193,19 +333,28 @@ pub(super) fn same_name(t: &Transaction, inc: &ConnectorTransaction) -> bool {
     })
 }
 
-fn similarity(t: &Transaction, inc: &ConnectorTransaction) -> f64 {
-    if same_name(t, inc) {
+fn similarity_fast(entry: &LedgerEntry<'_>, inc_names: &NormNames, inc: &ConnectorTransaction) -> f64 {
+    if entry.names.matches(inc_names) {
         return 1.0;
     }
     let mut best = 0.0_f64;
-    for first in [&t.merchant_name, &t.raw_name] {
-        for second in [&inc.merchant_name, &inc.raw_name] {
-            if first.len().max(second.len()) <= 256
-                && !normalize_merchant(first).is_empty()
-                && !normalize_merchant(second).is_empty()
-            {
-                best = best.max(merchant_similarity(first, second));
+    let firsts = [
+        (&entry.tx.merchant_name, &entry.names.merchant_norm),
+        (&entry.tx.raw_name, &entry.names.raw_norm),
+    ];
+    let seconds = [
+        (&inc.merchant_name, &inc_names.merchant_norm),
+        (&inc.raw_name, &inc_names.raw_norm),
+    ];
+    for (first, first_norm) in firsts {
+        if first_norm.is_empty() {
+            continue;
+        }
+        for (second, second_norm) in seconds {
+            if second_norm.is_empty() || first.len().max(second.len()) > 256 {
+                continue;
             }
+            best = best.max(merchant_similarity(first, second));
         }
     }
     best
@@ -414,6 +563,7 @@ impl Plan {
                 account_name: inc.account_external_id.clone(),
                 category_name: source.into(),
                 source_category: source.into(),
+                merchant_from_statement: incoming.merchant_from_statement,
                 status: "excluded",
                 reason: "account",
                 ..Default::default()
@@ -528,13 +678,20 @@ impl Plan {
                     continue;
                 }
             }
+            let account_idx = index
+                .account_ids
+                .get(id.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
             candidates.push(Candidate {
                 index: i,
                 account: id.clone(),
+                account_idx,
                 key: source_key,
                 previous,
                 day: NaiveDate::parse_from_str(&inc.posted_date, "%Y-%m-%d")
                     .map_err(|_| ApiError::bad_request("Invalid transaction date."))?,
+                names: NormNames::new(&inc.raw_name, &inc.merchant_name),
                 found: durable.map(|t| (t, "saved")),
             });
             self.preview.rows.push(row);
@@ -561,9 +718,12 @@ impl Plan {
                     else {
                         continue;
                     };
-                    if let Some(rows) = index.by_day.get(&(item.account.clone(), day, cents)) {
-                        for t in rows.iter().filter(|t| index.eligible(item, t)) {
-                            *contenders.entry(t.id.as_str()).or_default() += 1;
+                    if let Some(rows) = index.by_day.get(&(item.account_idx, day, cents)) {
+                        if rows.len() > MAX_BUCKET_CANDIDATES {
+                            continue;
+                        }
+                        for e in rows.iter().filter(|e| index.eligible(item, e.tx)) {
+                            *contenders.entry(e.tx.id.as_str()).or_default() += 1;
                         }
                     }
                 }
@@ -589,42 +749,53 @@ impl Plan {
             let mut reason = item.found.map(|(_, why)| why).unwrap_or("new");
             let mut review = false;
             if found.is_none() {
-                if let Some((t, unique)) = index.possible(&item, inc) {
-                    row.bulk_eligible = unique
-                        && contenders.get(t.id.as_str()) == Some(&1)
-                        && original.is_none()
-                        && !t.is_pending
-                        && inc.amount_cents == t.amount_cents
-                        && !protected(t, ledger);
-                    found = Some(t);
-                    reason = "possible";
-                    review = true;
-                } else if let Some(previous) = item.previous {
-                    let prev = &sources[previous].tx;
-                    row.matched = Some(MatchedRow {
-                        id: format!("row-{previous}"),
-                        revision: None,
-                        date: prev.posted_date.clone(),
-                        merchant: prev.merchant_name.clone(),
-                        amount_cents: prev.amount_cents,
-                        category: prev.category_hint.clone(),
-                    });
-                    reason = "identical";
-                    review = true;
+                match index.possible(&item, inc) {
+                    Possible::Found(t, unique) => {
+                        row.bulk_eligible = unique
+                            && contenders.get(t.id.as_str()) == Some(&1)
+                            && original.is_none()
+                            && !t.is_pending
+                            && inc.amount_cents == t.amount_cents
+                            && !protected(t, ledger);
+                        found = Some(t);
+                        reason = "possible";
+                        review = true;
+                    }
+                    Possible::Dense => {
+                        row.bulk_eligible = false;
+                        reason = "ambiguous";
+                        review = true;
+                    }
+                    Possible::None => {
+                        if let Some(previous) = item.previous {
+                            let prev = &sources[previous].tx;
+                            row.matched = Some(MatchedRow {
+                                id: format!("row-{previous}"),
+                                revision: None,
+                                date: prev.posted_date.clone(),
+                                merchant: prev.merchant_name.clone(),
+                                amount_cents: prev.amount_cents,
+                                category: prev.category_hint.clone(),
+                            });
+                            reason = "identical";
+                            review = true;
+                        }
+                    }
                 }
             }
             let decision = input.resolutions.get(&i);
-            if found.is_none() && !review && original.is_none() {
+            if found.is_none() && (!review || reason == "ambiguous") && original.is_none() {
                 let nearby = index.nearby(&item, inc.amount_cents);
                 for t in &nearby {
                     let mut option = comparison(t, &classifier);
-                    bind_comparison(&mut option, Some(t), ledger, "picked")?;
+                    bind_comparison(&mut option, Some(t), original, ledger, "picked")?;
                     row.nearby.push(option);
                 }
                 if let Some(choice) = decision.filter(|d| d.action == Resolution::Pick) {
                     found = nearby.into_iter().find(|t| t.id == choice.match_id);
                     if found.is_some() {
                         reason = "picked";
+                        review = false;
                         row.resolution = Some(Resolution::Pick);
                     }
                 }
@@ -643,14 +814,28 @@ impl Plan {
                     reason = choice;
                 }
             }
+            let is_durable_link = matches!(reason, "saved" | "saved_changed");
+            let linked_conflict = is_durable_link
+                && decision.is_some_and(|d| {
+                    d.action == Resolution::Separate
+                        || row.matched.as_ref().is_none_or(|m| m.id != d.match_id)
+                });
             if let Some(matched) = &mut row.matched {
                 // Bind a long-lived draft decision to the comparison the user
-                // saw, even when a bank keeps the same ID through settlement.
-                if !matches!(reason, "saved" | "saved_changed") {
-                    bind_comparison(matched, found, ledger, reason)?;
+                // saw, including the manual source transaction on a merge.
+                if !is_durable_link || linked_conflict {
+                    bind_comparison(matched, found, original, ledger, reason)?;
                 }
             }
-            if !matches!(reason, "saved" | "saved_changed")
+            if linked_conflict {
+                row.reason = "saved_changed";
+                row.resolution = None;
+                row.status = "review";
+                self.preview.summary.needs_review += 1;
+                self.preview.rows[i] = row;
+                continue;
+            }
+            if !is_durable_link
                 && decision.is_some_and(|d| {
                     d.match_revision.as_ref().is_some_and(|expected| {
                         row.matched.as_ref().and_then(|m| m.revision.as_ref()) != Some(expected)
@@ -668,10 +853,10 @@ impl Plan {
             // Exact statement matches default to one transaction, but allow
             // a user to distinguish two real purchases before the first link.
             if review || (reason == "exact" && input.resolutions.contains_key(&i)) {
-                let decision = input
-                    .resolutions
-                    .get(&i)
-                    .filter(|d| row.matched.as_ref().is_some_and(|m| m.id == d.match_id));
+                let decision = input.resolutions.get(&i).filter(|d| {
+                    row.matched.as_ref().is_some_and(|m| m.id == d.match_id)
+                        || (reason == "ambiguous" && d.action == Resolution::Separate)
+                });
                 row.resolution = decision.map(|d| d.action);
                 match row.resolution {
                     Some(Resolution::Separate) => found = None,

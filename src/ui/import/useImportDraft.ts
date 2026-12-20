@@ -7,9 +7,41 @@ interface Session {
   stamp?: DraftStamp;
   files?: MonarchInput["files"];
   saved?: Checkpoint;
+  savedSubstantiveKey?: string;
+  savedNavKey?: string;
   pending?: Checkpoint;
   saving?: Promise<boolean>;
+  uploadingFiles?: boolean;
   failed?: boolean;
+}
+
+const NAV_SAVE_DEBOUNCE_MS = 250;
+
+function substantiveKey(cp: Checkpoint): string {
+  return JSON.stringify([
+    cp.input.mappings,
+    cp.input.category_mode,
+    cp.input.category_mappings,
+    cp.input.recategorize_matches,
+    cp.input.mark_categorized_reviewed,
+    cp.input.skip_tags,
+    cp.input.resolutions,
+    cp.input.omitted_rows,
+    cp.input.attach ?? null,
+    cp.input.files.map((f) => [f.name, f.account ?? "", f.content.length]),
+    cp.progress.step,
+    cp.progress.reviewed,
+    cp.progress.queue?.filter ?? null,
+    cp.progress.queue?.account ?? null,
+  ]);
+}
+
+function navKey(cp: Checkpoint): string {
+  return JSON.stringify([
+    cp.progress.account ?? null,
+    cp.progress.queue?.search ?? "",
+    cp.progress.queue?.row ?? null,
+  ]);
 }
 
 // Serialize writes per draft. While one request is in flight, coalesce further
@@ -23,10 +55,14 @@ export function useImportDraft(input: MonarchInput, progress: ImportProgress, en
   const [error, setError] = useState("");
   const [conflict, setConflict] = useState(false);
   const latest = useRef<Checkpoint | undefined>(undefined);
+  const navTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const mounted = useRef(false);
   useLayoutEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+      clearTimeout(navTimer.current);
+    };
   }, []);
   useLayoutEffect(() => {
     // An edit that is still being previewed may be rejected. Never let an
@@ -34,21 +70,38 @@ export function useImportDraft(input: MonarchInput, progress: ImportProgress, en
     latest.current = enabled && settled ? snapshot : undefined;
   }, [snapshot, enabled, settled]);
 
-  function reset(previous?: DraftStamp, files?: MonarchInput["files"]) {
-    session.current = { stamp: previous, files };
+  const recordSaved = (s: Session, cp: Checkpoint) => {
+    s.saved = cp;
+    s.savedSubstantiveKey = substantiveKey(cp);
+    s.savedNavKey = navKey(cp);
+  };
+
+  function reset(previous?: DraftStamp, files?: MonarchInput["files"], baseline?: Checkpoint) {
+    clearTimeout(navTimer.current);
+    navTimer.current = undefined;
+    const nextSession: Session = { stamp: previous, files };
+    if (baseline) recordSaved(nextSession, baseline);
+    session.current = nextSession;
     setStamp(previous);
-    setSaved(undefined);
+    setSaved(baseline);
     setPending(false);
     setError("");
     setConflict(false);
   }
 
   function save(copy = false): Promise<boolean> {
+    clearTimeout(navTimer.current);
+    navTimer.current = undefined;
     const item = latest.current;
     if (!item) return Promise.resolve(false);
     if (copy) reset();
     const s = session.current;
-    if (s.saved === item && !s.saving) return Promise.resolve(true);
+    const sameFiles = s.files === item.input.files;
+    const sameSemantic = sameFiles &&
+      s.savedSubstantiveKey !== undefined &&
+      s.savedSubstantiveKey === substantiveKey(item) &&
+      s.savedNavKey === navKey(item);
+    if ((s.saved === item || sameSemantic) && !s.saving) return Promise.resolve(true);
     s.pending = item;
     if (s.saving) return s.saving;
     setError("");
@@ -61,20 +114,44 @@ export function useImportDraft(input: MonarchInput, progress: ImportProgress, en
         while (s.pending && current()) {
           const next = s.pending;
           s.pending = undefined;
-          if (next === s.saved) continue;
-          const payload = s.stamp && s.files === next.input.files ? { ...next.input, files: [] } : next.input;
+          const nextSameFiles = s.files === next.input.files;
+          if (next === s.saved || (
+            nextSameFiles &&
+            s.savedSubstantiveKey !== undefined &&
+            s.savedSubstantiveKey === substantiveKey(next) &&
+            s.savedNavKey === navKey(next)
+          )) continue;
+          const payload = s.stamp && nextSameFiles ? { ...next.input, files: [] } : next.input;
+          s.uploadingFiles = payload.files.length > 0;
           const result = await api.saveMonarchDraft(payload, next.progress, s.stamp);
+          s.uploadingFiles = false;
           if (!current()) return false;
           s.files = next.input.files;
           s.stamp = result;
-          s.saved = next;
+          recordSaved(s, next);
           setStamp(result);
           setSaved(next);
           // Include edits made while the first opt-in request was running.
-          s.pending = latest.current !== next ? latest.current : undefined;
+          const newest = latest.current;
+          if (newest && newest !== next) {
+            const newestUnchanged = s.files === newest.input.files &&
+              s.savedSubstantiveKey === substantiveKey(newest) &&
+              s.savedNavKey === navKey(newest);
+            s.pending = newestUnchanged ? undefined : newest;
+          } else {
+            s.pending = undefined;
+          }
         }
-        return current() && s.saved === latest.current;
+        if (!current()) return false;
+        const newest = latest.current;
+        if (!newest) return false;
+        return newest === s.saved || (
+          s.files === newest.input.files &&
+          s.savedSubstantiveKey === substantiveKey(newest) &&
+          s.savedNavKey === navKey(newest)
+        );
       } catch (err) {
+        s.uploadingFiles = false;
         s.failed = true;
         if (current()) {
           setConflict(err instanceof ApiError && err.status === 409);
@@ -82,6 +159,7 @@ export function useImportDraft(input: MonarchInput, progress: ImportProgress, en
         }
         return false;
       } finally {
+        s.uploadingFiles = false;
         s.saving = undefined;
         if (current()) setPending(false);
       }
@@ -90,13 +168,40 @@ export function useImportDraft(input: MonarchInput, progress: ImportProgress, en
     return s.saving;
   }
 
-  // Saving is opt-in. No file content is retained on a device or sent to a
-  // different service. A restored checkpoint is updated only after revalidation.
-  useEffect(() => {
-    if (enabled && settled && stamp && !session.current.failed && saved !== snapshot) void save();
-  }, [enabled, settled, stamp, saved, snapshot]);
+  const sameAsSaved = useMemo(() => {
+    if (!saved) return false;
+    const s = session.current;
+    return s.files === snapshot.input.files &&
+      s.savedSubstantiveKey === substantiveKey(snapshot) &&
+      s.savedNavKey === navKey(snapshot);
+  }, [saved, snapshot]);
 
-  const dirty = pending || (!!stamp && snapshot !== saved);
+  const onlyNavChanged = useMemo(() => {
+    if (!saved) return false;
+    const s = session.current;
+    return s.files === snapshot.input.files &&
+      s.savedSubstantiveKey === substantiveKey(snapshot) &&
+      s.savedNavKey !== navKey(snapshot);
+  }, [saved, snapshot]);
+
+  // Saving is opt-in. No file content is retained on a device or sent to a
+  // different service. A restored checkpoint uses its semantic baseline so
+  // reopening unchanged drafts triggers zero writes and zero 409 conflicts.
+  useEffect(() => {
+    clearTimeout(navTimer.current);
+    navTimer.current = undefined;
+    if (!enabled || !settled || !stamp || session.current.failed || sameAsSaved) return;
+    if (onlyNavChanged) {
+      navTimer.current = setTimeout(() => { void save(); }, NAV_SAVE_DEBOUNCE_MS);
+      return () => {
+        clearTimeout(navTimer.current);
+        navTimer.current = undefined;
+      };
+    }
+    void save();
+  }, [enabled, settled, stamp, sameAsSaved, onlyNavChanged, snapshot]);
+
+  const dirty = pending || (!!stamp && !sameAsSaved);
   useEffect(() => {
     if (!enabled || (!dirty && !error)) return;
     const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = true; };
@@ -106,7 +211,7 @@ export function useImportDraft(input: MonarchInput, progress: ImportProgress, en
 
   const savedSource = useCallback((files: MonarchInput["files"]) => {
     const s = session.current;
-    return s.files === files && !s.saving && !s.failed ? s.stamp?.source_token : undefined;
+    return s.files === files && !s.uploadingFiles && !s.failed ? s.stamp?.source_token : undefined;
   }, []);
   return { enabled, savedSource, stamp, pending, error, conflict, dirty, save, reset };
 }

@@ -5,10 +5,12 @@ import type { BulkPair, RowChange } from "./transactionReview";
 
 type Choice = "match" | "separate" | "";
 const size = 25;
-export function BulkDecisions({ pairs, remaining, apply, close }: {
+export function BulkDecisions({ pairs: incomingPairs, remaining, apply, close }: {
   pairs: BulkPair[]; remaining: number; apply: (changes: RowChange[]) => void; close: () => void;
 }) {
+  const pairs = incomingPairs.filter((pair) => pair.row.bulk_eligible === true);
   const dialog = useRef<HTMLDialogElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
   const [page, setPage] = useState(0);
   const [choices, setChoices] = useState<Map<number, Choice>>(() => new Map(pairs.map(({ row, suggested }) => [row.row_index, suggested ?? ""])));
   const start = page * size;
@@ -19,14 +21,25 @@ export function BulkDecisions({ pairs, remaining, apply, close }: {
   const matches = selected.filter((it) => it.action === "match").length;
   useEffect(() => {
     const el = dialog.current!;
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (el.showModal) el.showModal();
-    else el.setAttribute("open", "");
-    return () => el.close?.();
+    else {
+      el.setAttribute("open", "");
+      heading.current?.focus({ preventScroll: true });
+    }
+    return () => {
+      el.close?.();
+      previousFocus?.focus?.();
+    };
   }, []);
   const assign = (all?: Choice) => setChoices(new Map(pairs.map(({ row, suggested }) => [row.row_index, all ?? suggested ?? ""])));
-  return <dialog className="migration-panel bulk-dialog" ref={dialog} aria-labelledby="bulk-heading" onCancel={(e) => { e.preventDefault(); close(); }}>
+  return <dialog className="migration-panel bulk-dialog" ref={dialog} aria-labelledby="bulk-heading"
+    onCancel={(e) => { e.preventDefault(); close(); }}
+    onKeyDown={(e) => {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); }
+    }}>
     <header>
-      <h2 id="bulk-heading">Review in bulk</h2>
+      <h2 id="bulk-heading" ref={heading} tabIndex={-1}>Review in bulk</h2>
       <p>{countLabel(pairs.length, "eligible pair")} across all filtered pages. Each has one settled match with the same signed amount. Change any suggestion or leave it for later.</p>
       <div className="migration-inline bulk-presets">
         {pairs.some((pair) => pair.suggested) && <button className="btn btn-sm" onClick={() => assign()}>Use suggestions</button>}
@@ -55,7 +68,7 @@ export function BulkDecisions({ pairs, remaining, apply, close }: {
       })}
     </div>
     {pairs.length > size && <div className="migration-between migration-pagination">
-      <span>{start + 1}–{Math.min(start + size, pairs.length)} of {pairs.length}</span>
+      <span role="status" aria-live="polite">{start + 1}–{Math.min(start + size, pairs.length)} of {pairs.length}</span>
       <div className="migration-inline">
         <button className="btn btn-sm" disabled={!page} onClick={() => setPage(page - 1)}>Previous</button>
         <button className="btn btn-sm" disabled={start + size >= pairs.length} onClick={() => setPage(page + 1)}>Next</button>

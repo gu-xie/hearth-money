@@ -2,7 +2,7 @@
 //! post-image and every dependent row again inside the purge transaction.
 //! Never infer ownership from dates, account names, or an "imported" flag.
 use super::*;
-use rusqlite::{params, types::ValueRef};
+use rusqlite::{params, types::ValueRef, OptionalExtension};
 
 struct Table {
     name: &'static str,
@@ -194,7 +194,90 @@ fn digests(conn: &Connection, id: &str) -> ApiResult<BTreeMap<String, String>> {
             result.insert(t.name.to_string(), hex::encode(hash.finalize()));
         }
     }
+    if let Some(snapshot_digest) = surviving_manual_snapshots_digest(conn, id)? {
+        result.insert("manual_balance_snapshots".to_string(), snapshot_digest);
+    }
     Ok(result)
+}
+
+// Track the newest surviving balance snapshot for every existing manual
+// account whose current_balance_cents this import updated. If another import
+// or manual edit later backfills a snapshot between the prior balance and this
+// import's newest date, restoring the old current balance would be stale.
+fn surviving_manual_snapshots_digest(conn: &Connection, id: &str) -> ApiResult<Option<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT key1 FROM monarch_import_changes
+         WHERE import_id=?1 AND entity='accounts' AND before_json IS NOT NULL
+         ORDER BY key1",
+    )?;
+    let accounts: Vec<String> = stmt
+        .query_map([id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    if accounts.is_empty() {
+        return Ok(None);
+    }
+    let mut hash = Sha256::new();
+    let mut snap_stmt = conn.prepare(
+        "SELECT b.as_of_date, COALESCE(json_extract(c.before_json, '$.balance_cents'), b.balance_cents)
+         FROM account_balances b
+         LEFT JOIN monarch_import_changes c
+           ON c.import_id=?1 AND c.entity='account_balances' AND c.key1=b.id
+         WHERE b.account_id=?2 AND (c.key1 IS NULL OR c.before_json IS NOT NULL)
+         ORDER BY b.as_of_date DESC, b.id DESC
+         LIMIT 1",
+    )?;
+    for account_id in &accounts {
+        hash.update((account_id.len() as u64).to_le_bytes());
+        hash.update(account_id.as_bytes());
+        let latest: Option<(String, i64)> = snap_stmt
+            .query_row(params![id, account_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        match latest {
+            Some((date, balance)) => {
+                hash.update([1]);
+                hash.update((date.len() as u64).to_le_bytes());
+                hash.update(date.as_bytes());
+                hash.update(balance.to_le_bytes());
+            }
+            None => hash.update([0]),
+        }
+    }
+    Ok(Some(hex::encode(hash.finalize())))
+}
+
+// Legacy fallback for imports committed before manual_balance_snapshots was
+// recorded in the digest. Block if the newest surviving snapshot disagrees
+// with the balance that purge would restore.
+fn has_legacy_manual_balance_conflict(conn: &Connection, id: &str) -> ApiResult<bool> {
+    let mut stmt = conn.prepare(
+        "SELECT key1, json_extract(before_json, '$.current_balance_cents')
+         FROM monarch_import_changes
+         WHERE import_id=?1 AND entity='accounts' AND before_json IS NOT NULL",
+    )?;
+    let accounts: Vec<(String, Option<i64>)> = stmt
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut snap_stmt = conn.prepare(
+        "SELECT COALESCE(json_extract(c.before_json, '$.balance_cents'), b.balance_cents)
+         FROM account_balances b
+         LEFT JOIN monarch_import_changes c
+           ON c.import_id=?1 AND c.entity='account_balances' AND c.key1=b.id
+         WHERE b.account_id=?2 AND (c.key1 IS NULL OR c.before_json IS NOT NULL)
+         ORDER BY b.as_of_date DESC, b.id DESC
+         LIMIT 1",
+    )?;
+    for (account_id, restored) in accounts {
+        let Some(restored_cents) = restored else {
+            continue;
+        };
+        let latest: Option<i64> = snap_stmt
+            .query_row(params![id, account_id], |r| r.get(0))
+            .optional()?;
+        if latest.is_some_and(|b| b != restored_cents) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[derive(Serialize)]
@@ -208,11 +291,11 @@ pub(super) struct PurgePreview {
 // A new reference to an imported row would be silently cascaded away or
 // nulled by SQLite. Check *all* foreign keys to inserted parent rows, including
 // assets, recurring payments, split children, tags and later bank links.
-fn has_dependents(
+fn dependent_blocker(
     conn: &Connection,
     id: &str,
     effects: &BTreeMap<String, [i64; 2]>,
-) -> ApiResult<bool> {
+) -> ApiResult<Option<String>> {
     let mut stmt = conn.prepare(
         "SELECT m.name, f.\"from\", f.\"table\" FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f
          WHERE m.type='table' AND f.\"table\" IN ('accounts','transactions','tags','categories')"
@@ -241,18 +324,38 @@ fn has_dependents(
             rusqlite::params_from_iter(&args[..query.parameter_count()]),
             |r| r.get::<_, bool>(0),
         )? {
-            return Ok(true);
+            return Ok(Some(
+                "Other records now depend on this history. Remove those links or undo the newer import first.".into(),
+            ));
         }
     }
     // Stored rule and report filters refer to IDs inside JSON, not foreign keys.
-    Ok(conn.query_row(
+    let has_rule_or_report: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM monarch_import_changes c
          WHERE import_id=?1 AND entity IN ('accounts','tags','categories') AND before_json IS NULL
          AND (EXISTS (SELECT 1 FROM rules WHERE instr(conditions_json,c.key1) OR instr(actions_json,c.key1))
-           OR EXISTS (SELECT 1 FROM saved_reports WHERE instr(query_json,c.key1))
-           OR EXISTS (SELECT 1 FROM op_log WHERE undone_at IS NULL AND (instr(before_json,c.key1) OR instr(after_json,c.key1)))))",
-        [id],|row|row.get(0)
-    )?)
+           OR EXISTS (SELECT 1 FROM saved_reports WHERE instr(query_json,c.key1))))",
+        [id],
+        |row| row.get(0),
+    )?;
+    if has_rule_or_report {
+        return Ok(Some(
+            "Other records now depend on this history. Remove those links or undo the newer import first.".into(),
+        ));
+    }
+    let has_op_log: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM monarch_import_changes c
+         WHERE import_id=?1 AND entity IN ('accounts','tags','categories') AND before_json IS NULL
+         AND EXISTS (SELECT 1 FROM op_log WHERE undone_at IS NULL AND (instr(before_json,c.key1) OR instr(after_json,c.key1))))",
+        [id],
+        |row| row.get(0),
+    )?;
+    if has_op_log {
+        return Ok(Some(
+            "Undo history still references records created by this import. Undo or clear those actions before reversing this batch.".into(),
+        ));
+    }
+    Ok(None)
 }
 
 fn lost_access(conn: &Connection, id: &str, user: &str) -> ApiResult<bool> {
@@ -295,25 +398,46 @@ pub(super) fn preview(
     if effects.is_empty() {
         blockers.push("This import did not change any ledger data.".into());
     } else if expected != current || lost_access(conn, id, user)? {
-        let changed = expected
+        let mut changed_keys: Vec<_> = expected
             .iter()
             .filter(|(k, v)| current.get(*k) != Some(*v))
-            .map(|(k, _)| match k.as_str() {
-                "accounts" => "accounts",
-                "transactions" => "transactions",
-                "account_balances" => "balances",
-                "tags" | "transaction_tags" => "tags",
-                "categories" => "categories",
-                _ => "links",
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>()
-            .join(", ");
-        blockers.push(if changed.is_empty() { "Account access changed since import. Your ledger will stay intact.".into() }
-            else {format!("Later changes affect {changed}. Hearth can’t undo this batch without risking those changes.")});
-    } else if has_dependents(conn, id, &effects)? {
-        blockers.push("Other records now depend on this history. Remove those links or undo the newer import first.".into());
+            .map(|(k, _)| k.as_str())
+            .collect();
+        changed_keys.sort();
+        if changed_keys == ["manual_balance_snapshots"] {
+            blockers.push(
+                "Later balance snapshots affect a manual account whose current balance this import updated. Undo the newer import or remove those snapshots first.".into(),
+            );
+        } else {
+            let changed = changed_keys
+                .into_iter()
+                .map(|k| match k {
+                    "accounts" => "accounts",
+                    "transactions" => "transactions",
+                    "account_balances" | "manual_balance_snapshots" => "balances",
+                    "tags" | "transaction_tags" => "tags",
+                    "categories" => "categories",
+                    _ => "links",
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(", ");
+            blockers.push(if changed.is_empty() {
+                "Account access changed since import. Your ledger will stay intact.".into()
+            } else {
+                format!("Later changes affect {changed}. Hearth can’t undo this batch without risking those changes.")
+            });
+        }
+    } else if !expected.contains_key("manual_balance_snapshots")
+        && current.contains_key("manual_balance_snapshots")
+        && has_legacy_manual_balance_conflict(conn, id)?
+    {
+        blockers.push(
+            "Later balance snapshots affect a manual account whose current balance this import updated. Undo the newer import or remove those snapshots first.".into(),
+        );
+    } else if let Some(blocker) = dependent_blocker(conn, id, &effects)? {
+        blockers.push(blocker);
     }
     let revision = hex::encode(Sha256::digest(serde_json::to_vec(&(
         id, user, version, &current,

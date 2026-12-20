@@ -17,7 +17,7 @@ use hearth_core::demo::{seed_demo_data, DEMO_ALEX_ID};
 use hearth_core::vault::{EncryptedSqlVault, SecretStore};
 use hearth_insights::{InsightsProvider, MockInsightsProvider, OpenAiCompatibleInsightsProvider};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -76,6 +76,9 @@ impl DemoMockConnectors {
     }
 }
 
+type SourceCacheKey = (String, String);
+type SourceCacheEntry = (SourceCacheKey, Arc<dyn std::any::Any + Send + Sync>);
+
 pub struct AppStateInner {
     pub db: Arc<Mutex<Database>>,
     pub vault: Arc<EncryptedSqlVault>,
@@ -94,6 +97,10 @@ pub struct AppStateInner {
     pub cloud_relay: Option<CloudRelayConfig>,
     /// Cached flag indicating whether shared BYO Plaid credentials are saved in SQLCipher.
     pub plaid_byo_configured: AtomicBool,
+    /// Shared concurrency budget across all `/import/monarch/decisions` calls.
+    pub decision_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Small bounded cache of immutable parsed Monarch CSV sources keyed by `(user_id, source_token)`.
+    pub monarch_source_cache: Mutex<VecDeque<SourceCacheEntry>>,
 }
 
 /// Thread-safe, cheaply cloneable Axum state handle.
@@ -222,6 +229,8 @@ impl AppState {
             tunnel_auth_secret,
             cloud_relay,
             plaid_byo_configured: AtomicBool::new(plaid_byo_configured),
+            decision_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            monarch_source_cache: Mutex::new(VecDeque::with_capacity(4)),
         })))
     }
 
@@ -318,7 +327,7 @@ impl AppState {
         self.config
             .read()
             .map(|c| c.privacy.local_only_mode)
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     pub fn is_plaid_byo_configured(&self) -> bool {

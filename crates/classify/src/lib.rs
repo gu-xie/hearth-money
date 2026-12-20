@@ -41,8 +41,15 @@ pub use jev::{JevProvider, DEFAULT_JEV_ENDPOINT, DEFAULT_JEV_MODEL};
 pub use logprob::LogprobProvider;
 pub use mock::MockDecisionProvider;
 pub use router::{
-    build_decision_router, CompareMetrics, CompareRouter, FallbackRouter, OffProvider,
+    build_decision_router, build_decision_router_with_policy, CompareMetrics, CompareRouter,
+    FallbackRouter, OffProvider,
 };
+
+/// Live privacy-policy callback evaluated immediately before each outbound attempt.
+pub type LocalOnlyCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Strict byte cap for decision provider HTTP response bodies (256 KiB).
+pub const MAX_DECISION_RESPONSE_BYTES: usize = 256 * 1024;
 pub use heuristics::{
     build_category_criteria, classify_deterministic, select_candidate_categories,
     DeterministicMatch, TransactionAccountContext,
@@ -122,8 +129,79 @@ pub(crate) fn build_no_redirect_client(timeout_ms: u64) -> Result<reqwest::Clien
         .map_err(ClassifyError::Http)
 }
 
-/// Enforces `local_only_mode` for an outbound endpoint. If blocked, records a
-/// `privacy_scope = "blocked"` row in `network_log` before returning an error.
+/// Requires `https://` for any `ExternalHost` endpoint while allowing `http://`
+/// for loopback (`OnThisHost`) and LAN/private (`OnYourNetwork`) endpoints.
+pub fn validate_decision_endpoint_scheme(
+    endpoint: &str,
+) -> Result<UrlClassification, ClassifyError> {
+    let parsed =
+        url::Url::parse(endpoint).map_err(|e| ClassifyError::InvalidEndpoint(e.to_string()))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(ClassifyError::InvalidEndpoint(format!(
+            "unsupported URL scheme '{scheme}'; use https:// (or http:// for local/LAN hosts)"
+        )));
+    }
+    let classified = hearth_core::privacy::classify_url(endpoint)
+        .map_err(|e| ClassifyError::InvalidEndpoint(e.to_string()))?;
+    if classified.scope == PrivacyScope::ExternalHost && scheme != "https" {
+        return Err(ClassifyError::InvalidEndpoint(format!(
+            "external host '{}' requires https://",
+            classified.host
+        )));
+    }
+    Ok(classified)
+}
+
+/// Validates that a probability or confidence score is finite and within `[0.0, 1.0]`.
+pub(crate) fn validate_prob(value: f64, field: &str) -> Result<f64, ClassifyError> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(ClassifyError::InvalidResponse(format!(
+            "{field} must be a finite number in [0.0, 1.0], got {value}"
+        )));
+    }
+    Ok(value)
+}
+
+/// Reads an HTTP response body incrementally, rejecting payloads exceeding `max_bytes`
+/// while returning the byte count received so far for network audit logging.
+pub(crate) async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, (usize, ClassifyError)> {
+    if let Some(len) = resp.content_length() {
+        if len as usize > max_bytes {
+            return Err((
+                0,
+                ClassifyError::InvalidResponse(format!(
+                    "provider response too large ({len} bytes exceeds limit of {max_bytes})"
+                )),
+            ));
+        }
+    }
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let next_len = buf.len().saturating_add(chunk.len());
+                if next_len > max_bytes {
+                    return Err((
+                        next_len,
+                        ClassifyError::InvalidResponse(format!(
+                            "provider response exceeded limit of {max_bytes} bytes"
+                        )),
+                    ));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(buf),
+            Err(err) => return Err((buf.len(), ClassifyError::Http(err))),
+        }
+    }
+}
+
+/// Enforces HTTPS for external hosts and `local_only_mode` for an outbound endpoint.
+/// If blocked, records a `privacy_scope = "blocked"` row in `network_log` before returning an error.
 pub(crate) fn enforce_outbound_policy(
     endpoint: &str,
     local_only_mode: bool,
@@ -132,6 +210,23 @@ pub(crate) fn enforce_outbound_policy(
     purpose: NetworkPurpose,
     audit: Option<&Arc<dyn NetworkAuditSink>>,
 ) -> Result<UrlClassification, ClassifyError> {
+    if let Err(err) = validate_decision_endpoint_scheme(endpoint) {
+        if let Some(sink) = audit {
+            sink.record(RecordNetworkRequest {
+                purpose,
+                provider_id: provider_id.to_string(),
+                method: method.to_string(),
+                raw_url: endpoint.to_string(),
+                status_code: None,
+                bytes_sent: 0,
+                bytes_received: 0,
+                duration_ms: 0,
+                blocked: true,
+                error: Some(err.to_string()),
+            });
+        }
+        return Err(err);
+    }
     match check_outbound_allowed(endpoint, local_only_mode) {
         Ok(classified) => Ok(classified),
         Err(PrivacyError::BlockedByLocalOnly { host }) => {

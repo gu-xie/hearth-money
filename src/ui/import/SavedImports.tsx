@@ -10,29 +10,82 @@ import type { Wizard } from "./useMonarch";
 export function DraftBar({ w }: { w: Wizard }) {
   const d = w.draft;
   const [leaving, setLeaving] = useState(false);
-  const disabled = w.saving || w.checking || w.stale || d.pending || leaving || !w.preview;
+  const [reloading, setReloading] = useState(false);
+  const [reloadError, setReloadError] = useState("");
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const alive = useRef(false);
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
+  useEffect(() => {
+    if (!d.error) { setConfirmDiscard(false); setReloadError(""); }
+  }, [d.error]);
+  const disabled = w.saving || w.checking || w.stale || d.pending || leaving || reloading || !w.preview;
   async function leave() {
     setLeaving(true);
     if (await d.save()) w.reset();
-    setLeaving(false);
+    if (alive.current) setLeaving(false);
+  }
+  async function reloadNewest() {
+    const id = d.stamp?.id;
+    if (!id || reloading || w.saving) return;
+    setReloading(true);
+    setReloadError("");
+    try {
+      const [saved, fresh] = await Promise.all([api.openMonarchDraft(id), api.getMonarchOptions()]);
+      if (alive.current) w.openDraft(saved, fresh);
+    } catch (err) {
+      if (alive.current) setReloadError(err instanceof Error ? err.message : "Unable to reload the newest draft.");
+    } finally {
+      if (alive.current) setReloading(false);
+    }
   }
   if (!d.enabled) return null;
+  const statusText = d.error || (
+    w.stale && !w.checking && d.stamp ? "Your last saved draft is safe. Refresh the preview to save these changes."
+      : d.pending ? "Saving progress…"
+        : w.checking ? "Checking changes…"
+          : d.dirty ? "Unsaved changes · Autosave pending"
+            : d.stamp ? "Saved privately in your vault · Autosave on"
+              : "Save your files and choices privately in this vault to resume later."
+  );
   return <div className="migration-between draft-bar">
     <span className="migration-icon-line" role={d.error ? "alert" : "status"}>
-      <Icon name={d.error ? "alert" : d.stamp && !d.dirty ? "check" : "lock"} />
-      {d.error || (w.stale && !w.checking && d.stamp ? "Your last saved draft is safe. Refresh the preview to save these changes." : d.pending || d.dirty ? "Saving progress…" : d.stamp
-        ? "Saved privately in your vault · Autosave on"
-        : "Save your files and choices privately in this vault to resume later.")}
+      <Icon name={d.error ? "alert" : d.stamp && !d.dirty && !w.checking ? "check" : "lock"} />
+      {statusText}
     </span>
     <div className="migration-inline">
-      {d.error && <button className="btn btn-sm" disabled={disabled} onClick={() => void d.save(true)}>Save as a copy</button>}
-      {!d.conflict && (!d.stamp || d.error) && <button className="btn btn-sm" disabled={disabled} onClick={() => void d.save()}>
-        {d.error ? "Retry save" : "Save progress"}
-      </button>}
-      {!d.error && <button className="migration-link" disabled={disabled} onClick={() => void leave()}>
+      {d.error && d.stamp?.id && !confirmDiscard && (
+        <button type="button" className="btn btn-sm" disabled={reloading || w.saving} onClick={() => void reloadNewest()}>
+          {reloading ? "Reloading…" : "Reload newest"}
+        </button>
+      )}
+      {d.error && !confirmDiscard && (
+        <button type="button" className="btn btn-sm" disabled={disabled} onClick={() => void d.save(true)}>Save as a copy</button>
+      )}
+      {!d.conflict && (!d.stamp || d.error) && !confirmDiscard && (
+        <button type="button" className="btn btn-sm" disabled={disabled} onClick={() => void d.save()}>
+          {d.error ? "Retry save" : "Save progress"}
+        </button>
+      )}
+      {d.error && !confirmDiscard && (
+        <button type="button" className="btn btn-sm btn-ghost" disabled={reloading || w.saving} onClick={() => setConfirmDiscard(true)}>
+          Discard &amp; exit
+        </button>
+      )}
+      {d.error && confirmDiscard && (
+        <>
+          <span className="migration-warning">Discard unsaved edits?</span>
+          <button type="button" className="btn btn-sm" onClick={() => setConfirmDiscard(false)}>Keep editing</button>
+          <button type="button" className="btn btn-sm btn-ghost" onClick={() => { setConfirmDiscard(false); w.reset(); }}>Confirm discard</button>
+        </>
+      )}
+      {!d.error && <button type="button" className="migration-link" disabled={disabled} onClick={() => void leave()}>
         {d.stamp && !d.dirty ? "Exit to imports" : "Save & exit"} <Icon name="chevron-right" size={13} />
       </button>}
     </div>
+    {reloadError && <p role="alert" className="migration-warning">{reloadError}</p>}
   </div>;
 }
 
@@ -44,7 +97,7 @@ const steps = { files: "Files", accounts: "Accounts", categories: "Categories", 
 export function SavedImports({ w }: { w: Wizard }) {
   const [items, setItems] = useState<Item[]>([]);
   const [refresh, setRefresh] = useState(0);
-  const [busy, setBusy] = useState(false);
+  const [openingId, setOpeningId] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [action, setAction] = useState<Action>();
   const [showAll, setShowAll] = useState(false);
@@ -60,13 +113,13 @@ export function SavedImports({ w }: { w: Wizard }) {
   }, [refresh]);
   const reload = () => { setError(""); setRefresh((n) => n + 1); };
   const open = async (id: string) => {
-    setBusy(true);
+    setOpeningId(id);
     setError("");
     try {
       const [saved, fresh] = await Promise.all([api.openMonarchDraft(id), api.getMonarchOptions()]);
       if (alive.current) w.openDraft(saved, fresh);
-    } catch (err) { setError(message(err)); }
-    finally { setBusy(false); }
+    } catch (err) { if (alive.current) setError(message(err)); }
+    finally { if (alive.current) setOpeningId(null); }
   };
 
   const drafts = items.filter((item) => !item.summary);
@@ -82,7 +135,8 @@ export function SavedImports({ w }: { w: Wizard }) {
       <button className="btn btn-sm" onClick={reload}>Refresh list</button></div>}
     {visible.map((item) => {
       const s = item.summary;
-      const disabled = busy || w.checking || !w.isWritable;
+      const isOpening = openingId === item.id;
+      const disabled = openingId !== null || w.checking || !w.isWritable;
       return <div key={item.id} className="migration-between saved-import">
         <div>
           <span className={"pill-badge tone-" + (s ? "neutral" : "green")}>{s ? "Imported" : "Draft"}</span>
@@ -92,7 +146,9 @@ export function SavedImports({ w }: { w: Wizard }) {
             : [item.step && steps[item.step], item.remaining ? countLabel(item.remaining, "decision") + " left" : "Ready to resume"].filter(Boolean).join(" · ")}</p>
         </div>
         <div className="migration-inline">
-          {item.saved && <button className={"btn btn-sm" + (!s ? " btn-primary" : "")} disabled={disabled} onClick={() => void open(item.id)}>{s ? "Reopen for cleanup" : "Resume draft"}</button>}
+          {item.saved && <button className={"btn btn-sm" + (!s ? " btn-primary" : "")} disabled={disabled} onClick={() => void open(item.id)}>
+            {isOpening ? "Opening…" : s ? "Reopen for cleanup" : "Resume draft"}
+          </button>}
           {item.saved && <button className="btn btn-sm btn-ghost" disabled={disabled} onClick={() => setAction({ item, mode: "forget" })}>{s ? "Remove files" : "Delete draft"}</button>}
           {s && <button className="btn btn-sm btn-ghost purge-link" disabled={disabled} onClick={() => setAction({ item, mode: "purge" })}>
             <Icon name="undo" size={13} /> Review purge
@@ -108,7 +164,7 @@ export function SavedImports({ w }: { w: Wizard }) {
       if (action.mode === "purge") {
         clearDataCache();
         triggerRefresh();
-        void w.refreshOptions();
+        if (!redo) void w.refreshOptions();
         pushToast(redo ? "Import reversed. Review your choices before importing again." : "Import reversed.");
       } else pushToast(action.item.summary ? "Saved files removed. Your ledger is unchanged." : "Draft deleted.");
       reload();
@@ -126,6 +182,7 @@ const effects: Record<string, string> = {
 
 function HistoryDialog({ item, mode, close, done }: Action & { close: () => void; done: (redo: boolean) => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
   const [preview, setPreview] = useState<PurgePreview>();
   const [keep, setKeep] = useState(item.saved);
   const [confirmed, setConfirmed] = useState(false);
@@ -136,11 +193,19 @@ function HistoryDialog({ item, mode, close, done }: Action & { close: () => void
   useEffect(() => {
     let live = true;
     const el = dialog.current!;
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (el.showModal) el.showModal();
-    else el.setAttribute("open", "");
+    else {
+      el.setAttribute("open", "");
+      heading.current?.focus({ preventScroll: true });
+    }
     if (purge) void api.previewMonarchPurge(item).then((p) => { if (live) setPreview(p); })
       .catch((err) => { if (live) setError(message(err)); });
-    return () => { live = false; el.close?.(); };
+    return () => {
+      live = false;
+      el.close?.();
+      previousFocus?.focus?.();
+    };
   }, [item, purge]);
   const blocked = !preview || preview.blockers.length > 0;
   const run = async () => {
@@ -152,8 +217,15 @@ function HistoryDialog({ item, mode, close, done }: Action & { close: () => void
     } catch (err) { setBusy(false); setError(message(err)); }
   };
   return <dialog ref={dialog} className="migration-panel history-dialog" aria-labelledby="history-action-title"
-    onCancel={(event) => { event.preventDefault(); if (!busy) close(); }}>
-    <h2 id="history-action-title">{purge ? "Review import purge" : action + "?"}</h2>
+    onCancel={(event) => { event.preventDefault(); if (!busy) close(); }}
+    onKeyDown={(event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!busy) close();
+      }
+    }}>
+    <h2 id="history-action-title" ref={heading} tabIndex={-1}>{purge ? "Review import purge" : action + "?"}</h2>
     <p>{item.name} · {new Date(item.updated_at).toLocaleString()}</p>
     {error ? <div role="alert" className="migration-note danger">{error}</div> : !purge ? (
       <p>{item.summary ? "Remove the original files and saved choices. You can still purge this import, but you’ll need the files to redo it." : "Delete the saved files and decisions in this draft. This can’t be undone."} Your ledger won’t change.</p>

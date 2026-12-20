@@ -12,11 +12,18 @@ import { readMonarchFiles, validateBatch } from "./files";
 
 export type Step = MonarchStep | "done";
 type CategoryChoices = Pick<MonarchInput, "category_mode" | "category_mappings" | "skip_tags">;
+export interface LeaveGuardHandle {
+  needsGuard: boolean;
+  canSave: boolean;
+  reason: string;
+  save: () => Promise<boolean>;
+}
 export interface WizardProps {
   sample: boolean;
   initialFiles: File[] | null;
   onSaving: (saving: boolean) => void;
   onSelection: (hasDraft: boolean) => void;
+  leaveGuardRef?: React.MutableRefObject<LeaveGuardHandle | null>;
 }
 
 const blank = (): MonarchInput => ({
@@ -78,6 +85,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
   const automatic = useRef(new WeakSet<object>());
   const active = useRef<AbortController | null>(null);
   const optionsVersion = useRef(0);
+  const pendingOrphanAccounts = useRef<Set<string> | null>(null);
   const saveLock = useRef(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -125,9 +133,9 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     active.current = null;
   }, []);
 
-  const check = useCallback((draft: MonarchInput, to?: Step, debounce = false, previousRevision?: string) => {
+  const check = useCallback((draft: MonarchInput, to?: Step, debounce = false, previousRevision?: string, preserveAutomatic = false) => {
     if (saveLock.current) return;
-    const next = to && !draft.attach ? {
+    const next = to && !preserveAutomatic && !draft.attach ? {
       ...draft,
       mappings: Object.fromEntries(Object.entries(draft.mappings).filter(([, decision]) => !automatic.current.has(decision))),
     } : draft;
@@ -141,15 +149,35 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     setAcknowledged(false);
     const load = async () => {
       try {
-        const source = to ? undefined : savedSource(next.files);
+        const source = savedSource(next.files);
         if (!source) validateBatch(next);
-        let data = await api.previewMonarch(next, controller.signal, source);
+        let working = next;
+        let data = await api.previewMonarch(working, controller.signal, source);
         if (controller.signal.aborted) return;
-        const proposed = proposedInput(next, data);
-        if (proposed !== next) {
+        const orphanNames = pendingOrphanAccounts.current;
+        if (orphanNames?.size) {
+          pendingOrphanAccounts.current = null;
+          const resolutions = { ...working.resolutions };
+          let pruned = false;
+          for (const row of data.rows) {
+            if (orphanNames.has(row.account_name) && Object.hasOwn(resolutions, row.row_index)) {
+              delete resolutions[row.row_index];
+              pruned = true;
+            }
+          }
+          if (pruned) {
+            working = { ...working, resolutions };
+            if (!source) validateBatch(working);
+            setInput(working);
+            data = await api.previewMonarch(working, controller.signal, source);
+            if (controller.signal.aborted) return;
+          }
+        }
+        const proposed = proposedInput(working, data);
+        if (proposed !== working) {
           if (!source) validateBatch(proposed);
           for (const [name, decision] of Object.entries(proposed.mappings)) {
-            if (!Object.hasOwn(next.mappings, name)) automatic.current.add(decision);
+            if (!Object.hasOwn(working.mappings, name)) automatic.current.add(decision);
           }
           setInput(proposed);
           data = await api.previewMonarch(proposed, controller.signal, source);
@@ -161,7 +189,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
           setNotice("Your vault or the proposed matches changed since the last save. Check the refreshed preview before importing.");
         }
         if (data.files.some((f) => f.needs_account || !f.count)) setStep("files");
-        else if (data.blockers.length && !next.attach && (to === "review" || to === "transactions" || to === "categories")) setStep("accounts");
+        else if (data.blockers.length && !working.attach && (to === "review" || to === "transactions" || to === "categories")) setStep("accounts");
         else if ((to === "review" || to === "transactions") && data.summary.needs_review) setStep("transactions");
         else if (to === "transactions" && !data.rows.length) setStep("review");
         else if (to) setStep(to);
@@ -215,6 +243,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
   const reset = () => {
     if (saveLock.current) return;
     cancel();
+    pendingOrphanAccounts.current = null;
     setChecking(false);
     draft.reset();
     setNotice("");
@@ -236,21 +265,45 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
   const openDraft = (saved: SavedImport, fresh: MonarchOptions) => {
     if (saveLock.current) return;
     reset();
+    optionsVersion.current += 1;
     setOptions(fresh);
     setOptionsError("");
     const { input: original, completed, progress: cursor } = saved;
     // A destination can disappear while a draft is paused. Preserve other
     // mappings, and require a fresh review for each missing destination.
-    const restored = { ...original, mappings: { ...original.mappings }, category_mappings: { ...original.category_mappings } };
+    const restored = {
+      ...original,
+      mappings: { ...original.mappings },
+      category_mappings: { ...original.category_mappings },
+      resolutions: { ...original.resolutions },
+    };
     const confirmations = new Map(Object.entries(cursor.reviewed ?? {}));
     const accounts = new Set(fresh.accounts.filter((a) => a.currency.toUpperCase() === "USD").map((a) => a.id));
     const categories = new Set(fresh.categories.map((c) => c.id));
+    const orphanedAccounts = new Set<string>();
     let orphaned = false;
     for (const [name, { target }] of Object.entries(restored.mappings)) {
       if (["new", "skip"].includes(target) || target.startsWith("source:") || accounts.has(target)) continue;
       delete restored.mappings[name];
       confirmations.delete(name);
+      orphanedAccounts.add(name);
       orphaned = true;
+    }
+    // Prune any source:<name> pointers whose target account was deleted (including chained pointers).
+    let prunedPointer = true;
+    while (prunedPointer) {
+      prunedPointer = false;
+      for (const [name, { target }] of Object.entries(restored.mappings)) {
+        if (!target.startsWith("source:")) continue;
+        const targetName = target.slice("source:".length);
+        if (orphanedAccounts.has(targetName) || (Object.hasOwn(restored.mappings, targetName) && restored.mappings[targetName].target === "skip")) {
+          delete restored.mappings[name];
+          confirmations.delete(name);
+          orphanedAccounts.add(name);
+          orphaned = true;
+          prunedPointer = true;
+        }
+      }
     }
     for (const [name, target] of Object.entries(restored.category_mappings)) {
       if (["source", "review"].includes(target) || categories.has(target)) continue;
@@ -267,7 +320,17 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
       check({ ...restored, mappings, resolutions: {}, recategorize_matches: false, mark_categorized_reviewed: false }, "accounts");
       return;
     }
-    draft.reset(saved.draft, restored.files);
+    pendingOrphanAccounts.current = orphanedAccounts.size ? orphanedAccounts : null;
+    const restoredProgress: ImportProgress = {
+      ...cursor,
+      step: orphaned ? "accounts" : cursor.step,
+      reviewed: Object.fromEntries(confirmations),
+      account: cursor.account ?? null,
+      queue: cursor.queue ?? null,
+    };
+    // Establish semantic baseline on restore when nothing was orphaned so
+    // reopening an unchanged draft triggers zero writes and zero 409 conflicts.
+    draft.reset(saved.draft, restored.files, orphaned ? undefined : { input: restored, progress: restoredProgress });
     setReviewed(confirmations);
     if (changed) setNotice(changed);
     for (const name of cursor.automatic ?? []) {
@@ -275,7 +338,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     }
     setCurrentAccount(cursor.account ?? null);
     setQueue(cursor.queue ?? null);
-    check(restored, orphaned ? "accounts" : cursor.step, false, orphaned ? undefined : cursor.revision);
+    check(restored, orphaned ? "accounts" : cursor.step, false, orphaned ? undefined : cursor.revision, !orphaned);
   };
 
   const changeFiles = (files: MonarchFile[]) => {
@@ -310,7 +373,12 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     onSaving(true);
     setError("");
     try {
-      const result = await api.commitMonarch(input, preview.revision, draft.enabled ? draft.stamp : undefined);
+      const result = await api.commitMonarch(
+        input,
+        preview.revision,
+        draft.enabled ? draft.stamp : undefined,
+        draft.enabled ? draft.savedSource(input.files) : undefined,
+      );
       if (!input.attach) draft.reset();
       setNotice("");
       if (!example && !input.attach && preview.rows.some((row) => row.status !== "excluded")) {

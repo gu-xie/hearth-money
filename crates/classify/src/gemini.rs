@@ -5,12 +5,13 @@
 //! zero-output-token pass.
 
 use crate::{
-    build_no_redirect_client, enforce_outbound_policy, ClassifyError, DecisionProvider,
-    NetworkAuditSink,
+    build_no_redirect_client, enforce_outbound_policy, read_bounded_body,
+    validate_decision_endpoint_scheme, validate_prob, ClassifyError, DecisionProvider,
+    LocalOnlyCheck, NetworkAuditSink, MAX_DECISION_RESPONSE_BYTES,
 };
 use async_trait::async_trait;
 use hearth_core::config::DecisionEndpointConfig;
-use hearth_core::privacy::{classify_url, RecordNetworkRequest};
+use hearth_core::privacy::RecordNetworkRequest;
 use hearth_core::types::{
     DecisionKind, DecisionRequest, DecisionResponse, NetworkPurpose, PrivacyScope,
 };
@@ -62,7 +63,7 @@ struct GeminiAnswer {
 
 pub struct GeminiDecisionProvider {
     config: DecisionEndpointConfig,
-    local_only_mode: bool,
+    local_only_check: LocalOnlyCheck,
     privacy_scope: PrivacyScope,
     client: reqwest::Client,
     secrets: Option<Arc<dyn SecretStore>>,
@@ -77,17 +78,21 @@ impl GeminiDecisionProvider {
         secrets: Option<Arc<dyn SecretStore>>,
         audit: Option<Arc<dyn NetworkAuditSink>>,
     ) -> Result<Self, ClassifyError> {
-        let classified = classify_url(&config.endpoint)
-            .map_err(|e| ClassifyError::InvalidEndpoint(e.to_string()))?;
+        let classified = validate_decision_endpoint_scheme(&config.endpoint)?;
         let client = build_no_redirect_client(timeout_ms)?;
         Ok(Self {
             config,
-            local_only_mode,
+            local_only_check: Arc::new(move || local_only_mode),
             privacy_scope: classified.scope,
             client,
             secrets,
             audit,
         })
+    }
+
+    pub fn with_local_only_check(mut self, check: LocalOnlyCheck) -> Self {
+        self.local_only_check = check;
+        self
     }
 
     fn resolve_api_key(&self) -> Result<Option<zeroize::Zeroizing<String>>, ClassifyError> {
@@ -177,7 +182,12 @@ fn parse_wire_answer(
 
     match req.kind {
         DecisionKind::YesNo => {
-            let p_yes = answer.noul.unwrap_or(0.5).clamp(0.0, 1.0);
+            let p_yes = validate_prob(
+                answer.noul.ok_or_else(|| {
+                    ClassifyError::InvalidResponse("missing 'noul' probability".to_string())
+                })?,
+                "noul",
+            )?;
             let p_no = (1.0 - p_yes).clamp(0.0, 1.0);
             let yes_label = req.labels.first().cloned().unwrap_or_else(|| "yes".to_string());
             let no_label = req.labels.get(1).cloned().unwrap_or_else(|| "no".to_string());
@@ -189,15 +199,17 @@ fn parse_wire_answer(
             } else {
                 (no_label, p_no)
             };
-            let confidence = answer.confidence.unwrap_or(fallback_conf).clamp(0.0, 1.0);
+            let confidence = match answer.confidence {
+                Some(c) => validate_prob(c, "confidence")?,
+                None => fallback_conf,
+            };
             Ok((label, confidence, scores))
         }
         DecisionKind::Choice | DecisionKind::Score => {
-            let mut scores: BTreeMap<String, f64> = answer
-                .probabilities
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clamp(0.0, 1.0)))
-                .collect();
+            let mut scores = BTreeMap::new();
+            for (k, v) in &answer.probabilities {
+                scores.insert(k.clone(), validate_prob(*v, "probability")?);
+            }
 
             let label = answer
                 .choice
@@ -213,7 +225,10 @@ fn parse_wire_answer(
                 })?;
 
             let top_prob = scores.get(&label).copied().unwrap_or(0.0);
-            let confidence = answer.confidence.unwrap_or(top_prob).clamp(0.0, 1.0);
+            let confidence = match answer.confidence {
+                Some(c) => validate_prob(c, "confidence")?,
+                None => top_prob,
+            };
             if scores.is_empty() {
                 scores.insert(label.clone(), confidence);
             }
@@ -242,7 +257,7 @@ impl DecisionProvider for GeminiDecisionProvider {
 
         let classified = enforce_outbound_policy(
             &self.config.endpoint,
-            self.local_only_mode,
+            (self.local_only_check)(),
             &self.config.provider_id,
             "POST",
             NetworkPurpose::AiDecision,
@@ -285,7 +300,27 @@ impl DecisionProvider for GeminiDecisionProvider {
         };
 
         let status = resp.status();
-        let resp_bytes = resp.bytes().await?;
+        let resp_bytes = match read_bounded_body(resp, MAX_DECISION_RESPONSE_BYTES).await {
+            Ok(bytes) => bytes,
+            Err((received, err)) => {
+                let elapsed_ms = started.elapsed().as_millis() as i64;
+                if let Some(sink) = self.audit.as_ref() {
+                    sink.record(RecordNetworkRequest {
+                        purpose: NetworkPurpose::AiDecision,
+                        provider_id: self.config.provider_id.clone(),
+                        method: "POST".to_string(),
+                        raw_url: self.config.endpoint.clone(),
+                        status_code: Some(status.as_u16() as i32),
+                        bytes_sent: body_bytes.len() as i64,
+                        bytes_received: received as i64,
+                        duration_ms: elapsed_ms,
+                        blocked: false,
+                        error: Some(err.to_string()),
+                    });
+                }
+                return Err(err);
+            }
+        };
         let elapsed_ms = started.elapsed().as_millis() as u64;
 
         if let Some(sink) = self.audit.as_ref() {
@@ -330,13 +365,14 @@ impl DecisionProvider for GeminiDecisionProvider {
             provider_id: self.config.provider_id.clone(),
             privacy_scope: classified.scope,
             leaves_device: classified.scope.leaves_device(),
+            uncalibrated: false,
         })
     }
 
     async fn health_check(&self) -> Result<(), ClassifyError> {
         let _ = enforce_outbound_policy(
             &self.config.endpoint,
-            self.local_only_mode,
+            (self.local_only_check)(),
             &self.config.provider_id,
             "GET",
             NetworkPurpose::HealthCheck,

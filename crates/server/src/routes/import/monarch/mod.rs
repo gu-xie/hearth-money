@@ -127,7 +127,7 @@ pub(super) struct CommitRequest {
     pub draft: Option<drafts::Stamp>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct FileInfo {
     name: String,
     kind: MonarchKind,
@@ -214,6 +214,8 @@ pub(super) struct Row {
     matched: Option<MatchedRow>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     bulk_eligible: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub merchant_from_statement: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     nearby: Vec<MatchedRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -325,6 +327,112 @@ struct Incoming {
     file: usize,
     // Set only when moving an existing historical account into a connected one.
     original_id: Option<String>,
+    merchant_from_statement: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct CachedFile {
+    info: FileInfo,
+    warnings: Vec<String>,
+    blockers: Vec<String>,
+    invalid_rows: usize,
+    account_ids: Vec<(String, String)>,
+    details: Vec<(String, AccountDetails)>,
+    transactions: Vec<(ConnectorTransaction, bool)>,
+    balances: Vec<MonarchBalanceRow>,
+}
+
+pub(super) struct CachedSources {
+    pub files: Vec<SourceFile>,
+    pub parsed: Vec<CachedFile>,
+    pub files_digest: [u8; 32],
+}
+
+const MAX_SOURCE_NAME_BYTES: usize = 512;
+const MAX_DIAGNOSTICS: usize = 200;
+
+fn push_diagnostic(list: &mut Vec<String>, msg: String, label: &str) {
+    if list.len() < MAX_DIAGNOSTICS {
+        list.push(msg);
+    } else if list.len() == MAX_DIAGNOSTICS {
+        list.push(format!(
+            "Additional {label} omitted (showing first {MAX_DIAGNOSTICS})."
+        ));
+    }
+}
+
+pub(super) fn parse_source_files(files: &[SourceFile]) -> ApiResult<Vec<CachedFile>> {
+    if files.is_empty() {
+        return Err(ApiError::bad_request(
+            "Add a Monarch transactions or balances CSV.",
+        ));
+    }
+    let mut parsed_files = Vec::with_capacity(files.len());
+    for src in files {
+        if src.name.len() > MAX_SOURCE_NAME_BYTES
+            || src
+                .account
+                .as_deref()
+                .is_some_and(|a| a.len() > MAX_SOURCE_NAME_BYTES)
+        {
+            return Err(ApiError::bad_request(
+                "File name or assigned account name is too long.",
+            ));
+        }
+        let parsed = parse_monarch_export(src.content.as_bytes(), src.account.as_deref())
+            .map_err(|e| ApiError::bad_request(format!("{} · {e}", src.name)))?;
+        let count = parsed.transactions.len() + parsed.balances.len();
+        let invalid_rows = parsed.warnings.len();
+        let warnings = parsed
+            .warnings
+            .into_iter()
+            .map(|w| format!("{} · {w}", src.name))
+            .collect();
+        let mut blockers = Vec::new();
+        if count == 0 {
+            blockers.push(format!("{} has no valid rows. Fix or remove it.", src.name));
+        }
+        if parsed.needs_account {
+            blockers.push(format!("Assign an account to {}.", src.name));
+        }
+        let account_ids = parsed
+            .account_ids
+            .into_iter()
+            .map(|(name, id)| (key(&name), hex::encode(Sha256::digest(id.as_bytes()))))
+            .collect();
+        let details = parsed
+            .details
+            .into_iter()
+            .map(|(name, d)| (key(&name), d))
+            .collect();
+        let from_stmt = parsed.merchant_from_statement;
+        let transactions = parsed
+            .transactions
+            .into_iter()
+            .enumerate()
+            .map(|(idx, tx)| (tx, from_stmt.get(idx).copied().unwrap_or(false)))
+            .collect();
+        parsed_files.push(CachedFile {
+            info: FileInfo {
+                name: src.name.clone(),
+                kind: parsed.kind,
+                needs_account: parsed.needs_account,
+                count,
+            },
+            warnings,
+            blockers,
+            invalid_rows,
+            account_ids,
+            details,
+            transactions,
+            balances: parsed.balances,
+        });
+    }
+    Ok(parsed_files)
+}
+
+pub(super) fn files_digest(files: &[SourceFile]) -> ApiResult<[u8; 32]> {
+    Ok(Sha256::digest(serde_json::to_vec(files)?).into())
 }
 
 struct AccountAlias {
@@ -437,83 +545,83 @@ impl MigrationInput {
 }
 
 impl Plan {
-    fn read_files(&mut self, input: &MigrationInput) -> ApiResult<Sources> {
+    fn assemble_sources(&mut self, parsed_files: &[CachedFile]) -> ApiResult<Sources> {
         let mut data = Sources::default();
-        if input.files.is_empty() {
+        if parsed_files.is_empty() {
             return Err(ApiError::bad_request(
                 "Add a Monarch transactions or balances CSV.",
             ));
         }
         let today = Utc::now().date_naive().to_string();
-        for (file, src) in input.files.iter().enumerate() {
-            let parsed = parse_monarch_export(src.content.as_bytes(), src.account.as_deref())
-                .map_err(|e| ApiError::bad_request(format!("{} · {e}", src.name)))?;
-            let count = parsed.transactions.len() + parsed.balances.len();
-            self.preview.files.push(FileInfo {
-                name: src.name.clone(),
-                kind: parsed.kind,
-                needs_account: parsed.needs_account,
-                count,
-            });
-            self.preview.summary.invalid_rows += parsed.warnings.len();
-            self.preview.warnings.extend(
-                parsed
-                    .warnings
-                    .into_iter()
-                    .map(|w| format!("{} · {w}", src.name)),
-            );
-            if count == 0 {
-                self.preview
-                    .blockers
-                    .push(format!("{} has no valid rows. Fix or remove it.", src.name));
+        for (file, parsed) in parsed_files.iter().enumerate() {
+            self.preview.files.push(parsed.info.clone());
+            self.preview.summary.invalid_rows += parsed.invalid_rows;
+            for w in &parsed.warnings {
+                push_diagnostic(&mut self.preview.warnings, w.clone(), "warnings");
             }
-            if parsed.needs_account {
-                self.preview
-                    .blockers
-                    .push(format!("Assign an account to {}.", src.name));
+            for b in &parsed.blockers {
+                push_diagnostic(&mut self.preview.blockers, b.clone(), "blockers");
+            }
+            if parsed.info.needs_account {
                 continue;
             }
-            for (name, id) in parsed.account_ids {
-                // This cross-export identity is never displayed or stored verbatim.
-                let id = hex::encode(Sha256::digest(id.as_bytes()));
+            for (norm_name, id) in &parsed.account_ids {
                 if data
                     .account_ids
-                    .insert(key(&name), id.clone())
-                    .is_some_and(|prior| prior != id)
+                    .insert(norm_name.clone(), id.clone())
+                    .is_some_and(|prior| prior != *id)
                 {
                     return Err(ApiError::bad_request(format!(
-                        "Two different accounts share the name “{name}”. Give them distinct names in all exports and try again."
+                        "Two different accounts share the name “{norm_name}”. Give them distinct names in all exports and try again."
                     )));
                 }
             }
-            for (name, details) in parsed.details {
-                data.details.entry(key(&name)).or_default().insert(details);
+            for (norm_name, details) in &parsed.details {
+                data.details
+                    .entry(norm_name.clone())
+                    .or_default()
+                    .insert(details.clone());
             }
             data.transactions
-                .extend(parsed.transactions.into_iter().map(|tx| Incoming {
-                    tx,
-                    file,
-                    original_id: None,
-                }));
-            for row in parsed.balances {
+                .extend(
+                    parsed
+                        .transactions
+                        .iter()
+                        .map(|(tx, merchant_from_statement)| Incoming {
+                            tx: tx.clone(),
+                            file,
+                            original_id: None,
+                            merchant_from_statement: *merchant_from_statement,
+                        }),
+                );
+            for row in &parsed.balances {
                 if row.as_of_date > today {
                     self.preview.summary.invalid_rows += 1;
-                    self.preview.warnings.push(format!(
-                        "{} · Skipped a future balance on {}.",
-                        src.name, row.as_of_date
-                    ));
+                    push_diagnostic(
+                        &mut self.preview.warnings,
+                        format!(
+                            "{} · Skipped a future balance on {}.",
+                            parsed.info.name, row.as_of_date
+                        ),
+                        "warnings",
+                    );
                 } else {
-                    data.balances.push(row);
+                    data.balances.push(row.clone());
                 }
             }
         }
         Ok(data)
     }
 
-    fn build(conn: &Connection, user_id: &str, input: &MigrationInput) -> ApiResult<Self> {
+    fn build(
+        conn: &Connection,
+        user_id: &str,
+        input: &MigrationInput,
+        cached: Option<&CachedSources>,
+    ) -> ApiResult<Self> {
         let mut plan = Self::default();
         let ledger = Ledger::load(conn, user_id)?;
-        let sources = if let Some(attach) = &input.attach {
+        let (sources, digest_bytes) = if let Some(attach) = &input.attach {
             if !input.files.is_empty()
                 || !input.mappings.is_empty()
                 || !input.omitted_rows.is_empty()
@@ -522,9 +630,13 @@ impl Plan {
                     "Link one historical account at a time, without files.",
                 ));
             }
-            plan.read_manual(conn, &ledger, attach)?
+            (plan.read_manual(conn, &ledger, attach)?, files_digest(&[])?)
+        } else if let Some(cached) = cached {
+            (plan.assemble_sources(&cached.parsed)?, cached.files_digest)
         } else {
-            plan.read_files(input)?
+            let parsed = parse_source_files(&input.files)?;
+            let d = files_digest(&input.files)?;
+            (plan.assemble_sources(&parsed)?, d)
         };
         plan.map_accounts(conn, &ledger, user_id, input, &sources)?;
         plan.source_id_hashes = sources.account_ids;
@@ -553,10 +665,14 @@ impl Plan {
                 .blockers
                 .push("Select at least one account with valid history.".into());
         }
-        // Bind reviewed choices to this user's plan. Include the matched ledger
-        // identities and the originally selected files, not generated row IDs.
+        // Bind reviewed choices to this user's plan. Hash the immutable file
+        // digest separately so cached draft previews skip re-serializing CSVs.
+        let mut choices_only = input.clone();
+        choices_only.files.clear();
+        choices_only.saved_source = None;
         let mut hash = Sha256::new();
-        hash.update(serde_json::to_vec(&(user_id, input, &plan.preview))?);
+        hash.update(digest_bytes);
+        hash.update(serde_json::to_vec(&(user_id, &choices_only, &plan.preview))?);
         if let Some(attach) = &input.attach {
             for tx in &ledger.existing {
                 if tx.account_id == attach.manual_id || tx.account_id == attach.bank_id {
@@ -574,16 +690,34 @@ pub(super) fn prepare(
     user_id: &str,
     input: &MigrationInput,
 ) -> ApiResult<Preview> {
+    prepare_cached(state, user_id, input, None)
+}
+
+fn prepare_cached(
+    state: &AppState,
+    user_id: &str,
+    input: &MigrationInput,
+    cached: Option<&CachedSources>,
+) -> ApiResult<Preview> {
     let db = state.lock_db()?;
-    Ok(Plan::build(db.conn(), user_id, input)?.preview)
+    Ok(Plan::build(db.conn(), user_id, input, cached)?.preview)
 }
 
 pub(super) fn save(state: &AppState, user_id: &str, request: &CommitRequest) -> ApiResult<Receipt> {
+    save_cached(state, user_id, request, None)
+}
+
+fn save_cached(
+    state: &AppState,
+    user_id: &str,
+    request: &CommitRequest,
+    cached: Option<&CachedSources>,
+) -> ApiResult<Receipt> {
     let mut db = state.lock_db()?;
     let tx = db
         .conn_mut()
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let plan = Plan::build(&tx, user_id, &request.input)?;
+    let plan = Plan::build(&tx, user_id, &request.input, cached)?;
     if plan.preview.revision != request.revision {
         return Err(ApiError::conflict(
             "The ledger or your choices changed. Refresh the preview and review the new totals.",
@@ -594,7 +728,7 @@ pub(super) fn save(state: &AppState, user_id: &str, request: &CommitRequest) -> 
             "Resolve the remaining accounts and possible matches first.",
         ));
     }
-    let batch = drafts::start(&tx, user_id, request, &plan.preview.summary)?;
+    let batch = drafts::start(&tx, user_id, request, cached, &plan.preview.summary)?;
     let receipt = plan.apply(&tx, user_id, request.input.attach.as_ref())?;
     if let Some(id) = batch {
         rollback::finish(&tx, &id)?;
@@ -612,6 +746,32 @@ pub(super) fn save(state: &AppState, user_id: &str, request: &CommitRequest) -> 
     Ok(receipt)
 }
 
+pub(super) fn respond_json_or_gzip(mut body: Vec<u8>, headers: &HeaderMap) -> ApiResult<Response> {
+    let accepts_gzip = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|mime| mime.trim() == "application/gzip"));
+    let mime = if accepts_gzip && body.len() > 256 * 1024 {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        body = encoder
+            .write_all(&body)
+            .and_then(|_| encoder.finish())
+            .map_err(|_| ApiError::internal("Could not compress the response."))?;
+        "application/gzip"
+    } else {
+        "application/json"
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::VARY, "Accept"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response())
+}
+
 async fn preview(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
@@ -621,34 +781,11 @@ async fn preview(
     // A preview can be several times larger than the CSV. Negotiate a gzip
     // file with supporting clients so it also fits in the base64 vault frame.
     // Keep the default JSON representation for older clients and scripts.
-    let accepts_gzip = headers
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.split(',').any(|mime| mime.trim() == "application/gzip"));
     tokio::task::spawn_blocking(move || {
-        drafts::hydrate(&state, &user.id, &mut input)?;
-        let preview = prepare(&state, &user.id, &input)?;
-        let mut body = serde_json::to_vec(&preview)?;
-        let mime = if accepts_gzip && body.len() > 256 * 1024 {
-            let mut encoder =
-                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-            body = encoder
-                .write_all(&body)
-                .and_then(|_| encoder.finish())
-                .map_err(|_| ApiError::internal("Could not compress the import preview."))?;
-            "application/gzip"
-        } else {
-            "application/json"
-        };
-        Ok((
-            [
-                (header::CONTENT_TYPE, mime),
-                (header::VARY, "Accept"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            body,
-        )
-            .into_response())
+        let cached = drafts::hydrate_cached(&state, &user.id, &mut input)?;
+        let preview = prepare_cached(&state, &user.id, &input, cached.as_deref())?;
+        let body = serde_json::to_vec(&preview)?;
+        respond_json_or_gzip(body, &headers)
     })
     .await
     .map_err(|_| ApiError::internal("Could not prepare the migration."))?
@@ -657,9 +794,12 @@ async fn preview(
 async fn commit(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
-    Json(request): Json<CommitRequest>,
+    Json(mut request): Json<CommitRequest>,
 ) -> ApiResult<Json<Receipt>> {
-    tokio::task::spawn_blocking(move || save(&state, &user.id, &request).map(Json))
-        .await
-        .map_err(|_| ApiError::internal("Could not finish the migration."))?
+    tokio::task::spawn_blocking(move || {
+        let cached = drafts::hydrate_cached(&state, &user.id, &mut request.input)?;
+        save_cached(&state, &user.id, &request, cached.as_deref()).map(Json)
+    })
+    .await
+    .map_err(|_| ApiError::internal("Could not finish the migration."))?
 }

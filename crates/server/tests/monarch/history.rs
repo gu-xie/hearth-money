@@ -129,7 +129,7 @@ async fn purge_restores_existing_fields_and_removes_only_this_import_then_reopen
     assert_eq!(count(&state, "SELECT count(*) FROM transactions"), 2);
     purge(&app, &batch, Some(&json!("wrong")), StatusCode::CONFLICT).await;
     *state.demo_active_user_id.write().unwrap() = "user-sam".into();
-    purge(&app, &batch, Some(&p["revision"]), StatusCode::CONFLICT).await;
+    purge(&app, &batch, Some(&p["revision"]), StatusCode::NOT_FOUND).await;
     *state.demo_active_user_id.write().unwrap() = "user-alex".into();
     let done = purge(&app, &batch, Some(&p["revision"]), StatusCode::OK).await;
     assert_eq!(done["redo"], true);
@@ -634,4 +634,590 @@ async fn overlapping_batches_can_be_reversed_in_dependency_order_then_reimported
     assert_eq!(initial["summary"], redo["summary"]);
     commit(&app, &original, &redo, StatusCode::OK).await;
     assert_eq!(preview(&app, &original).await["summary"]["new_rows"], 0);
+}
+
+#[tokio::test]
+async fn h1_purge_blocked_when_later_backfill_or_manual_edit_invalidates_restored_balance() {
+    // (a) Jan 1 (50) -> Import A Jan 31 (100) -> Import B Jan 15 (70) -> Purge A blocked.
+    let (state, app) = fixture();
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute_batch(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, created_at, updated_at)
+             VALUES ('manual-acct', 'user-alex', 'shared', 'Manual Cash', 'Manual', 'cash', 'USD', 5000, 1, '2025-01-01', '2025-01-01');
+             INSERT INTO account_balances VALUES ('init-bal', 'manual-acct', '2025-01-01', 5000, 'manual');",
+        )
+        .unwrap();
+    let import_a = json!({
+        "files":[csv("Date,Account,Balance\n2025-01-31,Manual Cash,100.00")],
+        "mappings":{"Manual Cash":{"target":"manual-acct"}}
+    });
+    let plan_a = preview(&app, &import_a).await;
+    commit(&app, &import_a, &plan_a, StatusCode::OK).await;
+    assert_eq!(
+        count(
+            &state,
+            "SELECT current_balance_cents FROM accounts WHERE id='manual-acct'"
+        ),
+        10000
+    );
+    let batch_a = list(&app).await[0].clone();
+    let clean = purge(&app, &batch_a, None, StatusCode::OK).await;
+    assert_eq!(clean["blockers"], json!([]), "{clean}");
+
+    let import_b = json!({
+        "files":[csv("Date,Account,Balance\n2025-01-15,Manual Cash,70.00")],
+        "mappings":{"Manual Cash":{"target":"manual-acct"}}
+    });
+    let plan_b = preview(&app, &import_b).await;
+    commit(&app, &import_b, &plan_b, StatusCode::OK).await;
+    assert_eq!(
+        count(
+            &state,
+            "SELECT current_balance_cents FROM accounts WHERE id='manual-acct'"
+        ),
+        10000
+    );
+    let blocked = purge(&app, &batch_a, None, StatusCode::OK).await;
+    assert_ne!(blocked["blockers"], json!([]), "expected H1 blocker");
+    purge(&app, &batch_a, Some(&clean["revision"]), StatusCode::CONFLICT).await;
+    assert_eq!(
+        count(
+            &state,
+            "SELECT current_balance_cents FROM accounts WHERE id='manual-acct'"
+        ),
+        10000
+    );
+
+    // (b) Independently edited manual current balance -> Purge A blocked.
+    let (state2, app2) = fixture();
+    state2
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute_batch(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, created_at, updated_at)
+             VALUES ('manual-acct', 'user-alex', 'shared', 'Manual Cash', 'Manual', 'cash', 'USD', 5000, 1, '2025-01-01', '2025-01-01');
+             INSERT INTO account_balances VALUES ('init-bal', 'manual-acct', '2025-01-01', 5000, 'manual');",
+        )
+        .unwrap();
+    let p2 = preview(&app2, &import_a).await;
+    commit(&app2, &import_a, &p2, StatusCode::OK).await;
+    let batch2 = list(&app2).await[0].clone();
+    state2
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute(
+            "UPDATE accounts SET current_balance_cents = 12345 WHERE id='manual-acct'",
+            [],
+        )
+        .unwrap();
+    let blocked2 = purge(&app2, &batch2, None, StatusCode::OK).await;
+    assert_ne!(blocked2["blockers"], json!([]), "manual balance edit must block purge");
+}
+
+#[tokio::test]
+async fn h4_logprob_provider_abstains_on_text_only_incomplete_and_out_of_range_confidence() {
+    use axum::{routing::post, Json};
+    use hearth_core::config::{DecisionEndpointConfig, DecisionRouterMode};
+    use std::sync::{Arc, Mutex};
+
+    let (state, app) = fixture();
+    let calls = Arc::new(Mutex::new(0usize));
+    let calls_srv = calls.clone();
+    let service = Router::new().route(
+        "/chat/completions",
+        post(move |Json(_body): Json<Value>| {
+            let calls_srv = calls_srv.clone();
+            async move {
+                let mut n = calls_srv.lock().unwrap();
+                *n += 1;
+                match *n {
+                    // (a) Text-only without logprobs -> must NOT normalize to 1.0; Monarch abstains.
+                    1 => Json(json!({
+                        "choices": [{"message": {"content": "A"}, "logprobs": null}]
+                    })),
+                    // (b) Incomplete probability data -> low mass, uncalibrated -> Monarch abstains.
+                    2 => Json(json!({
+                        "choices": [{
+                            "message": {"content": "A"},
+                            "logprobs": {"content": [{"token": "A", "logprob": -2.0, "top_logprobs": [{"token": "A", "logprob": -2.0}]}]}
+                        }]
+                    })),
+                    // (c) Out-of-range positive logprob -> invalid -> Monarch abstains.
+                    3 => Json(json!({
+                        "choices": [{
+                            "message": {"content": "A"},
+                            "logprobs": {"content": [{"token": "A", "logprob": 1.5, "top_logprobs": [{"token": "A", "logprob": 1.5}]}]}
+                        }]
+                    })),
+                    // (d) Legitimate >=90% calibrated logprob prediction -> accepted.
+                    _ => Json(json!({
+                        "choices": [{
+                            "message": {"content": "A"},
+                            "logprobs": {"content": [{
+                                "token": "A",
+                                "logprob": -0.04,
+                                "top_logprobs": [
+                                    {"token": "A", "logprob": -0.04},
+                                    {"token": "B", "logprob": -3.4},
+                                    {"token": "C", "logprob": -4.6}
+                                ]
+                            }]}
+                        }]
+                    })),
+                }
+            }
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(socket, service).await.unwrap();
+    });
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.privacy.local_only_mode = true;
+        cfg.ai.decision.mode = DecisionRouterMode::Logprob;
+        cfg.ai.decision.primary = Some(DecisionEndpointConfig {
+            provider_id: "local-lp".into(),
+            kind: DecisionRouterMode::Logprob,
+            endpoint,
+            model: "test-lp".into(),
+            secret_key_name: None,
+        });
+    }
+    let disclosure =
+        call(&app, "import/monarch", None, StatusCode::OK).await["decision_review"].clone();
+    assert_eq!(disclosure["mode"], "single");
+    let req = json!({
+        "consent": disclosure["revision"],
+        "questions": [{"kind":"pair","monarch":"Alpha","hearth":"Alpha Shop","days_apart":1}]
+    });
+    for i in 0..3 {
+        let res = call(&app, "import/monarch/decisions", Some(req.clone()), StatusCode::OK).await;
+        assert!(res[0].is_null(), "expected abstention on case {i}, got {res}");
+    }
+    let ok = call(&app, "import/monarch/decisions", Some(req), StatusCode::OK).await;
+    assert_eq!(ok[0]["label"], "same", "{ok}");
+    assert!(ok[0]["confidence"].as_f64().unwrap() >= 0.90, "{ok}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn h5_late_fallback_blocked_when_local_only_enabled_mid_flight() {
+    use axum::{routing::post, response::IntoResponse};
+    use hearth_core::config::{DecisionEndpointConfig, DecisionRouterMode};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let (state, app) = fixture();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let entered_srv = entered.clone();
+    let release_srv = release.clone();
+    let service = Router::new().route(
+        "/decide",
+        post(move || {
+            let entered_srv = entered_srv.clone();
+            let release_srv = release_srv.clone();
+            async move {
+                entered_srv.notify_one();
+                release_srv.notified().await;
+                (StatusCode::INTERNAL_SERVER_ERROR, "primary failed").into_response()
+            }
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_endpoint = format!("http://{}/decide", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(socket, service).await.unwrap();
+    });
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.privacy.local_only_mode = false;
+        cfg.ai.decision.mode = DecisionRouterMode::Fallback;
+        cfg.ai.decision.primary = Some(DecisionEndpointConfig {
+            provider_id: "local-primary".into(),
+            kind: DecisionRouterMode::JevCompatible,
+            endpoint: primary_endpoint,
+            model: "p".into(),
+            secret_key_name: None,
+        });
+        cfg.ai.decision.fallback = Some(DecisionEndpointConfig {
+            provider_id: "ext-fallback".into(),
+            kind: DecisionRouterMode::JevCompatible,
+            endpoint: "https://fallback.example.invalid/v1/decide".into(),
+            model: "f".into(),
+            secret_key_name: None,
+        });
+    }
+    let disclosure =
+        call(&app, "import/monarch", None, StatusCode::OK).await["decision_review"].clone();
+    assert_eq!(disclosure["mode"], "fallback");
+
+    let app_req = app.clone();
+    let consent = disclosure["revision"].clone();
+    let task = tokio::spawn(async move {
+        call(
+            &app_req,
+            "import/monarch/decisions",
+            Some(json!({
+                "consent": consent,
+                "questions": [{"kind":"pair","monarch":"Cafe","hearth":"Cafe Shop","days_apart":1}]
+            })),
+            StatusCode::OK,
+        )
+        .await
+    });
+
+    entered.notified().await;
+    state.config.write().unwrap().privacy.local_only_mode = true;
+    release.notify_one();
+
+    let res = task.await.unwrap();
+    assert!(res[0].is_null(), "fallback should have been blocked: {res}");
+    assert_eq!(
+        count(
+            &state,
+            "SELECT count(*) FROM network_log WHERE privacy_scope='blocked' AND host='fallback.example.invalid'"
+        ),
+        1
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn m1_durable_link_conflicts_with_saved_separate_decision() {
+    let (state, app) = fixture();
+    let first = json!({
+        "files":[csv("Date,Merchant,Account,Amount,ID\n2025-03-02,Beans,Spending,-2.25,shared-id")],
+        "mappings":{"Spending":{"target":"acct-checking"}}
+    });
+    let p1 = preview(&app, &first).await;
+    assert_eq!(p1["summary"]["needs_review"], 1);
+    let matched = &p1["rows"][0]["matched"];
+    let mut second = first.clone();
+    second["resolutions"] = json!({"0":{"action":"separate","match_id":matched["id"],"match_revision":matched["revision"]}});
+    assert_eq!(preview(&app, &second).await["summary"]["needs_review"], 0);
+
+    // Import 1 commits a durable link for shared-id -> original.
+    let mut accept_first = first.clone();
+    accept_first["resolutions"] = json!({"0":{"action":"match","match_id":matched["id"],"match_revision":matched["revision"]}});
+    let p_accept = preview(&app, &accept_first).await;
+    commit(&app, &accept_first, &p_accept, StatusCode::OK).await;
+    assert_eq!(count(&state, "SELECT count(*) FROM transactions"), 1);
+
+    // Draft 2's saved Separate choice must NOT silently disappear.
+    let later = preview(&app, &second).await;
+    assert_eq!(later["rows"][0]["status"], "review", "{later}");
+    assert_eq!(later["rows"][0]["reason"], "saved_changed", "{later}");
+    assert_eq!(later["rows"][0]["matched"]["id"], "original");
+    assert_eq!(later["summary"]["needs_review"], 1);
+    commit(&app, &second, &later, StatusCode::BAD_REQUEST).await;
+}
+
+#[tokio::test]
+async fn m2_manual_merge_consent_binds_source_transaction_fields() {
+    let (state, app) = fixture();
+    let seed = json!({
+        "files":[csv("Id,Date,Merchant,Account,Amount,Category\nm1,2025-03-01,Beans,Old Checking,-2.25,Groceries")],
+        "category_mode":"monarch"
+    });
+    let p_seed = preview(&app, &seed).await;
+    commit(&app, &seed, &p_seed, StatusCode::OK).await;
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute_batch(
+            "UPDATE transactions SET is_reviewed=0, user_locked_category=0 WHERE id='original';
+             UPDATE transactions SET is_reviewed=1, user_locked_category=1 WHERE id<>'original';",
+        )
+        .unwrap();
+    let opts = call(&app, "import/monarch", None, StatusCode::OK).await;
+    let mut attach = json!({"attach":{"manual_id":opts["manual_ids"][0],"bank_id":"acct-checking"}});
+    let p = preview(&app, &attach).await;
+    assert_eq!(p["rows"][0]["reason"], "reviewed_source");
+    let matched = &p["rows"][0]["matched"];
+    attach["resolutions"] = json!({"0":{"action":"match","match_id":matched["id"],"match_revision":matched["revision"]}});
+    assert_eq!(preview(&app, &attach).await["summary"]["needs_review"], 0);
+
+    // Mutate the manual source transaction's category.
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute(
+            "UPDATE transactions SET category_id='cat-dining' WHERE id<>'original'",
+            [],
+        )
+        .unwrap();
+    let refreshed = preview(&app, &attach).await;
+    assert_eq!(refreshed["rows"][0]["reason"], "unavailable", "{refreshed}");
+    assert_eq!(refreshed["summary"]["needs_review"], 1);
+    commit(&app, &attach, &refreshed, StatusCode::BAD_REQUEST).await;
+}
+
+#[tokio::test]
+async fn m3_merchant_from_statement_and_disclosure_mode_are_exposed() {
+    let (_state, app) = fixture();
+    let input = json!({
+        "files":[csv("Date,Account,Original Statement,Amount,Merchant\n2025-02-10,Spending,POS COFFEE #12,-4.50,\n2025-02-11,Spending,SQ *TEA,-3.00,Tea Shop")],
+        "mappings":{"Spending":{"target":"acct-checking"}}
+    });
+    let p = preview(&app, &input).await;
+    assert_eq!(p["rows"][0]["merchant_from_statement"], true);
+    assert_eq!(p["rows"][0]["merchant_name"], "POS COFFEE #12");
+    assert!(p["rows"][1]["merchant_from_statement"].is_null());
+
+    let opts = call(&app, "import/monarch", None, StatusCode::OK).await;
+    assert_eq!(opts["decision_review"]["mode"], "demo");
+}
+
+#[tokio::test]
+async fn m4_m5_external_http_refused_and_oversized_response_audited() {
+    use axum::{routing::post, body::Body as AxumBody};
+    use hearth_core::config::{DecisionEndpointConfig, DecisionRouterMode};
+
+    let (state, app) = fixture();
+    // External http:// primary refused before disclosure / network.
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.privacy.local_only_mode = false;
+        cfg.ai.decision.mode = DecisionRouterMode::JevCompatible;
+        cfg.ai.decision.primary = Some(DecisionEndpointConfig {
+            provider_id: "ext-http".into(),
+            kind: DecisionRouterMode::JevCompatible,
+            endpoint: "http://example.invalid/v1/decide".into(),
+            model: "test".into(),
+            secret_key_name: None,
+        });
+    }
+    assert!(call(&app, "import/monarch", None, StatusCode::OK).await["decision_review"].is_null());
+    assert_eq!(count(&state, "SELECT count(*) FROM network_log"), 0);
+
+    // Oversized response (> 256 KiB) rejected cleanly and audit entry completed.
+    let service = Router::new().route(
+        "/decide",
+        post(|| async {
+            let big = "x".repeat(300 * 1024);
+            axum::http::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(AxumBody::from(format!("{{\"label\":\"same\",\"pad\":\"{big}\"}}")))
+                .unwrap()
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/decide", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(socket, service).await.unwrap();
+    });
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.privacy.local_only_mode = true;
+        cfg.ai.decision.mode = DecisionRouterMode::JevCompatible;
+        cfg.ai.decision.primary = Some(DecisionEndpointConfig {
+            provider_id: "oversized".into(),
+            kind: DecisionRouterMode::JevCompatible,
+            endpoint,
+            model: "test".into(),
+            secret_key_name: None,
+        });
+    }
+    let disclosure =
+        call(&app, "import/monarch", None, StatusCode::OK).await["decision_review"].clone();
+    let questions: Vec<_> = (0..8)
+        .map(|i| json!({"kind":"pair","monarch":format!("Merchant {i}"),"hearth":"Store","days_apart":1}))
+        .collect();
+    let res = call(
+        &app,
+        "import/monarch/decisions",
+        Some(json!({"consent": disclosure["revision"], "questions": questions})),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(res.as_array().unwrap().iter().all(Value::is_null));
+    assert!(count(&state, "SELECT count(*) FROM network_log WHERE error LIKE '%too large%' OR error LIKE '%exceeded limit%'") >= 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn m6_csv_export_neutralizes_formulas_while_keeping_negative_amounts_numeric() {
+    let (state, app) = fixture();
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute_batch(
+            "DELETE FROM transactions;
+             INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, raw_name, merchant_name, notes, created_at, updated_at)
+             VALUES
+               ('f1', 'acct-checking', 'fp1', '2025-03-01', -4250, '=CMD()', '=CMD()', '  =2+2', '2025-03-01', '2025-03-01'),
+               ('f2', 'acct-checking', 'fp2', '2025-03-02', -1000, '+1+1', '@SUM(A1)', 'normal', '2025-03-02', '2025-03-02');",
+        )
+        .unwrap();
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/v1/export/csv")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let body = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(body.contains("'=CMD()"), "{body}");
+    assert!(body.contains("'  =2+2"), "{body}");
+    assert!(body.contains("'+1+1"), "{body}");
+    assert!(body.contains("'@SUM(A1)"), "{body}");
+    assert!(body.contains(",-42.50,"), "{body}");
+    assert!(body.contains(",-10.00,"), "{body}");
+    // Stored DB text remains untouched.
+    assert_eq!(
+        count(
+            &state,
+            "SELECT count(*) FROM transactions WHERE merchant_name='=CMD()'"
+        ),
+        1
+    );
+}
+
+#[tokio::test]
+async fn m7_commit_hydrates_saved_source_and_open_supports_gzip_and_op_log_blocker_message() {
+    let (state, app) = fixture();
+    let input = mixed();
+    let stamp = call(
+        &app,
+        HISTORY,
+        Some(json!({"input":input,"progress":{"step":"review"}})),
+        StatusCode::OK,
+    )
+    .await;
+    let mut by_token = input.clone();
+    by_token["files"] = json!([]);
+    by_token["saved_source"] = stamp["source_token"].clone();
+    let p = preview(&app, &by_token).await;
+    call(
+        &app,
+        "import/monarch/commit",
+        Some(json!({"input":by_token,"revision":p["revision"],"draft":stamp})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(count(&state, "SELECT count(*) FROM transactions"), 2);
+
+    // Confirm op_log-only dependency reports a clear message mentioning undo history.
+    let batch = list(&app).await[0].clone();
+    let cat_id: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT id FROM categories WHERE name='Printing'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute(
+            "INSERT INTO op_log (id, user_id, entity_type, entity_id, op_kind, before_json, after_json, created_at)
+             VALUES ('op-1', 'user-alex', 'category', ?1, 'update', NULL, ?2, '2025-03-01')",
+            rusqlite::params![cat_id, format!("{{\"id\":\"{cat_id}\"}}")],
+        )
+        .unwrap();
+    let blocked = purge(&app, &batch, None, StatusCode::OK).await;
+    let msg = blocked["blockers"][0].as_str().unwrap_or_default();
+    assert!(msg.to_lowercase().contains("undo history"), "{blocked}");
+
+    // Verify open supports Accept: application/gzip without errors.
+    let open_req = Request::builder()
+        .method("GET")
+        .uri(format!("/api/v1/{HISTORY}/{}", batch["id"].as_str().unwrap()))
+        .header("accept", "application/gzip")
+        .body(Body::empty())
+        .unwrap();
+    let open_resp = app.clone().oneshot(open_req).await.unwrap();
+    assert_eq!(open_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn scale_benchmark_10k_rows_and_500_pending() {
+    let (state, app) = fixture();
+    // Seed 500 pending transactions spread across a year on acct-checking.
+    {
+        let mut db = state.lock_db().unwrap();
+        let tx = db.conn_mut().transaction().unwrap();
+        let mut stmt = tx.prepare(
+            "INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, raw_name, merchant_name, is_pending, created_at, updated_at)
+             VALUES (?1, 'acct-checking', ?1, ?2, ?3, ?4, ?4, 1, '2025-01-01', '2025-01-01')",
+        ).unwrap();
+        for i in 0..500usize {
+            let day = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+                .unwrap()
+                .checked_add_signed(chrono::Duration::days((i % 365) as i64))
+                .unwrap()
+                .to_string();
+            let amt = -(1000 + (i as i64 * 17) % 5000);
+            stmt.execute(rusqlite::params![
+                format!("pend-{i}"),
+                day,
+                amt,
+                format!("Pending Store {}", i % 40)
+            ])
+            .unwrap();
+        }
+        drop(stmt);
+        tx.commit().unwrap();
+    }
+
+    let mut csv_data = String::from("Date,Account,Merchant,Category,Amount,ID\n");
+    for i in 0..10_000usize {
+        let day = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+            .unwrap()
+            .checked_add_signed(chrono::Duration::days((i % 365) as i64))
+            .unwrap()
+            .to_string();
+        let amt = -(1000 + (i as i64 * 13) % 5000) as f64 / 100.0;
+        csv_data.push_str(&format!(
+            "{day},Spending,Merchant {},Groceries,{amt:.2},tx-{i}\n",
+            i % 200
+        ));
+    }
+    let input = json!({
+        "files":[csv(&csv_data)],
+        "mappings":{"Spending":{"target":"acct-checking"}}
+    });
+
+    // Cold preview (parse + match 10k x 500 pending)
+    let t0 = std::time::Instant::now();
+    let p = preview(&app, &input).await;
+    let cold_ms = t0.elapsed().as_millis();
+    assert_eq!(p["summary"]["new_rows"].as_u64().unwrap() + p["summary"]["matched_rows"].as_u64().unwrap() + p["summary"]["needs_review"].as_u64().unwrap(), 10_000);
+
+    // Save draft and measure cached token preview
+    let stamp = call(
+        &app,
+        HISTORY,
+        Some(json!({"input":input,"progress":{"step":"transactions"}})),
+        StatusCode::OK,
+    )
+    .await;
+    let mut by_token = input.clone();
+    by_token["files"] = json!([]);
+    by_token["saved_source"] = stamp["source_token"].clone();
+    // Warm cache once
+    let _ = preview(&app, &by_token).await;
+    let t1 = std::time::Instant::now();
+    let p2 = preview(&app, &by_token).await;
+    let cached_ms = t1.elapsed().as_millis();
+    assert_eq!(p2["revision"], p["revision"]);
+    println!("BENCHMARK: 10k rows + 500 pending -> cold_preview={cold_ms}ms, cached_token_preview={cached_ms}ms");
+    assert!(cold_ms < 5_000, "cold preview too slow: {cold_ms}ms");
 }

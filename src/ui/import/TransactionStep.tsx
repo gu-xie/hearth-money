@@ -32,10 +32,22 @@ export function TransactionStep({ w, plan }: { w: Wizard; plan: MonarchPreview }
   const active = rows[index];
   const start = Math.floor(index / pageSize) * pageSize;
   const page = rows.slice(start, start + pageSize);
-  const pairs = linking ? [] : bulkPairs(rows, advisor, !w.options.saved_imports);
+  const selected = queue.filter === "review";
+  const pairs = linking ? [] : bulkPairs(rows, advisor);
   const suggested = pairs.filter((p) => p.suggested).length;
   const questions = pairs.flatMap(({ row }) => pairQuestion(row) ?? []);
-  const selected = queue.filter === "review";
+  const skippedStatementCount = linking || !selected ? 0 : pairs.filter(({ row }) =>
+    row.merchant_from_statement === true &&
+    row.reason === "possible" &&
+    row.matched &&
+    Math.abs(Date.parse(row.posted_date) - Date.parse(row.matched.date)) / 86400000 <= 3,
+  ).length;
+  const hasPossibleReviewRows = rows.some((r) => r.status === "review" && r.reason === "possible");
+  const bulkUnavailableMessage = selected && !linking && remaining > 1 && pairs.length === 0 && hasPossibleReviewRows
+    ? !w.options.saved_imports
+      ? "Individual review is required for this vault. Update Hearth Vault to enable bulk review."
+      : "These matches require individual review."
+    : "";
   const complete = selected && !remaining;
   const filtered = !!queue.account || !!queue.search;
   const previous = undo.at(-1);
@@ -126,10 +138,12 @@ export function TransactionStep({ w, plan }: { w: Wizard; plan: MonarchPreview }
         {previous && <button className="migration-link" disabled={busy} onClick={revert}><Icon name="undo" size={13} /> Undo {previous.count > 1 ? countLabel(previous.count, "decision") : "last decision"}</button>}
       </div>
       {selected && <div className="migration-inline">
-        <DecisionAssist advisor={advisor} questions={questions} disabled={busy} />
+        <DecisionAssist advisor={advisor} questions={questions} disabled={busy}
+          skippedStatementCount={skippedStatementCount} onRefresh={() => void w.refreshOptions()} />
         {pairs.length > 1 && <button className="btn btn-sm" disabled={busy || !!advisor.running} onClick={() => setBulk(true)}>
           <Icon name="list" size={14} /> Review in bulk ({pairs.length}){suggested ? " · " + suggested + " suggested" : ""}
         </button>}
+        {bulkUnavailableMessage && <span className="migration-muted" role="status">{bulkUnavailableMessage}</span>}
       </div>}
     </div>
     {bulk && <BulkDecisions pairs={pairs} remaining={remaining} apply={apply} close={() => setBulk(false)} />}
@@ -172,7 +186,7 @@ export function TransactionStep({ w, plan }: { w: Wizard; plan: MonarchPreview }
       <button className="migration-link" onClick={remaining ? review : () => w.setQueue(startQueue("all"))}>{remaining ? "Return to remaining matches" : "View all transactions"}</button>
     </div>}
     <footer className="migration-actions">
-      <button className="btn btn-ghost" disabled={w.saving} onClick={linking ? w.resumeFiles : () => w.setStep(plan.rows.some((row) => row.status !== "excluded" || row.reason === "omitted") ? "categories" : "accounts")}>
+      <button className="btn btn-ghost" disabled={w.saving} onClick={linking ? w.resumeFiles : () => w.setStep(plan.rows.some((row) => row.status !== "excluded") ? "categories" : "accounts")}>
         {linking ? "Cancel merge" : "Back"}
       </button>
       <span role="status">{w.checking ? "Checking choices…" : w.stale ? "Refresh the preview first" : remaining ? countLabel(remaining, "decision") + " left" :
@@ -216,11 +230,23 @@ function Comparison({ row, advisor, linking, busy, apply }: {
     </div>
     <div className="comparison-reason">
       {bank && <strong>{bank.amount_cents === row.amount_cents ? "Same amount" : "Different amounts"} · {days ? countLabel(days, "day") + " apart" : "Same date"}</strong>}
-      <p>{row.resolution === "separate" ? "You chose to keep both." : row.resolution === "match" ? "You confirmed this match." : reasons[why]}</p>
+      <p>{question && why === "saved_changed"
+        ? "This transaction was already linked in another import. Your earlier choice was superseded."
+        : row.resolution === "separate" ? "You chose to keep both." : row.resolution === "match" ? "You confirmed this match." : reasons[why]}</p>
       {answer && <p className="advisor-result"><Icon name="sparkles" size={14} /> {suggested
         ? "Decision API suggests “" + (answer.label === "same" ? "Same transaction" : "Keep both") + "” · " + confidence(answer)
         : "Decision API is unsure. Check this pair yourself."}</p>}
     </div>
+    {question && why === "saved_changed" && <div className="comparison-choices" role="group" aria-label={"Resolve linked entry for " + row.merchant_name}>
+      <button className="btn" disabled={busy} onClick={() => apply({ row, action: "reset" })}>
+        <strong>Use saved link</strong><small>Keep the existing linked transaction</small>
+      </button>
+    </div>}
+    {question && why === "ambiguous" && <div className="comparison-choices" role="group" aria-label={"Resolve ambiguous entry for " + row.merchant_name}>
+      <button className="btn" disabled={busy} onClick={() => apply({ row, action: "separate" })}>
+        <strong>Keep as new transaction</strong><small>Add this entry separately</small>
+      </button>
+    </div>}
     {compare && <div className="comparison-choices" role="group" aria-label={"Decide match for " + row.merchant_name}>
       {why !== "protected_source" && <button className="btn" disabled={busy} aria-label={mergeActions[why] ?? "Same transaction"} aria-pressed={row.resolution === "match"}
         onClick={() => apply({ row, action: "match" })}>
@@ -231,7 +257,7 @@ function Comparison({ row, advisor, linking, busy, apply }: {
         <strong>Keep both</strong><small>Count two separate entries</small>
       </button>
     </div>}
-    {why === "new" && !!row.nearby?.length && <>
+    {(why === "new" || why === "ambiguous") && !!row.nearby?.length && <>
       <p>These have the same amount and different names. Link only an entry you recognize.</p>
       {row.nearby.map((option) => <div className="migration-decision" key={option.id}>
         <div><strong>In Hearth · {option.merchant}</strong><p>{option.date} · <MoneyCell cents={option.amount_cents} /> · {option.category || "Uncategorized"}</p></div>

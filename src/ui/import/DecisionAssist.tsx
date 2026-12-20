@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { api } from "../../contracts/api";
+import { useEffect, useId, useRef, useState } from "react";
+import { api, ApiError } from "../../contracts/api";
 import type { DecisionReview, MonarchAccount, MonarchRow, ReviewAnswer, ReviewQuestion } from "../../contracts/monarch";
 import { Icon } from "../shared/Icon";
 import { countLabel } from "./shared";
@@ -23,7 +23,7 @@ export function accountQuestions(a: MonarchAccount): ReviewQuestion[] {
 }
 
 export function pairQuestion(row: MonarchRow): ReviewQuestion | undefined {
-  if (!row.bulk_eligible || row.reason !== "possible" || !row.matched || row.matched.amount_cents !== row.amount_cents) return;
+  if (row.bulk_eligible !== true || row.merchant_from_statement === true || row.reason !== "possible" || !row.matched || row.matched.amount_cents !== row.amount_cents) return;
   const days_apart = Math.abs(Date.parse(row.posted_date) - Date.parse(row.matched.date)) / 86400000;
   if (days_apart <= 3) return { kind: "pair", monarch: row.merchant_name, hearth: row.matched.merchant, days_apart };
 }
@@ -31,17 +31,44 @@ export function pairQuestion(row: MonarchRow): ReviewQuestion | undefined {
 export const confidence = (answer: ReviewAnswer) => Math.round(answer.confidence * 100) + "%";
 const key = (q: ReviewQuestion) => JSON.stringify(q);
 
+function redactText(value: string): string {
+  return value.replace(/\d{2,}/g, "••").trim();
+}
+
+function sampleQuestionPreview(q: ReviewQuestion): string {
+  if (q.kind === "pair") return redactText(q.monarch) + " ↔ " + redactText(q.hearth);
+  if (q.kind === "closure") return redactText(q.name) + " (closure check)";
+  return [redactText(q.name), redactText(q.institution), q.declared_type].filter(Boolean).join(" · ");
+}
+
+function providerTitle(provider: DecisionReview): string {
+  if (provider.demo || provider.mode === "demo") return "Local demo suggestions";
+  const list = provider.providers;
+  if (provider.mode === "fallback" && list.length > 1) {
+    return list[0] + ", with fallback to " + list.slice(1).join(", ") + " if unavailable";
+  }
+  if (provider.mode === "compare" && list.length > 1) {
+    return "Compares " + list.join(" and ");
+  }
+  if (provider.mode === "single" && list.length > 0) {
+    return "Review with " + list[0];
+  }
+  return "Review with " + list.join(" and ");
+}
+
 // Cache by the actual question, never by list position. Repeated descriptions
 // and date offsets share a call, but still require independent valid matches.
 export function useDecisionAssist(provider: DecisionReview | undefined) {
   const [answers, setAnswers] = useState(new Map<string, ReviewAnswer>());
   const [running, setRunning] = useState<{ total: number; completed: number }>();
   const [error, setError] = useState("");
+  const [conflict, setConflict] = useState(false);
   const active = useRef<AbortController | null>(null);
   useEffect(() => {
     setAnswers(new Map());
     setRunning(undefined);
     setError("");
+    setConflict(false);
     return () => { active.current?.abort(); active.current = null; };
   }, [provider?.revision]);
   const answer = (question?: ReviewQuestion) => question ? answers.get(key(question)) : undefined;
@@ -50,7 +77,9 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
     const request = new AbortController();
     active.current = request;
     setError("");
+    setConflict(false);
     let failures = 0;
+    let successes = 0;
     setRunning({ total: questions.length, completed: 0 });
     try {
       for (let at = 0; at < questions.length; at += 8) {
@@ -60,31 +89,55 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
         const updates = new Map<string, ReviewAnswer>();
         batch.forEach((q, i) => {
           const result = results[i];
-          if (result) updates.set(key(q), result);
+          if (result) { updates.set(key(q), result); successes++; }
           else failures++;
         });
         setAnswers((prior) => new Map([...prior, ...updates]));
         setRunning({ total: questions.length, completed: at + batch.length });
         if (!updates.size) break;
       }
-      if (failures) setError("Some suggestions were unavailable. You can retry the remaining questions or continue manually.");
+      if (failures) {
+        setError(successes === 0
+          ? "Suggestions were unavailable. You can retry or continue manually."
+          : "Some suggestions were unavailable. You can retry the remaining questions or continue manually.");
+      }
     } catch (err) {
-      if (!request.signal.aborted) setError(err instanceof Error ? err.message : "Couldn’t get suggestions. Continue manually or retry.");
+      if (!request.signal.aborted) {
+        setConflict(err instanceof ApiError && err.status === 409);
+        setError(err instanceof Error ? err.message : "Couldn’t get suggestions. Continue manually or retry.");
+      }
     } finally {
       if (active.current === request) { active.current = null; setRunning(undefined); }
     }
   };
-  return { provider, answer, run, running, error, stop: () => active.current?.abort() };
+  return { provider, answer, run, running, error, conflict, stop: () => active.current?.abort() };
 }
 
 export type Advisor = ReturnType<typeof useDecisionAssist>;
 
-export function DecisionAssist({ advisor, questions, accounts = false, disabled }: {
-  advisor: Advisor; questions: ReviewQuestion[]; accounts?: boolean; disabled: boolean;
+export function DecisionAssist({ advisor, questions, accounts = false, disabled, skippedStatementCount = 0, onRefresh }: {
+  advisor: Advisor;
+  questions: ReviewQuestion[];
+  accounts?: boolean;
+  disabled: boolean;
+  skippedStatementCount?: number;
+  onRefresh?: () => void;
 }) {
   const [confirm, setConfirm] = useState(false);
-  const { provider, answer, running, error } = advisor;
-  if (!provider || (!questions.length && !running)) return null;
+  const disclosureId = useId();
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const { provider, answer, running, error, conflict } = advisor;
+  if (!provider) return null;
+  if (!questions.length && !running) {
+    if (skippedStatementCount > 0) {
+      return <div className="decision-assist">
+        <p className="migration-muted" role="status">
+          {countLabel(skippedStatementCount, "row")} using Original Statement text {skippedStatementCount === 1 ? "is" : "are"} excluded from Decision API checks and require manual review.
+        </p>
+      </div>;
+    }
+    return null;
+  }
   const unique = new Map(questions.map((q) => [key(q), q]));
   const ask = Array.from(unique.values()).filter((q) => !answer(q));
   const reviewed = unique.size - ask.length;
@@ -92,29 +145,41 @@ export function DecisionAssist({ advisor, questions, accounts = false, disabled 
     const result = answer(q);
     return result && result.label !== "unsure" && result.confidence >= provider.minimum;
   }).length;
+  const samples = ask.slice(0, 3).map(sampleQuestionPreview);
+  const closeDisclosure = () => {
+    setConfirm(false);
+    triggerRef.current?.focus();
+  };
   return <div className="decision-assist">
     <div className="migration-inline">
       {running ? <>
         <span role="status">{running.completed} of {running.total} questions checked</span>
         <button className="btn btn-sm" onClick={advisor.stop}>Stop</button>
-      </> : <button className="btn btn-sm" aria-expanded={confirm} disabled={disabled} onClick={() => setConfirm(!confirm)}>
+      </> : <button ref={triggerRef} type="button" className="btn btn-sm" aria-expanded={confirm}
+        aria-controls={confirm ? disclosureId : undefined} disabled={disabled} onClick={() => setConfirm(!confirm)}>
         <Icon name="sparkles" size={14} /> {reviewed && !ask.length ? "Decision API results" : "Ask Decision API"}
       </button>}
     </div>
-    {confirm && !running && <div className="migration-note decision-disclosure">
-      <strong>{provider.demo ? "Local demo suggestions" : "Review with " + provider.providers.join(" and ")}</strong>
+    {confirm && !running && <div id={disclosureId} className="migration-note decision-disclosure"
+      onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeDisclosure(); } }}>
+      <strong>{providerTitle(provider)}</strong>
       {reviewed > 0 && <p>{countLabel(suggested, "suggestion")} · {reviewed - suggested} unsure across {countLabel(reviewed, "unique question")}.</p>}
       <p>{accounts
         ? "Use account labels, institution, type, subtype, balance sign and activity clues to suggest types and flag possible closures. You choose any closing date."
         : "Compare merchant names and days apart for eligible pairs with equal signed amounts. The current filters limit which pairs are checked."}</p>
+      {skippedStatementCount > 0 && <p>{countLabel(skippedStatementCount, "row")} using Original Statement text {skippedStatementCount === 1 ? "is" : "are"} excluded from this batch and kept for manual review.</p>}
+      {samples.length > 0 && <p>Sample preview (digits redacted): {samples.join(" · ")}{ask.length > samples.length ? " · +" + (ask.length - samples.length) + " more" : ""}</p>}
       <p>Numeric identifiers are stripped. No amounts, dates, notes or files are sent to the provider. {provider.demo ? "The demo stays on this device." : "The provider may charge for requests."} Suggestions never change your ledger.</p>
       <div className="migration-inline">
-        {!!ask.length && <button className="btn btn-sm" disabled={disabled} onClick={() => { setConfirm(false); void advisor.run(ask); }}>
+        {!!ask.length && <button type="button" className="btn btn-sm" disabled={disabled} onClick={() => { setConfirm(false); void advisor.run(ask); }}>
           Check {countLabel(ask.length, "question")}
         </button>}
-        <button className="migration-link" onClick={() => setConfirm(false)}>{ask.length ? "Cancel" : "Close"}</button>
+        <button type="button" className="migration-link" onClick={closeDisclosure}>{ask.length ? "Cancel" : "Close"}</button>
       </div>
     </div>}
-    {error && <p role="alert" className="migration-warning">{error}</p>}
+    {error && <div role="alert" className="migration-inline">
+      <p className="migration-warning">{error}</p>
+      {conflict && onRefresh && <button type="button" className="btn btn-sm" onClick={onRefresh}>Refresh provider details</button>}
+    </div>}
   </div>;
 }
