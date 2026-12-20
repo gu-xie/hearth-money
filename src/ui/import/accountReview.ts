@@ -14,6 +14,24 @@ import type {
 
 export type { AutoFillAccountEntry, AutoFillBadge, AutoFillFieldOwnership, ClearedField };
 
+export function dict<T>(source?: Record<string, T> | null): Record<string, T> {
+  const out = Object.create(null) as Record<string, T>;
+  if (source) {
+    for (const [k, v] of Object.entries(source)) {
+      Object.defineProperty(out, k, { value: v, writable: true, enumerable: true, configurable: true });
+    }
+  }
+  return out;
+}
+
+export function setOwn<T>(target: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
+}
+
+export function getOwn<T>(source: Record<string, T> | undefined | null, key: string): T | undefined {
+  return source && Object.hasOwn(source, key) ? source[key] : undefined;
+}
+
 export const accountTypes: Record<AccountType, string> = {
   checking: "Checking", savings: "Savings", credit: "Credit card", cash: "Cash",
   investment: "Investment", loan: "Loan", mortgage: "Mortgage", other: "Other",
@@ -110,7 +128,10 @@ export function proposedInput(input: MonarchInput, plan: MonarchPreview): Monarc
       else if (first && a !== first) additions.set(a.name, { target: "source:" + first.name });
     }
   }
-  return additions.size ? { ...input, mappings: { ...input.mappings, ...Object.fromEntries(additions) } } : input;
+  if (!additions.size) return input;
+  const mappings = dict(input.mappings);
+  for (const [k, v] of additions) setOwn(mappings, k, v);
+  return { ...input, mappings };
 }
 
 // Row and category decisions do not change an account's destination. A change

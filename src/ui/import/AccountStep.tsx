@@ -5,7 +5,7 @@ import type { AccountMapping, MonarchAccount, MonarchPreview } from "../../contr
 import { Icon } from "../shared/Icon";
 import { MoneyCell } from "../shared/MoneyCell";
 import { accountLabel, countLabel, Diagnostics, evidence } from "./shared";
-import { accountTypes, autoFillBadgeText, typeChoice, typeLabel, type AutoFillAccountEntry, type AutoFillBadge, type AutoFillFieldOwnership, type ClearedField } from "./accountReview";
+import { accountTypes, autoFillBadgeText, dict, getOwn, setOwn, typeChoice, typeLabel, type AutoFillBadge, type AutoFillFieldOwnership, type ClearedField } from "./accountReview";
 import { BulkAccounts } from "./BulkAccounts";
 import type { Wizard } from "./useMonarch";
 import { reviewKey } from "./accountReview";
@@ -88,7 +88,7 @@ function isDefaultNewMapping(m: AccountMapping): boolean {
 }
 
 function ownClearedFields(record: Record<string, ClearedField[]>, name: string): ClearedField[] {
-  return Object.hasOwn(record, name) ? record[name] : [];
+  return getOwn(record, name) ?? [];
 }
 
 function typeHint(account: MonarchAccount, advisor: Advisor) {
@@ -139,8 +139,8 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
 
     w.edit((liveInput, latest) => {
       const liveAccounts = latest.preview?.accounts ?? rows;
-      const updatedMappings: Record<string, AccountMapping> = { ...liveInput.mappings };
-      const nextAutoFill: Record<string, AutoFillAccountEntry> = { ...latest.autoFilled };
+      const updatedMappings = dict(liveInput.mappings);
+      const nextAutoFill = dict(latest.autoFilled);
       const latestCleared = latest.clearedFields;
       let anyChanged = false;
 
@@ -148,7 +148,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
         if (baseline) {
           const base = baseline.get(a.name);
           if (!base) continue;
-          const liveMapping = Object.hasOwn(liveInput.mappings, a.name) ? liveInput.mappings[a.name] : undefined;
+          const liveMapping = getOwn(liveInput.mappings, a.name);
           if (serializeMapping(liveMapping) !== base.mappingKey) continue;
           if (serializeAccount(a) !== base.accountKey) continue;
           if (latest.reviewed.get(a.name) !== base.reviewedEntry) continue;
@@ -156,7 +156,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
         }
         if (a.target !== "new" || isAccountReviewed(a, latest.reviewed)) continue;
         const hadMapping = Object.hasOwn(liveInput.mappings, a.name);
-        const existing = hadMapping ? liveInput.mappings[a.name] : undefined;
+        const existing = hadMapping ? getOwn(liveInput.mappings, a.name) : undefined;
         const questions = questionsFor(a);
         const acctQ = questions.find((q) => q.kind === "account");
         const acctAnswer = acctQ ? collected.get(questionKey(acctQ)) : undefined;
@@ -167,7 +167,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           ? acctAnswer
           : null;
         const next: AccountMapping = { ...(existing ?? {}), target: "new" };
-        const priorEntry = Object.hasOwn(nextAutoFill, a.name) ? nextAutoFill[a.name] : undefined;
+        const priorEntry = getOwn(nextAutoFill, a.name);
         const fields: AutoFillFieldOwnership = { ...(priorEntry?.fields ?? {}) };
         const badge: AutoFillBadge = { confidence: priorEntry?.badge.confidence ?? 0, ...(priorEntry?.badge ?? {}) };
         let changed = false;
@@ -237,12 +237,12 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
         }
 
         if (changed) {
-          nextAutoFill[a.name] = {
+          setOwn(nextAutoFill, a.name, {
             badge: rebuildBadge(badge, fields),
             fields,
             created_mapping: priorEntry ? priorEntry.created_mapping : !hadMapping,
-          };
-          updatedMappings[a.name] = next;
+          });
+          setOwn(updatedMappings, a.name, next);
           anyChanged = true;
         }
       }
@@ -256,12 +256,12 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
   const undoAutoFill = () => {
     const snapshot = Object.entries(w.getLatestState().autoFilled);
     if (!snapshot.length) return;
-    w.setAutoFilled({});
+    w.setAutoFilled(dict());
     w.edit((liveInput) => {
-      const restored: Record<string, AccountMapping> = { ...liveInput.mappings };
+      const restored = dict(liveInput.mappings);
       let changed = false;
       for (const [name, entry] of snapshot) {
-        const current = Object.hasOwn(restored, name) ? restored[name] : undefined;
+        const current = getOwn(restored, name);
         if (!current) continue;
         const next: AccountMapping = { ...current };
         if (entry.fields.type) {
@@ -285,7 +285,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
         if (entry.created_mapping === true && isDefaultNewMapping(next)) {
           delete restored[name];
         } else {
-          restored[name] = next;
+          setOwn(restored, name, next);
         }
       }
       return changed ? { mappings: restored } : null;
@@ -319,11 +319,11 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
   });
   const applyTypes = () => {
     w.edit((liveInput) => {
-      const mappings = new Map(Object.entries(liveInput.mappings));
+      const mappings = dict(liveInput.mappings);
       for (const { account, hint } of hints) {
-        mappings.set(account.name, { ...mappings.get(account.name), target: "new", ...typeChoice(hint.label) });
+        setOwn(mappings, account.name, { ...getOwn(mappings, account.name), target: "new", ...typeChoice(hint.label) });
       }
-      return { mappings: Object.fromEntries(mappings) };
+      return { mappings };
     });
   };
   const editAccount = (name: string, changes: Partial<AccountMapping>) => {
@@ -331,15 +331,15 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
       const liveRows = latest.preview?.accounts ?? rows;
       const a = liveRows.find((item) => item.name === name);
       if (!a) return null;
-      const local = Object.hasOwn(liveInput.mappings, name) ? liveInput.mappings[name] : undefined;
+      const local = getOwn(liveInput.mappings, name);
       const target = (!w.stale && !w.checking ? a.target : local?.target ?? a.target) ?? "";
       const updated: AccountMapping = changes.target !== undefined
         ? { target: changes.target }
         : { ...local, target, ...changes };
 
-      const priorEntry = Object.hasOwn(latest.autoFilled, name) ? latest.autoFilled[name] : undefined;
+      const priorEntry = getOwn(latest.autoFilled, name);
       if (priorEntry) {
-        const nextAutoFill: Record<string, AutoFillAccountEntry> = { ...latest.autoFilled };
+        const nextAutoFill = dict(latest.autoFilled);
         if (changes.target !== undefined) {
           delete nextAutoFill[name];
         } else {
@@ -360,11 +360,11 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           if (changes.invert_balances !== undefined) delete fields.invert_balances;
           if (changes.closed_on !== undefined) delete fields.closed_on;
           if (hasOwnedFields(fields)) {
-            nextAutoFill[name] = {
+            setOwn(nextAutoFill, name, {
               badge: rebuildBadge(priorEntry.badge, fields),
               fields,
               created_mapping: priorEntry.created_mapping,
-            };
+            });
           } else {
             delete nextAutoFill[name];
           }
@@ -373,19 +373,21 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
       }
 
       if (changes.target !== undefined && Object.hasOwn(latest.clearedFields, name)) {
-        const nextCleared: Record<string, ClearedField[]> = { ...latest.clearedFields };
+        const nextCleared = dict(latest.clearedFields);
         delete nextCleared[name];
         w.setClearedFields(nextCleared);
       } else if (changes.closed_on !== undefined) {
         const existingCleared = ownClearedFields(latest.clearedFields, name);
         if (changes.closed_on === null) {
           if (!existingCleared.includes("closed_on")) {
-            w.setClearedFields({ ...latest.clearedFields, [name]: [...existingCleared, "closed_on"] });
+            const nextCleared = dict(latest.clearedFields);
+            setOwn(nextCleared, name, [...existingCleared, "closed_on"]);
+            w.setClearedFields(nextCleared);
           }
         } else if (existingCleared.includes("closed_on")) {
           const remaining = existingCleared.filter((f) => f !== "closed_on");
-          const nextCleared: Record<string, ClearedField[]> = { ...latest.clearedFields };
-          if (remaining.length) nextCleared[name] = remaining;
+          const nextCleared = dict(latest.clearedFields);
+          if (remaining.length) setOwn(nextCleared, name, remaining);
           else delete nextCleared[name];
           w.setClearedFields(nextCleared);
         }
@@ -397,7 +399,9 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           if (row.account_name === name) delete resolutions[row.row_index];
         }
       }
-      return { mappings: { ...liveInput.mappings, [name]: updated }, resolutions };
+      const nextMappings = dict(liveInput.mappings);
+      setOwn(nextMappings, name, updated);
+      return { mappings: nextMappings, resolutions };
     });
   };
   const { currentAccount: current, setCurrentAccount: setCurrent } = w;

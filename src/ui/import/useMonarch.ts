@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError } from "../../contracts/api";
-import type { MonarchAccount, MonarchFile, MonarchInput, MonarchOptions, MonarchPreview, MonarchReceipt } from "../../contracts/monarch";
+import type { AccountMapping, MonarchAccount, MonarchFile, MonarchInput, MonarchOptions, MonarchPreview, MonarchReceipt } from "../../contracts/monarch";
 import type { AutoFillAccountEntry, ClearedField, ImportProgress, MonarchStep, ReviewQueue, SavedImport } from "../../contracts/monarch";
 import { useImportDraft } from "./useImportDraft";
-import { proposedInput, reviewKey } from "./accountReview";
+import { dict, proposedInput, reviewKey, setOwn } from "./accountReview";
 import type { Connection, SyncSettings } from "../../contracts/types";
 import { SAMPLE_MONARCH_CSV } from "../../demo/demoApi";
 import { useApp } from "../../state/AppContext";
@@ -371,8 +371,8 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     // mappings, and require a fresh review for each missing destination.
     const restored = {
       ...original,
-      mappings: { ...original.mappings },
-      category_mappings: { ...original.category_mappings },
+      mappings: dict(original.mappings),
+      category_mappings: dict(original.category_mappings),
       resolutions: { ...original.resolutions },
     };
     const confirmations = new Map(Object.entries(cursor.reviewed ?? {}));
@@ -413,22 +413,24 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
       // A correction pass is a fresh preview against the live ledger. Do not
       // repeat blanket consent or link the old batch to a different account.
       setReopenedCopy(true);
-      const mappings = Object.fromEntries(Object.entries(restored.mappings).map(([name, m]) =>
-        [name, { ...m, replace_imported_balances: false }]));
+      const mappings = dict<AccountMapping>();
+      for (const [name, m] of Object.entries(restored.mappings)) {
+        setOwn(mappings, name, { ...m, replace_imported_balances: false });
+      }
       setNotice(changed + "Editing a copy of this import. Include skipped rows or revise categories and balances. To reverse saved matches, purge the original import first.");
       check({ ...restored, mappings, resolutions: {}, recategorize_matches: false, mark_categorized_reviewed: false }, "accounts");
       return;
     }
     pendingOrphanAccounts.current = orphanedAccounts.size ? orphanedAccounts : null;
-    const restoredAutoFilled: Record<string, AutoFillAccountEntry> = {};
+    const restoredAutoFilled = dict<AutoFillAccountEntry>();
     for (const [name, entry] of Object.entries(cursor.auto_filled ?? {})) {
       if (orphanedAccounts.has(name) || !entry) continue;
-      restoredAutoFilled[name] = entry;
+      setOwn(restoredAutoFilled, name, entry);
     }
-    const restoredClearedFields: Record<string, ClearedField[]> = {};
+    const restoredClearedFields = dict<ClearedField[]>();
     for (const [name, fields] of Object.entries(cursor.cleared_fields ?? {})) {
       if (orphanedAccounts.has(name) || !fields?.length) continue;
-      restoredClearedFields[name] = [...fields];
+      setOwn(restoredClearedFields, name, [...fields]);
     }
     const restoredProgress: ImportProgress = {
       ...cursor,

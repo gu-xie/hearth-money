@@ -3273,3 +3273,90 @@ async fn astra_r3_shared_source_conflict_emits_single_issue_per_member() {
         );
     }
 }
+
+#[tokio::test]
+async fn astra_r4_combined_status_disagreement_suppresses_closure_and_blocks_bulk() {
+    let (_state, app) = fixture();
+    let input = json!({
+        "files": [csv(
+            "Date,Account,Account ID,Account Status,Closed Date,Balance\n\
+             2024-06-01,Old Checking,mon-comb-status,closed,2024-06-01,500\n\
+             2024-09-01,Active Checking,mon-comb-status,open,,500"
+        )],
+        "mappings": {
+            "Old Checking": {"target": "new"},
+            "Active Checking": {"target": "source:Old Checking"}
+        }
+    });
+    let plan = preview(&app, &input).await;
+    for name in ["Old Checking", "Active Checking"] {
+        let acct = plan["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap();
+        assert!(
+            acct["metadata"].get("suggested_closed_on").is_none(),
+            "combined open+closed destination must not suggest a closing date for {name}: {acct}"
+        );
+        assert_eq!(acct["bulk_ready"], false, "{acct}");
+    }
+    let primary = plan["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "Old Checking")
+        .unwrap();
+    assert_eq!(primary["current_after"], 50000, "{primary}");
+}
+
+#[tokio::test]
+async fn astra_r4_combined_debt_alias_inherits_inversion_and_blocks_explicit_mixed_signs() {
+    let (_state, app) = fixture();
+    // Case 1: Primary positive-balance loan inverted, untouched alias inherits inversion consistently.
+    let consistent = json!({
+        "files": [csv(
+            "Date,Account,Account ID,Balance\n\
+             2024-01-31,Old Auto Loan,mon-loan-comb,20000\n\
+             2024-06-30,New Auto Loan,mon-loan-comb,18000"
+        )],
+        "mappings": {
+            "Old Auto Loan": {"target": "new", "account_type": "loan", "invert_balances": true},
+            "New Auto Loan": {"target": "source:Old Auto Loan"}
+        }
+    });
+    let plan_ok = preview(&app, &consistent).await;
+    let alias_ok = plan_ok["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "New Auto Loan")
+        .unwrap();
+    assert_eq!(alias_ok["invert_balances"], true, "{alias_ok}");
+    assert_eq!(alias_ok["current_after"], -1_800_000, "{alias_ok}");
+    assert_eq!(alias_ok["bulk_ready"], true, "{alias_ok}");
+
+    // Case 2: Explicit mixed inversion on combined debt aliases forces individual review.
+    let mixed = json!({
+        "files": [csv(
+            "Date,Account,Account ID,Balance\n\
+             2024-01-31,Old Auto Loan,mon-loan-comb,20000\n\
+             2024-06-30,New Auto Loan,mon-loan-comb,18000"
+        )],
+        "mappings": {
+            "Old Auto Loan": {"target": "new", "account_type": "loan", "invert_balances": true},
+            "New Auto Loan": {"target": "source:Old Auto Loan", "invert_balances": false}
+        }
+    });
+    let plan_mixed = preview(&app, &mixed).await;
+    for name in ["Old Auto Loan", "New Auto Loan"] {
+        let acct = plan_mixed["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap();
+        assert_eq!(acct["bulk_ready"], false, "mixed sign must block bulk for {name}: {acct}");
+    }
+}

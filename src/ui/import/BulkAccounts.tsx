@@ -169,6 +169,17 @@ export function BulkAccounts({
                   )}
                 </div>
                 {!status.ready && status.reason && <p className="bulk-account-reason">{status.reason}</p>}
+                {a.balances > 0 && !a.skip_balances && target !== "skip" && (
+                  <label className="bulk-account-sign-toggle">
+                    <input
+                      type="checkbox"
+                      aria-label={"Reverse balances for " + a.name + " (bulk)"}
+                      checked={Boolean(inverted)}
+                      onChange={(e) => onEditAccount(a.name, { invert_balances: e.target.checked })}
+                    />
+                    <span>Reverse balance signs</span>
+                  </label>
+                )}
                 {target === "new" && a.balances > 0 && !a.skip_balances && (closedOn || a.metadata?.closed_on || a.metadata?.closed_label) && (
                   <div className="bulk-account-closing">
                     <label>

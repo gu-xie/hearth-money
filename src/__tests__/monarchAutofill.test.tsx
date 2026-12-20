@@ -2272,4 +2272,89 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     await waitFor(() => expect(reviewSpy).toHaveBeenCalled());
     await waitFor(() => expect(live.getInput().mappings["constructor"]?.closed_on).toBe("2024-06-01"));
   });
+
+  it("Astra R4: BulkAccounts supports inline balance-sign editing and preserves __proto__ account mappings", async () => {
+    const protoName = "__proto__";
+    const plan: MonarchPreview = {
+      revision: "rev-r4",
+      created_categories: [],
+      created_tags: [],
+      files: [{ name: "export.csv", kind: "balances", count: 2, needs_account: false }],
+      accounts: [
+        makeAccount({
+          name: "Car Loan",
+          target: "new",
+          account_type: "loan",
+          balances: 5,
+          latest_balance: 1500000,
+          invert_balances: false,
+        }),
+        makeAccount({
+          name: protoName,
+          target: "new",
+          account_type: "other",
+          balances: 3,
+          latest_balance: 50000,
+        }),
+      ],
+      categories: {},
+      rows: [],
+      balance_conflicts: [],
+      warnings: [],
+      blockers: [],
+      summary: emptySummary,
+    };
+
+    const reviewSpy = vi.spyOn(api, "reviewMonarch").mockImplementation(async (_consent, qs) =>
+      qs.map(() => ({ label: "loan", confidence: 0.94 })),
+    );
+
+    const live = makeLiveEdit(baseInput(), plan);
+    render(
+      <AppProvider>
+        <LiveAccountStep
+          live={live}
+          plan={plan}
+          wizardOverrides={{
+            autosaveActive: true,
+            options: {
+              accounts: [],
+              categories: [],
+              manual_ids: [],
+              saved_imports: true,
+              decision_review: {
+                revision: "rev-r4-dec",
+                providers: ["Local"],
+                mode: "single",
+                minimum: 0.7,
+                demo: false,
+                structural_clues: true,
+              },
+            },
+          }}
+        />
+      </AppProvider>,
+    );
+
+    // Inline balance-sign toggle in BulkAccounts edits invert_balances through onEditAccount.
+    fireEvent.click(screen.getByRole("button", { name: /Review in bulk/i }));
+    const signBox = screen.getByLabelText("Reverse balances for Car Loan (bulk)") as HTMLInputElement;
+    expect(signBox.checked).toBe(false);
+    fireEvent.click(signBox);
+    expect(live.getInput().mappings["Car Loan"]?.invert_balances).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+
+    // Account literally named "__proto__" retains own-property mapping & auto-fill ownership in JSON serialization.
+    fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
+    await waitFor(() => expect(reviewSpy).toHaveBeenCalled());
+    await waitFor(() => expect(Object.hasOwn(live.getInput().mappings, protoName)).toBe(true));
+    expect(JSON.stringify(live.getInput().mappings)).toContain('"__proto__":');
+    expect(Object.hasOwn(live.getAutoFilled(), protoName)).toBe(true);
+    expect(JSON.stringify(live.getAutoFilled())).toContain('"__proto__":');
+
+    // Undo cleanly removes the auto-created "__proto__" mapping.
+    fireEvent.click(screen.getByRole("button", { name: "Undo auto-fill" }));
+    expect(Object.hasOwn(live.getInput().mappings, protoName)).toBe(false);
+  });
 });
