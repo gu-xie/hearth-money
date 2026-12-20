@@ -981,7 +981,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
          h.created_at AS h_created_at, h.updated_at AS h_updated_at, h.deleted_at AS h_deleted_at
        FROM vaults v
        JOIN households h ON h.id = v.household_id AND h.deleted_at IS NULL
-       WHERE v.token_hash = $1 AND v.revoked_at IS NULL AND v.token_hash NOT LIKE 'pending:%'`,
+       WHERE v.token_hash = $1 AND v.revoked_at IS NULL AND v.token_hash NOT LIKE 'pending:%'
+         AND CLOCK_TIMESTAMP() IS NOT NULL`,
       [tokenHash],
     );
     const r = res.rows[0];
@@ -1028,8 +1029,12 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async listHouseholdVaults(householdId: string): Promise<VaultRecord[]> {
+    // CLOCK_TIMESTAMP() is volatile in PostgreSQL, ensuring Cloudflare Hyperdrive
+    // never serves a stale cached vault list right after pairing or revoking.
     const res = await this.db.query(
-      `SELECT * FROM vaults WHERE household_id = $1 ORDER BY created_at DESC`,
+      `SELECT * FROM vaults
+       WHERE household_id = $1 AND CLOCK_TIMESTAMP() IS NOT NULL
+       ORDER BY created_at DESC`,
       [householdId],
     );
     return res.rows.map(mapVault);
@@ -1039,6 +1044,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     const res = await this.db.query(
       `SELECT * FROM vaults
        WHERE household_id = $1 AND is_primary = TRUE AND revoked_at IS NULL
+         AND CLOCK_TIMESTAMP() IS NOT NULL
        LIMIT 1`,
       [householdId],
     );

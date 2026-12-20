@@ -2423,3 +2423,763 @@ async fn astra_r3_hidden_private_links_detached_privacy_merge_conflicts_provenan
 
     server_handle.abort();
 }
+
+/// Regression suite covering Astra Round-5 findings:
+/// - H24: Direct DELETE /accounts on an ordinary private account (with or without secondary links)
+///        preserves private visibility when syncing the original feed first.
+/// - H25: Hiding a private account BEFORE connecting a second feed links/suppresses it and never
+///        exposes a Shared copy.
+/// - H26: Cross-owner promotion followed by the owner switching the account to private detaches
+///        the foreign primary connection so the other member's sync cannot write to or view it.
+/// - H27: Managed Plaid POST /connections rejects missing expected_vault_generation (400).
+/// - H28: Merge planner blocks ambiguous/weak fuzzy matches (Amazon vs Amazon Pharmacy, repeated
+///        same-day purchases, differing currencies, differing unreviewed merchant names).
+/// - H29: Queued categorization (> AI_CONCURRENCY) is cancelled across reset-vault without
+///        dispatching remaining groups, persisting post-reset updates, or emitting stale SSE.
+/// - M23: Merge planner detects & blocks external_id collisions and asset_links collisions (409).
+/// - M24: Custom nicknames neither synthesize bank masks for dedup nor trigger brokerage type rewrites.
+/// - M25: vault_reset SSE event emits minimal `{ "reset": true }` without household counts.
+#[tokio::test]
+async fn test_astra_round5_privacy_dedup_merge_and_reset_hardening() {
+    use hearth_classify::{ClassifyError, DecisionProvider};
+    use hearth_core::types::{DecisionRequest, DecisionResponse, PrivacyScope};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let (state, app, cookie_admin, cookie_sam) = setup_household_with_two_users().await;
+
+    let feeds: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_fake_simplefin(Arc::clone(&feeds)).await;
+
+    let (alex_id, sam_id): (String, String) = {
+        let db = state.lock_db().unwrap();
+        let a: String = db
+            .conn()
+            .query_row("SELECT id FROM users WHERE email = 'alex@household.test'", [], |r| r.get(0))
+            .unwrap();
+        let s: String = db
+            .conn()
+            .query_row("SELECT id FROM users WHERE email = 'sam@household.test'", [], |r| r.get(0))
+            .unwrap();
+        (a, s)
+    };
+
+    // --- H24: Direct DELETE /accounts on an ordinary private account (no secondary link) ---
+    feeds.lock().unwrap().insert(
+        "h24_orig".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h24-solo",
+                "name": "Sam Private Vault 9911",
+                "currency": "USD",
+                "balance": "1234.56",
+                "balance-date": 1735689600,
+                "org": { "name": "Mercury Bank", "domain": "mercury.com" },
+                "transactions": [{
+                    "id": "tx-h24-1",
+                    "posted": 1735603200,
+                    "amount": "-42.00",
+                    "description": "PRIVATE CLINIC"
+                }]
+            }]
+        }),
+    );
+    let (_, _, h24_conn_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_sam),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Sam H24 Solo",
+            "credentials": { "access_url": format!("{base_url}/feed/h24_orig") },
+            "sync_now": true
+        })),
+    )
+    .await;
+    let h24_conn_id = h24_conn_res["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{h24_conn_id}/sync"),
+        Some(&cookie_sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, sam_accts) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_sam), None).await;
+    let h24_acct_id = sam_accts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["connection_id"] == h24_conn_id)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h24_acct_id}"),
+        Some(&cookie_sam),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Delete the private account directly and immediately sync its ORIGINAL connection first.
+    let (st, _, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/accounts/{h24_acct_id}"),
+        Some(&cookie_sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{h24_conn_id}/sync"),
+        Some(&cookie_sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, admin_accts_h24) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_admin), None).await;
+    assert!(
+        !admin_accts_h24.as_array().unwrap().iter().any(|a| a["connection_id"] == h24_conn_id),
+        "H24: direct delete + resync of original feed MUST NOT recreate private account as Shared: {admin_accts_h24}"
+    );
+    let (_, _, sam_accts_h24) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_sam), None).await;
+    let recreated_h24 = sam_accts_h24
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["connection_id"] == h24_conn_id)
+        .expect("Sam's rematerialized account should exist for Sam");
+    assert_eq!(recreated_h24["visibility"], "private");
+
+    // --- H25: Private account hidden BEFORE connecting a second feed ---
+    feeds.lock().unwrap().insert(
+        "h25_a".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h25-a",
+                "name": "Hidden Private Checking 7744",
+                "currency": "USD",
+                "balance": "500.00",
+                "balance-date": 1735689600,
+                "org": { "name": "SoFi Bank", "domain": "sofi.com" },
+                "transactions": []
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "h25_b".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h25-b",
+                "name": "Hidden Private Checking 7744",
+                "currency": "USD",
+                "balance": "500.00",
+                "balance-date": 1735689600,
+                "org": { "name": "SoFi Bank", "domain": "sofi.com" },
+                "transactions": [{
+                    "id": "tx-h25-secret",
+                    "posted": 1735603200,
+                    "amount": "-99.00",
+                    "description": "SECRET THERAPIST"
+                }]
+            }]
+        }),
+    );
+    let (_, _, h25_c1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_sam),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Sam H25 Feed A",
+            "credentials": { "access_url": format!("{base_url}/feed/h25_a") },
+            "sync_now": true
+        })),
+    )
+    .await;
+    let h25_conn1 = h25_c1["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{h25_conn1}/sync"),
+        Some(&cookie_sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, sam_accts_h25) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_sam), None).await;
+    let h25_acct = sam_accts_h25
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["connection_id"] == h25_conn1)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Mark private AND hidden BEFORE connecting Feed B.
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h25_acct}"),
+        Some(&cookie_sam),
+        Some(json!({ "visibility": "private", "is_hidden": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, h25_c2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_sam),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Sam H25 Feed B",
+            "credentials": { "access_url": format!("{base_url}/feed/h25_b") }
+        })),
+    )
+    .await;
+    let h25_conn2 = h25_c2["id"].as_str().unwrap().to_string();
+    let (st, _, h25_sync2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{h25_conn2}/sync"),
+        Some(&cookie_sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h25_sync2["deduplicated_accounts"], 1, "H25: should link/suppress hidden private match: {h25_sync2}");
+    let (_, _, admin_accts_h25) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_admin), None).await;
+    assert!(
+        !admin_accts_h25.as_array().unwrap().iter().any(|a| a["name"].as_str().unwrap_or("").contains("7744")),
+        "H25: second feed must NEVER create a Shared copy of an already-hidden private account: {admin_accts_h25}"
+    );
+    let (_, _, admin_txs_h25) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_admin), None).await;
+    assert!(
+        !admin_txs_h25.to_string().contains("SECRET THERAPIST"),
+        "H25: transactions from second feed must not leak to household: {admin_txs_h25}"
+    );
+
+    // --- H26: Cross-owner promotion followed by owner marking account private detaches foreign feed ---
+    feeds.lock().unwrap().insert(
+        "h26_alex".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h26-alex",
+                "name": "Joint Checking 5522",
+                "currency": "USD",
+                "balance": "2000.00",
+                "balance-date": 1735689600,
+                "org": { "name": "Capital One", "domain": "capitalone.com" },
+                "transactions": []
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "h26_sam".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h26-sam",
+                "name": "Joint Checking 5522",
+                "currency": "USD",
+                "balance": "2000.00",
+                "balance-date": 1735689600,
+                "org": { "name": "Capital One", "domain": "capitalone.com" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (_, _, h26_c1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Alex H26",
+            "credentials": { "access_url": format!("{base_url}/feed/h26_alex") },
+            "sync_now": true
+        })),
+    )
+    .await;
+    let h26_alex_conn = h26_c1["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{h26_alex_conn}/sync"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, h26_c2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_sam),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Sam H26",
+            "credentials": { "access_url": format!("{base_url}/feed/h26_sam") }
+        })),
+    )
+    .await;
+    let h26_sam_conn = h26_c2["id"].as_str().unwrap().to_string();
+    let (st, _, h26_sync2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{h26_sam_conn}/sync"),
+        Some(&cookie_sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h26_sync2["deduplicated_accounts"], 1);
+    let (_, _, alex_accts_h26) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_admin), None).await;
+    let h26_acct_id = alex_accts_h26
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["connection_id"] == h26_alex_conn)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Alex disconnects without purge -> promotes Sam's feed onto Alex's shared account.
+    let (st, _, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/connections/{h26_alex_conn}"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Alex switches the account to private -> MUST detach Sam's foreign primary connection!
+    let (st, _, patched_h26) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h26_acct_id}"),
+        Some(&cookie_admin),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        patched_h26["connection_id"].is_null(),
+        "H26: making a promoted account private must detach foreign primary connection: {patched_h26}"
+    );
+    // Sam updates feed with a new balance/tx and syncs -> Alex's private account MUST NOT be mutated!
+    feeds.lock().unwrap().insert(
+        "h26_sam".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h26-sam",
+                "name": "Joint Checking 5522",
+                "currency": "USD",
+                "balance": "9999.00",
+                "balance-date": 1735776000,
+                "org": { "name": "Capital One", "domain": "capitalone.com" },
+                "transactions": [{
+                    "id": "tx-h26-sam-new",
+                    "posted": 1735776000,
+                    "amount": "-12.34",
+                    "description": "SAM INJECTED TX"
+                }]
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{h26_sam_conn}/sync"),
+        Some(&cookie_sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (alex_bal, alex_tx_cnt): (i64, i64) = {
+        let db = state.lock_db().unwrap();
+        let bal: i64 = db
+            .conn()
+            .query_row("SELECT current_balance_cents FROM accounts WHERE id = ?1", [&h26_acct_id], |r| r.get(0))
+            .unwrap();
+        let cnt: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM transactions WHERE account_id = ?1", [&h26_acct_id], |r| r.get(0))
+            .unwrap();
+        (bal, cnt)
+    };
+    assert_eq!(alex_bal, 200_000, "H26: Sam's sync must not alter Alex's private balance");
+    assert_eq!(alex_tx_cnt, 0, "H26: Sam's sync must not write transactions into Alex's private account");
+
+    // --- H27: Managed Plaid POST /connections requires expected_vault_generation ---
+    let (st, _, err_h27) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "plaid",
+            "display_name": "Unguarded Managed Plaid",
+            "credentials": { "access_token": "access-unguarded" },
+            "config": { "managed": true }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "H27: managed Plaid without expected_vault_generation must fail 400: {err_h27}");
+
+    // --- M24: Custom nicknames neither synthesize bank masks for dedup nor trigger brokerage type rewrites ---
+    feeds.lock().unwrap().insert(
+        "m24_1".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-m24-1",
+                "name": "Everyday Checking",
+                "currency": "USD",
+                "balance": "1000.00",
+                "balance-date": 1735689600,
+                "org": { "name": "Ally Bank", "domain": "ally.com" },
+                "transactions": []
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "m24_2".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-m24-2",
+                "name": "Everyday Checking 4321",
+                "currency": "USD",
+                "balance": "2500.00",
+                "balance-date": 1735689600,
+                "org": { "name": "Ally Bank", "domain": "ally.com" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (_, _, m24_c1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "M24 Feed 1",
+            "credentials": { "access_url": format!("{base_url}/feed/m24_1") },
+            "sync_now": true
+        })),
+    )
+    .await;
+    let m24_conn1 = m24_c1["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{m24_conn1}/sync"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, accts_m24) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_admin), None).await;
+    let m24_acct1 = accts_m24
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["connection_id"] == m24_conn1)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Rename checking account to include synthetic digits "4321" AND brokerage keyword "Investment Fund"
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{m24_acct1}"),
+        Some(&cookie_admin),
+        Some(json!({ "name": "Investment Fund 4321" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Connecting a second feed with real mask 4321 MUST NOT falsely deduplicate via custom nickname digits!
+    let (_, _, m24_c2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "M24 Feed 2",
+            "credentials": { "access_url": format!("{base_url}/feed/m24_2") }
+        })),
+    )
+    .await;
+    let m24_conn2 = m24_c2["id"].as_str().unwrap().to_string();
+    let (st, _, m24_sync2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{m24_conn2}/sync"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        m24_sync2["deduplicated_accounts"], 0,
+        "M24: custom nickname digits must not synthesize bank mask for dedup: {m24_sync2}"
+    );
+    // Running categorization self-heal MUST NOT rewrite checking -> investment based on custom nickname!
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/transactions/categorize",
+        Some(&cookie_admin),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let m24_type: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT account_type FROM accounts WHERE id = ?1", [&m24_acct1], |r| r.get(0))
+        .unwrap();
+    assert_eq!(m24_type, "checking", "M24: custom nickname must not trigger brokerage type rewrite");
+
+    // --- H28 + M23: Ambiguous fuzzy matches, differing currencies, unreviewed merchant edits,
+    //                external_id collision, and asset_links collision all block merge (409)! ---
+    {
+        let db = state.lock_db().unwrap();
+        db.conn()
+            .execute_batch(&format!(
+                "INSERT INTO connections (id, owner_user_id, connector_kind, display_name, status, config_json, created_at, updated_at)
+                 VALUES ('c-r5-1', '{alex_id}', 'simplefin', 'R5-1', 'healthy', '{{}}', '2025-02-01T00:00:00Z', '2025-02-01T00:00:00Z'),
+                        ('c-r5-2', '{alex_id}', 'simplefin', 'R5-2', 'healthy', '{{}}', '2025-02-02T00:00:00Z', '2025-02-02T00:00:00Z');
+                 INSERT INTO accounts (id, connection_id, owner_user_id, visibility, external_id, name, mask, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, provider_name, created_at, updated_at)
+                 VALUES ('a-r5-1', 'c-r5-1', '{alex_id}', 'shared', 'e-r5-1', 'R5 Card', '8181', 'Chase', 'credit', 'USD', -10000, 0, 0, 0, 'R5 Card', '2025-02-01T00:00:00Z', '2025-02-01T00:00:00Z'),
+                        ('a-r5-2', 'c-r5-2', '{alex_id}', 'shared', 'e-r5-2', 'R5 Card', '8181', 'Chase', 'credit', 'USD', -10000, 0, 0, 0, 'R5 Card', '2025-02-02T00:00:00Z', '2025-02-02T00:00:00Z');
+                 -- Pair 1: Amazon vs Amazon Pharmacy (same day, same amount, different merchants -> blocked)
+                 INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, is_pending, is_hidden, is_reviewed, created_at, updated_at)
+                 VALUES ('t-r5-p-amz', 'a-r5-1', 'ext-p-amz', 'fp-r5-p-amz', '2025-02-10', -2500, 'USD', 'AMAZON', 'Amazon', 0, 0, 0, '2025-02-10T00:00:00Z', '2025-02-10T00:00:00Z'),
+                        ('t-r5-d-phm', 'a-r5-2', 'ext-d-phm', 'fp-r5-d-phm', '2025-02-10', -2500, 'USD', 'AMAZON PHARMACY', 'Amazon Pharmacy', 0, 0, 0, '2025-02-10T00:00:00Z', '2025-02-10T00:00:00Z'),
+                 -- Pair 2: Repeated same-day purchases (ambiguous 2-to-1 match -> blocked)
+                        ('t-r5-p-cof1', 'a-r5-1', 'ext-p-c1', 'fp-r5-p-c1', '2025-02-11', -500, 'USD', 'COFFEE', 'Coffee Shop', 0, 0, 0, '2025-02-11T00:00:00Z', '2025-02-11T00:00:00Z'),
+                        ('t-r5-p-cof2', 'a-r5-1', 'ext-p-c2', 'fp-r5-p-c2', '2025-02-11', -500, 'USD', 'COFFEE', 'Coffee Shop', 0, 0, 0, '2025-02-11T00:00:00Z', '2025-02-11T00:00:00Z'),
+                        ('t-r5-d-cof1', 'a-r5-2', 'ext-d-c1', 'fp-r5-d-c1', '2025-02-11', -500, 'USD', 'COFFEE', 'Coffee Shop', 0, 0, 0, '2025-02-11T00:00:00Z', '2025-02-11T00:00:00Z'),
+                 -- Pair 3: Unmatched external_id collision against primary (M23a -> blocked)
+                        ('t-r5-p-ext', 'a-r5-1', 'shared-ext-99', 'fp-r5-p-ext', '2025-02-12', -1000, 'USD', 'ALPHA', 'Alpha', 0, 0, 0, '2025-02-12T00:00:00Z', '2025-02-12T00:00:00Z'),
+                        ('t-r5-d-ext', 'a-r5-2', 'shared-ext-99', 'fp-r5-d-ext', '2025-02-14', -9999, 'CAD', 'BETA', 'Beta', 0, 0, 0, '2025-02-14T00:00:00Z', '2025-02-14T00:00:00Z'),
+                 -- Pair 4: Unreviewed differing merchant on same fingerprint (H20/H28 -> blocked)
+                        ('t-r5-p-mer', 'a-r5-1', 'ext-p-mer', 'fp-r5-same-mer', '2025-02-15', -3100, 'USD', 'DINER', 'Diner', 0, 0, 0, '2025-02-15T00:00:00Z', '2025-02-15T00:00:00Z'),
+                        ('t-r5-d-mer', 'a-r5-2', 'ext-d-mer', 'fp-r5-same-mer', '2025-02-15', -3100, 'USD', 'DINER', 'Renamed Diner', 0, 0, 0, '2025-02-15T00:00:00Z', '2025-02-15T00:00:00Z');
+                 -- M23b: asset_links collision on loan_id for both accounts
+                 INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, created_at, updated_at)
+                 VALUES ('a-r5-asset-1', '{alex_id}', 'shared', 'House 1', 'Manual', 'other', 'USD', 50000000, 1, 0, 0, '2025-02-01T00:00:00Z', '2025-02-01T00:00:00Z'),
+                        ('a-r5-asset-2', '{alex_id}', 'shared', 'House 2', 'Manual', 'other', 'USD', 40000000, 1, 0, 0, '2025-02-02T00:00:00Z', '2025-02-02T00:00:00Z');
+                 INSERT INTO asset_links (account_id, loan_id)
+                 VALUES ('a-r5-asset-1', 'a-r5-1'),
+                        ('a-r5-asset-2', 'a-r5-2');"
+            ))
+            .unwrap();
+    }
+    let (_, _, r5_dupes) = send_json(&app, Method::GET, "/api/v1/accounts/duplicates", Some(&cookie_admin), None).await;
+    let r5_sug = r5_dupes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["primary_account_id"] == "a-r5-1" && d["duplicate_account_id"] == "a-r5-2")
+        .expect("R5 duplicate suggestion should exist");
+    let r5_blockers = r5_sug["blockers"].to_string();
+    assert!(r5_blockers.contains("Ambiguous"), "H28 ambiguous matches should block: {r5_sug}");
+    assert!(r5_blockers.contains("provider external ID"), "M23a external_id collision should block: {r5_sug}");
+    assert!(r5_blockers.contains("tracked assets"), "M23b asset_links collision should block: {r5_sug}");
+    assert!(r5_blockers.contains("Conflicting user edits"), "H20/H28 unreviewed merchant diff should block: {r5_sug}");
+    let r5_rev = r5_sug["merge_revision"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts/merge-duplicate",
+        Some(&cookie_admin),
+        Some(json!({
+            "primary_account_id": "a-r5-1",
+            "duplicate_account_id": "a-r5-2",
+            "merge_revision": r5_rev
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "blocked R5 merge must return 409");
+
+    // --- H29 + M25: Queued categorization (> AI_CONCURRENCY) cancelled by reset-vault + minimal SSE ---
+    struct BlockingDecisionProvider {
+        calls: Arc<AtomicUsize>,
+        first_entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+    impl DecisionProvider for BlockingDecisionProvider {
+        fn provider_id(&self) -> &str {
+            "blocking-test-provider"
+        }
+        fn privacy_scope(&self) -> PrivacyScope {
+            PrivacyScope::OnThisHost
+        }
+        fn decide<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _req: &'life1 DecisionRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<DecisionResponse, ClassifyError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let calls = Arc::clone(&self.calls);
+            let first_entered = Arc::clone(&self.first_entered);
+            let release = Arc::clone(&self.release);
+            Box::pin(async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    first_entered.notify_waiters();
+                }
+                release.notified().await;
+                Ok(DecisionResponse {
+                    label: "cat-groceries".to_string(),
+                    confidence: 0.99,
+                    scores: BTreeMap::from([("cat-groceries".to_string(), 0.99)]),
+                    latency_ms: 5,
+                    provider_id: "blocking-test-provider".to_string(),
+                    privacy_scope: PrivacyScope::OnThisHost,
+                    leaves_device: false,
+                    uncalibrated: false,
+                })
+            })
+        }
+        fn health_check<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ClassifyError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let ai_calls = Arc::new(AtomicUsize::new(0));
+    let first_entered = Arc::new(Notify::new());
+    let release_ai = Arc::new(Notify::new());
+    *state.decision_provider.write().unwrap() = Arc::new(BlockingDecisionProvider {
+        calls: Arc::clone(&ai_calls),
+        first_entered: Arc::clone(&first_entered),
+        release: Arc::clone(&release_ai),
+    });
+
+    // Seed 14 distinct uncategorized merchant groups (> AI_CONCURRENCY = 8)
+    {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, created_at, updated_at)
+             VALUES ('a-h29', ?1, 'shared', 'H29 Card', 'Chase', 'credit', 'USD', -50000, 1, 0, 0, '2025-03-01T00:00:00Z', '2025-03-01T00:00:00Z')",
+            [&sam_id],
+        )
+        .unwrap();
+        for i in 0..14 {
+            conn.execute(
+                "INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, is_pending, is_hidden, is_reviewed, created_at, updated_at)
+                 VALUES (?1, 'a-h29', ?2, '2025-03-05', -1500, 'USD', ?3, ?4, 0, 0, 0, '2025-03-05T00:00:00Z', '2025-03-05T00:00:00Z')",
+                rusqlite::params![
+                    format!("tx-h29-{i}"),
+                    format!("fp-h29-{i}"),
+                    format!("OBSCURE VENDOR {i} LLC"),
+                    format!("Obscure Vendor {i}"),
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    // Subscribe to SSE broadcast channel to verify M25 (minimal vault_reset) and H29 (no stale categorization_completed)
+    let mut sse_rx = state.events_tx.subscribe();
+
+    // Trigger background-deferred categorization via pipeline with max_inline_ai_groups = Some(0)
+    // so all 14 groups run in the spawned background task!
+    let bg_opts = hearth_server::categorize::CategorizeOptions {
+        account_ids: Some(vec!["a-h29".to_string()]),
+        user_id: None,
+        recategorize_suggested: true,
+        detect_transfers: false,
+        max_inline_ai_groups: Some(0),
+    };
+    let cat_summary = hearth_server::categorize::run_categorization_pipeline(&state, bg_opts)
+        .await
+        .unwrap();
+    assert_eq!(cat_summary.queued_background, 14);
+
+    // Wait until the first batch enters BlockingDecisionProvider::decide()
+    first_entered.notified().await;
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+    // Reset Vault while categorization is actively blocked in-flight!
+    let (st, _, reset_resp) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/privacy/reset-vault",
+        Some(&cookie_admin),
+        Some(json!({ "confirm_phrase": "RESET VAULT", "acknowledge_permanent": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(reset_resp["wiped_accounts"].as_i64().unwrap() > 0);
+    assert!(reset_resp["wiped_transactions"].as_i64().unwrap() >= 14);
+
+    // Release any parked futures (they should already be dropped by select! on vault_generation_tx)
+    release_ai.notify_waiters();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // H29: Total dispatched AI calls must NOT exceed AI_CONCURRENCY (8); queued groups 9..14 were never called!
+    let dispatched = ai_calls.load(Ordering::SeqCst);
+    assert!(
+        dispatched <= 8,
+        "H29: queued AI groups beyond AI_CONCURRENCY=8 must be cancelled on reset-vault, got {dispatched}"
+    );
+
+    // M25 + H29: Check emitted SSE events — vault_reset must have minimal payload (no counts)
+    // and NO categorization_completed event may fire for the pre-reset job!
+    let mut saw_vault_reset = false;
+    while let Ok(ev) = sse_rx.try_recv() {
+        if ev.event == "vault_reset" {
+            saw_vault_reset = true;
+            assert_eq!(
+                ev.data,
+                json!({ "reset": true }),
+                "M25: vault_reset SSE event must not leak household totals: {:?}",
+                ev.data
+            );
+        }
+        assert_ne!(
+            ev.event, "categorization_completed",
+            "H29: pre-reset background categorization must not emit categorization_completed after reset"
+        );
+    }
+    assert!(saw_vault_reset, "M25: expected minimal vault_reset SSE event");
+
+    server_handle.abort();
+}

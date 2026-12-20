@@ -202,9 +202,9 @@ async fn update_account(
     Path(id): Path<String>,
     Json(req): Json<UpdateAccountRequest>,
 ) -> ApiResult<Json<Account>> {
-    let db = state.lock_db()?;
-    let existing = db
-        .conn()
+    let mut db = state.lock_db()?;
+    let tx = db.conn_mut().transaction()?;
+    let existing = tx
         .query_row(
             "SELECT id, connection_id, owner_user_id, visibility, external_id, name, mask,
                     institution_name, account_type, account_subtype, currency,
@@ -278,7 +278,7 @@ async fn update_account(
     let now = Utc::now();
     let now_str = now.to_rfc3339();
 
-    db.conn().execute(
+    tx.execute(
         "UPDATE accounts
          SET name = ?1, visibility = ?2, is_hidden = ?3,
              current_balance_cents = ?4, available_balance_cents = ?5,
@@ -298,9 +298,40 @@ async fn update_account(
     )?;
 
     if visibility == AccountVisibility::Private && existing.visibility != AccountVisibility::Private {
+        // If this account's primary feed is owned by another household member (e.g. via
+        // cross-owner promotion or reattachment), detach the foreign feed and reset its
+        // cursor so another member's sync can never write into this private account.
+        if let Some(ref conn_id) = existing.connection_id {
+            let conn_owner: Option<String> = tx
+                .query_row(
+                    "SELECT owner_user_id FROM connections WHERE id = ?1",
+                    [conn_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if conn_owner.as_deref().is_some_and(|o| o != existing.owner_user_id) {
+                tx.execute(
+                    "UPDATE accounts SET connection_id = NULL, external_id = NULL, updated_at = ?1 WHERE id = ?2",
+                    rusqlite::params![&now_str, &id],
+                )?;
+                tx.execute(
+                    "UPDATE connections SET cursor_json = NULL, updated_at = ?1 WHERE id = ?2",
+                    rusqlite::params![&now_str, conn_id],
+                )?;
+            } else if let Some(ref ext_id) = existing.external_id {
+                // If this same-owner account was previously materialized from a `separate` link,
+                // mark that detached link private so admins cannot inspect its source metadata later.
+                tx.execute(
+                    "UPDATE connection_account_links
+                     SET match_reason = 'user_separated_private', updated_at = ?1
+                     WHERE connection_id = ?2 AND external_id = ?3 AND action = 'separate'",
+                    rusqlite::params![&now_str, conn_id, ext_id],
+                )?;
+            }
+        }
         // Reset sync cursors on cross-user connections whose dedup links are being invalidated,
         // then delete those links so the other member can backfill cleanly if appropriate.
-        db.conn().execute(
+        tx.execute(
             "UPDATE connections SET cursor_json = NULL, updated_at = ?1
              WHERE id IN (
                  SELECT connection_id FROM connection_account_links
@@ -308,27 +339,17 @@ async fn update_account(
              ) AND owner_user_id != ?3",
             rusqlite::params![&now_str, &id, &existing.owner_user_id],
         )?;
-        db.conn().execute(
+        tx.execute(
             "DELETE FROM connection_account_links
              WHERE account_id = ?1
                AND connection_id IN (SELECT id FROM connections WHERE owner_user_id != ?2)",
             rusqlite::params![&id, &existing.owner_user_id],
         )?;
-        // If this account was previously materialized from a `separate` link, mark that
-        // detached link private so admins cannot inspect its source metadata later.
-        if let (Some(ref conn_id), Some(ref ext_id)) = (&existing.connection_id, &existing.external_id) {
-            db.conn().execute(
-                "UPDATE connection_account_links
-                 SET match_reason = 'user_separated_private', updated_at = ?1
-                 WHERE connection_id = ?2 AND external_id = ?3 AND action = 'separate'",
-                rusqlite::params![&now_str, conn_id, ext_id],
-            )?;
-        }
     }
 
     if balance_changed {
         let today = now.format("%Y-%m-%d").to_string();
-        db.conn().execute(
+        tx.execute(
             "INSERT INTO account_balances (id, account_id, as_of_date, balance_cents, source)
              VALUES (?1, ?2, ?3, ?4, 'manual')
              ON CONFLICT(account_id, as_of_date) DO UPDATE SET balance_cents = excluded.balance_cents, source = 'manual'",
@@ -341,7 +362,7 @@ async fn update_account(
         )?;
     }
 
-    let updated = db.conn().query_row(
+    let updated = tx.query_row(
         "SELECT id, connection_id, owner_user_id, visibility, external_id, name, mask,
                 institution_name, account_type, account_subtype, currency,
                 current_balance_cents, available_balance_cents, is_manual, is_hidden,
@@ -350,6 +371,7 @@ async fn update_account(
         [&id],
         row_to_account,
     )?;
+    tx.commit()?;
 
     Ok(Json(updated))
 }
@@ -361,18 +383,39 @@ async fn delete_account(
 ) -> ApiResult<Json<serde_json::Value>> {
     let mut db = state.lock_db()?;
     let tx = db.conn_mut().transaction()?;
-    let target: Option<(String, String)> = tx
+    struct DeleteAcctMeta {
+        owner_id: String,
+        visibility: String,
+        connection_id: Option<String>,
+        external_id: Option<String>,
+        name: String,
+        institution_name: String,
+        mask: Option<String>,
+    }
+    let target: Option<DeleteAcctMeta> = tx
         .query_row(
-            "SELECT owner_user_id, visibility FROM accounts
+            "SELECT owner_user_id, visibility, connection_id, external_id,
+                    COALESCE(provider_name, name), institution_name, mask
+             FROM accounts
              WHERE id = ?1 AND (visibility = 'shared' OR owner_user_id = ?2)",
             rusqlite::params![&id, &user.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| {
+                Ok(DeleteAcctMeta {
+                    owner_id: r.get(0)?,
+                    visibility: r.get(1)?,
+                    connection_id: r.get(2)?,
+                    external_id: r.get(3)?,
+                    name: r.get(4)?,
+                    institution_name: r.get(5)?,
+                    mask: r.get(6)?,
+                })
+            },
         )
         .optional()?;
-    let Some((owner_id, visibility)) = target else {
+    let Some(meta) = target else {
         return Err(ApiError::not_found(format!("account '{id}' not found")));
     };
-    if owner_id != user.id && user.role != UserRole::Admin {
+    if meta.owner_id != user.id && user.role != UserRole::Admin {
         return Err(ApiError::forbidden(
             "only the account owner or an admin can delete an account",
         ));
@@ -391,18 +434,40 @@ async fn delete_account(
          )",
         rusqlite::params![&now, &id],
     )?;
-    // If the deleted account was private, convert same-owner surviving secondary links into
-    // detached `user_separated_private` entries BEFORE ON DELETE CASCADE so a subsequent
-    // sync of the surviving feed never resurrects the private account as Shared.
-    if visibility == "private" {
+    // If the deleted account was private, preserve detached `user_separated_private`
+    // decisions for BOTH surviving same-owner secondary links AND the account's own
+    // primary `(connection_id, external_id)` so syncing either feed later never
+    // resurrects the deleted private account as Shared.
+    if meta.visibility == "private" {
         tx.execute(
             "UPDATE connection_account_links
              SET action = 'separate', account_id = NULL,
                  match_reason = 'user_separated_private', updated_at = ?1
              WHERE account_id = ?2 AND action = 'linked'
                AND connection_id IN (SELECT id FROM connections WHERE owner_user_id = ?3)",
-            rusqlite::params![&now, &id, &owner_id],
+            rusqlite::params![&now, &id, &meta.owner_id],
         )?;
+        if let (Some(ref conn_id), Some(ref ext_id)) = (&meta.connection_id, &meta.external_id) {
+            tx.execute(
+                "INSERT INTO connection_account_links (
+                    connection_id, external_id, account_id, action, match_reason,
+                    source_name, source_institution, source_mask, created_at, updated_at
+                 ) VALUES (?1, ?2, NULL, 'separate', 'user_separated_private', ?3, ?4, ?5, ?6, ?6)
+                 ON CONFLICT(connection_id, external_id) DO UPDATE SET
+                    account_id = NULL,
+                    action = 'separate',
+                    match_reason = 'user_separated_private',
+                    updated_at = excluded.updated_at",
+                rusqlite::params![
+                    conn_id,
+                    ext_id,
+                    &meta.name,
+                    &meta.institution_name,
+                    &meta.mask,
+                    &now,
+                ],
+            )?;
+        }
     }
     // Remove recurring series tied to this account inside the same transaction
     // so ON DELETE SET NULL cannot promote private recurring activity to household-visible.

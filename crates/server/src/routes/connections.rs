@@ -151,6 +151,15 @@ async fn create_connection(
     if !secret_refs.is_empty() {
         cfg_obj.insert("vault_keys".to_string(), serde_json::Value::Object(secret_refs));
     }
+    let is_managed_plaid = cfg_obj
+        .get("managed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if is_managed_plaid && req.expected_vault_generation.is_none() {
+        return Err(ApiError::bad_request(
+            "expected_vault_generation is required for managed Plaid connections",
+        ));
+    }
     let config_json = serde_json::to_string(&cfg_obj)?;
 
     let now = Utc::now().to_rfc3339();
@@ -1177,11 +1186,27 @@ struct DedupCandidate {
     visibility: String,
     name: String,
     provider_name: Option<String>,
+    is_name_custom: i64,
+    is_hidden: i64,
     mask: Option<String>,
     institution_name: String,
     account_type: String,
     currency: String,
     current_balance_cents: i64,
+}
+
+/// Extracts provider-sourced mask and normalized label strictly from bank metadata
+/// (`mask`, `provider_name`) when an account has a custom display nickname (`is_name_custom == 1`),
+/// so user-chosen nicknames like "Savings 4321" never influence automatic bank identity matching.
+fn candidate_provider_identity(cand: &DedupCandidate) -> (Option<String>, String) {
+    let provider_source = if cand.is_name_custom != 0 {
+        cand.provider_name.as_deref().unwrap_or("")
+    } else {
+        cand.provider_name.as_deref().unwrap_or(&cand.name)
+    };
+    let mask = extract_last4_mask(cand.mask.as_deref(), provider_source);
+    let label = normalize_account_label(provider_source);
+    (mask, label)
 }
 
 fn count_overlapping_transactions(
@@ -1241,14 +1266,15 @@ fn find_cross_connection_duplicate(
     incoming_txs: &[&ConnectorTransaction],
     claimed_targets: &HashSet<String>,
 ) -> ApiResult<Option<(DedupCandidate, &'static str)>> {
-    // Only inspect visible non-hidden accounts from OTHER connections (or disconnected
-    // synced accounts). Never inspect another user's private accounts.
+    // Inspect visible shared non-hidden accounts AND same-owner accounts (including already-hidden
+    // private accounts so connecting a second feed never exposes an already-hidden private account
+    // as a new Shared copy). Never inspect another user's private accounts.
     let mut stmt = conn.prepare(
-        "SELECT id, connection_id, owner_user_id, visibility, name, provider_name, mask,
-                institution_name, account_type, currency, current_balance_cents
+        "SELECT id, connection_id, owner_user_id, visibility, name, provider_name,
+                is_name_custom, is_hidden, mask, institution_name, account_type, currency,
+                current_balance_cents
          FROM accounts
-         WHERE is_hidden = 0
-           AND (visibility = 'shared' OR owner_user_id = ?1)
+         WHERE ((is_hidden = 0 AND visibility = 'shared') OR owner_user_id = ?1)
            AND (connection_id IS NULL OR connection_id != ?2)
            AND (connection_id IS NOT NULL OR is_manual = 0)",
     )?;
@@ -1261,11 +1287,13 @@ fn find_cross_connection_duplicate(
                 visibility: r.get(3)?,
                 name: r.get(4)?,
                 provider_name: r.get(5)?,
-                mask: r.get(6)?,
-                institution_name: r.get(7)?,
-                account_type: r.get(8)?,
-                currency: r.get(9)?,
-                current_balance_cents: r.get(10)?,
+                is_name_custom: r.get(6)?,
+                is_hidden: r.get(7)?,
+                mask: r.get(8)?,
+                institution_name: r.get(9)?,
+                account_type: r.get(10)?,
+                currency: r.get(11)?,
+                current_balance_cents: r.get(12)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1289,26 +1317,15 @@ fn find_cross_connection_duplicate(
             continue;
         }
 
-        let cand_mask = extract_last4_mask(
-            cand.mask.as_deref(),
-            cand.provider_name.as_deref().unwrap_or(&cand.name),
-        )
-        .or_else(|| extract_last4_mask(None, &cand.name));
+        let (cand_mask, cand_provider_label) = candidate_provider_identity(&cand);
         // Contradictory 4-digit masks NEVER auto-link under any tier.
         if let (Some(a), Some(b)) = (&inc_mask, &cand_mask) {
             if a != b {
                 continue;
             }
         }
-        let cand_label = normalize_account_label(&cand.name);
-        let cand_provider_label = cand
-            .provider_name
-            .as_deref()
-            .map(normalize_account_label)
-            .unwrap_or_default();
-        let name_matches = !inc_label.is_empty()
-            && inc_label.len() >= 4
-            && (inc_label == cand_label || (!cand_provider_label.is_empty() && inc_label == cand_provider_label));
+        let name_matches =
+            !inc_label.is_empty() && inc_label.len() >= 4 && inc_label == cand_provider_label;
 
         let mask_matches = matches!((&inc_mask, &cand_mask), (Some(a), Some(b)) if a == b);
         let bal_close = balances_close(acct.current_balance_cents, cand.current_balance_cents);
@@ -1536,50 +1553,64 @@ async fn run_connection_sync(
                 };
 
                 for acct in &batch.accounts {
-                    let existing_id: Option<String> = conn
+                    let existing_row: Option<(String, String, String)> = conn
                         .query_row(
-                            "SELECT id FROM accounts WHERE connection_id = ?1 AND external_id = ?2",
+                            "SELECT id, visibility, owner_user_id FROM accounts
+                             WHERE connection_id = ?1 AND external_id = ?2",
                             rusqlite::params![record.id, acct.external_id],
-                            |r| r.get(0),
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                         )
                         .optional()?;
 
-                    if let Some(id) = existing_id {
-                        conn.execute(
-                            "UPDATE accounts
-                             SET name = CASE WHEN is_name_custom = 1 THEN name ELSE ?1 END,
-                                 provider_name = ?1,
-                                 mask = ?2,
-                                 institution_name = ?3,
-                                 account_type = CASE WHEN is_manual = 0 THEN ?4 ELSE account_type END,
-                                 current_balance_cents = ?5, available_balance_cents = ?6, updated_at = ?7
-                             WHERE id = ?8",
-                            rusqlite::params![
-                                acct.name,
-                                acct.mask,
-                                acct.institution_name,
-                                acct.account_type.as_str(),
-                                acct.current_balance_cents,
-                                acct.available_balance_cents,
-                                now_str,
-                                id,
-                            ],
-                        )?;
-                        conn.execute(
-                            "INSERT INTO account_balances (id, account_id, as_of_date, balance_cents, source)
-                             VALUES (?1, ?2, ?3, ?4, 'sync')
-                             ON CONFLICT(account_id, as_of_date) DO UPDATE SET balance_cents = excluded.balance_cents, source = 'sync'",
-                            rusqlite::params![
-                                format!("bal-{}", Uuid::new_v4()),
-                                id,
-                                today,
-                                acct.current_balance_cents,
-                            ],
-                        )?;
-                        ext_to_local_acct.insert(acct.external_id.clone(), id.clone());
-                        newly_synced_account_ids.push(id);
-                        result.updated_accounts += 1;
-                        continue;
+                    if let Some((id, existing_vis, existing_owner)) = existing_row {
+                        if existing_vis == "private" && existing_owner != record.owner_user_id {
+                            // Defensive H26 guard: never let a foreign-owned feed write into
+                            // another member's private account. Detach and backfill cleanly.
+                            conn.execute(
+                                "UPDATE accounts SET connection_id = NULL, external_id = NULL, updated_at = ?1 WHERE id = ?2",
+                                rusqlite::params![now_str, &id],
+                            )?;
+                            ext_to_local_acct.remove(&acct.external_id);
+                            if record.cursor_json.is_some() {
+                                reset_cursor_for_backfill = true;
+                            }
+                        } else {
+                            conn.execute(
+                                "UPDATE accounts
+                                 SET name = CASE WHEN is_name_custom = 1 THEN name ELSE ?1 END,
+                                     provider_name = ?1,
+                                     mask = ?2,
+                                     institution_name = ?3,
+                                     account_type = CASE WHEN is_manual = 0 THEN ?4 ELSE account_type END,
+                                     current_balance_cents = ?5, available_balance_cents = ?6, updated_at = ?7
+                                 WHERE id = ?8",
+                                rusqlite::params![
+                                    acct.name,
+                                    acct.mask,
+                                    acct.institution_name,
+                                    acct.account_type.as_str(),
+                                    acct.current_balance_cents,
+                                    acct.available_balance_cents,
+                                    now_str,
+                                    id,
+                                ],
+                            )?;
+                            conn.execute(
+                                "INSERT INTO account_balances (id, account_id, as_of_date, balance_cents, source)
+                                 VALUES (?1, ?2, ?3, ?4, 'sync')
+                                 ON CONFLICT(account_id, as_of_date) DO UPDATE SET balance_cents = excluded.balance_cents, source = 'sync'",
+                                rusqlite::params![
+                                    format!("bal-{}", Uuid::new_v4()),
+                                    id,
+                                    today,
+                                    acct.current_balance_cents,
+                                ],
+                            )?;
+                            ext_to_local_acct.insert(acct.external_id.clone(), id.clone());
+                            newly_synced_account_ids.push(id);
+                            result.updated_accounts += 1;
+                            continue;
+                        }
                     }
 
                     // Check existing cross-connection link decision (`linked`, `separate`, `ignored`).
@@ -1756,7 +1787,9 @@ async fn run_connection_sync(
                         if let Some((cand, reason)) = precomputed_dedup.remove(&acct.external_id) {
                             if !claimed_dedup_targets.contains(&cand.id) {
                                 claimed_dedup_targets.insert(cand.id.clone());
-                                if cand.connection_id.is_some() {
+                                // Keep same-owner hidden accounts (including disconnected hidden private
+                                // accounts) linked rather than unhiding/reattaching or creating a Shared copy!
+                                if cand.connection_id.is_some() || cand.is_hidden != 0 {
                                     conn.execute(
                                         "INSERT INTO connection_account_links (
                                             connection_id, external_id, account_id, action, match_reason,
@@ -2061,9 +2094,11 @@ fn count_account_tx_overlap(
 struct MergeTxRow {
     id: String,
     parent_transaction_id: Option<String>,
+    external_id: Option<String>,
     fingerprint: String,
     posted_date: String,
     amount_cents: i64,
+    currency: String,
     merchant_name: String,
     raw_name: String,
     category_id: Option<String>,
@@ -2095,8 +2130,8 @@ struct DuplicateMergePlan {
 
 fn load_merge_tx_rows(conn: &rusqlite::Connection, account_id: &str) -> ApiResult<Vec<MergeTxRow>> {
     let mut stmt = conn.prepare(
-        "SELECT id, parent_transaction_id, fingerprint, posted_date, amount_cents,
-                merchant_name, raw_name, category_id, user_locked_category,
+        "SELECT id, parent_transaction_id, external_id, fingerprint, posted_date, amount_cents,
+                currency, merchant_name, raw_name, category_id, user_locked_category,
                 is_reviewed, is_hidden, is_transfer, is_pending, notes, transfer_pair_id
          FROM transactions
          WHERE account_id = ?1
@@ -2107,19 +2142,21 @@ fn load_merge_tx_rows(conn: &rusqlite::Connection, account_id: &str) -> ApiResul
             Ok(MergeTxRow {
                 id: r.get(0)?,
                 parent_transaction_id: r.get(1)?,
-                fingerprint: r.get(2)?,
-                posted_date: r.get(3)?,
-                amount_cents: r.get(4)?,
-                merchant_name: r.get(5)?,
-                raw_name: r.get(6)?,
-                category_id: r.get(7)?,
-                user_locked_category: r.get(8)?,
-                is_reviewed: r.get(9)?,
-                is_hidden: r.get(10)?,
-                is_transfer: r.get(11)?,
-                is_pending: r.get(12)?,
-                notes: r.get(13)?,
-                transfer_pair_id: r.get(14)?,
+                external_id: r.get(2)?,
+                fingerprint: r.get(3)?,
+                posted_date: r.get(4)?,
+                amount_cents: r.get(5)?,
+                currency: r.get(6)?,
+                merchant_name: r.get(7)?,
+                raw_name: r.get(8)?,
+                category_id: r.get(9)?,
+                user_locked_category: r.get(10)?,
+                is_reviewed: r.get(11)?,
+                is_hidden: r.get(12)?,
+                is_transfer: r.get(13)?,
+                is_pending: r.get(14)?,
+                notes: r.get(15)?,
+                transfer_pair_id: r.get(16)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -2175,8 +2212,10 @@ fn compute_merge_revision(
         id: String,
         acct_id: String,
         parent_id: Option<String>,
+        ext_id: Option<String>,
         posted_date: String,
         amount_cents: i64,
+        currency: String,
         merchant_name: String,
         category_id: Option<String>,
         locked: i64,
@@ -2189,8 +2228,8 @@ fn compute_merge_revision(
         updated_at: String,
     }
     let mut tx_stmt = conn.prepare(
-        "SELECT id, account_id, parent_transaction_id, posted_date, amount_cents,
-                merchant_name, category_id, user_locked_category, is_reviewed, is_hidden,
+        "SELECT id, account_id, parent_transaction_id, external_id, posted_date, amount_cents,
+                currency, merchant_name, category_id, user_locked_category, is_reviewed, is_hidden,
                 is_transfer, is_pending, notes, transfer_pair_id, updated_at
          FROM transactions WHERE account_id IN (?1, ?2) ORDER BY id ASC",
     )?;
@@ -2200,19 +2239,31 @@ fn compute_merge_revision(
                 id: r.get(0)?,
                 acct_id: r.get(1)?,
                 parent_id: r.get(2)?,
-                posted_date: r.get(3)?,
-                amount_cents: r.get(4)?,
-                merchant_name: r.get(5)?,
-                category_id: r.get(6)?,
-                locked: r.get(7)?,
-                reviewed: r.get(8)?,
-                hidden: r.get(9)?,
-                is_transfer: r.get(10)?,
-                is_pending: r.get(11)?,
-                notes: r.get(12)?,
-                transfer_pair_id: r.get(13)?,
-                updated_at: r.get(14)?,
+                ext_id: r.get(3)?,
+                posted_date: r.get(4)?,
+                amount_cents: r.get(5)?,
+                currency: r.get(6)?,
+                merchant_name: r.get(7)?,
+                category_id: r.get(8)?,
+                locked: r.get(9)?,
+                reviewed: r.get(10)?,
+                hidden: r.get(11)?,
+                is_transfer: r.get(12)?,
+                is_pending: r.get(13)?,
+                notes: r.get(14)?,
+                transfer_pair_id: r.get(15)?,
+                updated_at: r.get(16)?,
             })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut asset_stmt = conn.prepare(
+        "SELECT account_id, loan_id FROM asset_links
+         WHERE loan_id IN (?1, ?2) ORDER BY account_id ASC",
+    )?;
+    let asset_links: Vec<(String, Option<String>)> = asset_stmt
+        .query_map(rusqlite::params![primary_id, dup_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
@@ -2250,7 +2301,16 @@ fn compute_merge_revision(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let bytes = serde_json::to_vec(&(primary_id, dup_id, accts, txs, pending_hist, bals, links))?;
+    let bytes = serde_json::to_vec(&(
+        primary_id,
+        dup_id,
+        accts,
+        txs,
+        asset_links,
+        pending_hist,
+        bals,
+        links,
+    ))?;
     Ok(hex::encode(Sha256::digest(bytes)))
 }
 
@@ -2280,27 +2340,75 @@ fn plan_duplicate_merge(
     let mut edit_conflict = false;
     let mut settlement_conflict = false;
     let mut pending_hist_conflict = false;
+    let mut ambiguous_tx_conflict = false;
+    let mut ext_id_collision = false;
+
+    let prim_ext_ids: HashSet<String> = prim_txs
+        .iter()
+        .filter_map(|p| p.external_id.clone())
+        .collect();
 
     for d in &dup_txs {
         // Split descendants move recursively with their top-level parent root transaction.
         if d.parent_transaction_id.is_some() {
             continue;
         }
-        let matched = prim_txs.iter().find(|p| {
-            p.parent_transaction_id.is_none()
-                && !matched_prim_ids.contains(&p.id)
-                && (p.fingerprint == d.fingerprint
-                    || (p.posted_date == d.posted_date
+        // Step 1: Prefer exact identity matches (same currency + exact fingerprint or external_id).
+        let exact_candidates: Vec<&MergeTxRow> = prim_txs
+            .iter()
+            .filter(|p| {
+                p.parent_transaction_id.is_none()
+                    && !matched_prim_ids.contains(&p.id)
+                    && p.currency.eq_ignore_ascii_case(&d.currency)
+                    && (p.fingerprint == d.fingerprint
+                        || (p.external_id.is_some() && p.external_id == d.external_id))
+            })
+            .collect();
+
+        // Step 2: Otherwise look for same-currency, same-date, same-amount fuzzy/name matches
+        // and reject ambiguous or weak fuzzy matches (e.g. "Amazon" vs "Amazon Pharmacy" or
+        // repeated identical same-day purchases) rather than risking deleting a distinct purchase.
+        let (matched, is_weak_fuzzy) = if exact_candidates.len() == 1 {
+            (Some(exact_candidates[0]), false)
+        } else if exact_candidates.len() > 1 {
+            ambiguous_tx_conflict = true;
+            (None, false)
+        } else {
+            let fuzzy_candidates: Vec<&MergeTxRow> = prim_txs
+                .iter()
+                .filter(|p| {
+                    p.parent_transaction_id.is_none()
+                        && !matched_prim_ids.contains(&p.id)
+                        && p.currency.eq_ignore_ascii_case(&d.currency)
+                        && p.posted_date == d.posted_date
                         && p.amount_cents == d.amount_cents
                         && merchant_similarity(&p.merchant_name, &d.merchant_name)
                             .max(merchant_similarity(&p.raw_name, &d.raw_name))
                             .max(merchant_similarity(&p.merchant_name, &d.raw_name))
                             .max(merchant_similarity(&p.raw_name, &d.merchant_name))
-                            >= 0.70))
-        });
+                            >= 0.70
+                })
+                .collect();
+            if fuzzy_candidates.len() > 1 {
+                ambiguous_tx_conflict = true;
+                (None, false)
+            } else if fuzzy_candidates.len() == 1 {
+                let p = fuzzy_candidates[0];
+                let exact_name_eq =
+                    p.merchant_name.trim().eq_ignore_ascii_case(d.merchant_name.trim())
+                        && p.raw_name.trim().eq_ignore_ascii_case(d.raw_name.trim());
+                (Some(p), !exact_name_eq)
+            } else {
+                (None, false)
+            }
+        };
 
         if let Some(p) = matched {
             matched_prim_ids.insert(p.id.clone());
+            if is_weak_fuzzy {
+                ambiguous_tx_conflict = true;
+                continue;
+            }
             if split_parents.contains(&d.id) || split_parents.contains(&p.id) {
                 split_conflict = true;
                 continue;
@@ -2322,8 +2430,9 @@ fn plan_duplicate_merge(
                 && d.transfer_pair_id != p.transfer_pair_id;
             let transfer_flag_conflict = d.is_transfer != p.is_transfer
                 && !(p.transfer_pair_id.is_none() && d.transfer_pair_id.is_some() && d.is_transfer != 0);
-            let merchant_conflict = d.merchant_name.trim() != p.merchant_name.trim()
-                && (d.is_reviewed != 0 || d.merchant_name.trim() != d.raw_name.trim());
+            // Any differing merchant_name on overlapping transactions blocks merge so neither
+            // custom renames nor explicit edits back to raw_name are ever silently discarded.
+            let merchant_conflict = d.merchant_name.trim() != p.merchant_name.trim();
 
             if notes_conflict
                 || cat_conflict
@@ -2382,10 +2491,35 @@ fn plan_duplicate_merge(
                 copy_is_transfer: p.is_transfer == 0 && d.is_transfer != 0,
             });
         } else {
+            // Check M23a: moving an unmatched transaction whose external_id already exists
+            // on primary would violate UNIQUE(account_id, external_id).
+            if d.external_id.as_ref().is_some_and(|e| prim_ext_ids.contains(e)) {
+                ext_id_collision = true;
+            }
             move_root_ids.push(d.id.clone());
         }
     }
+    // Also check split descendants of moved roots for external_id collisions against primary.
+    for d in &dup_txs {
+        if d.parent_transaction_id.is_some()
+            && d.external_id.as_ref().is_some_and(|e| prim_ext_ids.contains(e))
+        {
+            ext_id_collision = true;
+        }
+    }
 
+    if ambiguous_tx_conflict {
+        blockers.push(
+            "Ambiguous or fuzzy-only overlapping transactions (e.g. repeated same-day purchases or differing merchant descriptions) require manual review before merging."
+                .to_string(),
+        );
+    }
+    if ext_id_collision {
+        blockers.push(
+            "An unmatched transaction shares a provider external ID with a different transaction on the primary account; resolve before merging."
+                .to_string(),
+        );
+    }
     if split_conflict {
         blockers.push(
             "Overlapping split transactions exist on both accounts; reconcile splits before merging."
@@ -2407,6 +2541,20 @@ fn plan_duplicate_merge(
     if pending_hist_conflict {
         blockers.push(
             "Conflicting Monarch pending-history snapshots exist on overlapping transactions; resolve before merging."
+                .to_string(),
+        );
+    }
+
+    // M23b: Check asset_links loan_id uniqueness collision (both loans linked to assets).
+    let has_asset_link_collision: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM asset_links WHERE loan_id = ?1)
+                AND EXISTS(SELECT 1 FROM asset_links WHERE loan_id = ?2)",
+        rusqlite::params![primary_id, dup_id],
+        |r| r.get(0),
+    )?;
+    if has_asset_link_collision {
+        blockers.push(
+            "Both loan accounts are linked to tracked assets; unlink one asset before merging."
                 .to_string(),
         );
     }
@@ -2518,40 +2666,17 @@ fn evaluate_duplicate_pair_evidence(
     {
         return None;
     }
-    let prim_mask = extract_last4_mask(
-        primary.mask.as_deref(),
-        primary.provider_name.as_deref().unwrap_or(&primary.name),
-    )
-    .or_else(|| extract_last4_mask(None, &primary.name));
-    let dup_mask = extract_last4_mask(
-        dup.mask.as_deref(),
-        dup.provider_name.as_deref().unwrap_or(&dup.name),
-    )
-    .or_else(|| extract_last4_mask(None, &dup.name));
+    let (prim_mask, prim_provider_label) = candidate_provider_identity(primary);
+    let (dup_mask, dup_provider_label) = candidate_provider_identity(dup);
     if let (Some(a), Some(b)) = (&prim_mask, &dup_mask) {
         if a != b {
             return None;
         }
     }
     let mask_matches = matches!((&prim_mask, &dup_mask), (Some(a), Some(b)) if a == b);
-    let prim_label = normalize_account_label(&primary.name);
-    let prim_prov_label = primary
-        .provider_name
-        .as_deref()
-        .map(normalize_account_label)
-        .unwrap_or_default();
-    let dup_label = normalize_account_label(&dup.name);
-    let dup_prov_label = dup
-        .provider_name
-        .as_deref()
-        .map(normalize_account_label)
-        .unwrap_or_default();
-    let name_matches = !dup_label.is_empty()
-        && dup_label.len() >= 4
-        && (dup_label == prim_label
-            || (!prim_prov_label.is_empty() && dup_label == prim_prov_label)
-            || (!dup_prov_label.is_empty()
-                && (dup_prov_label == prim_label || dup_prov_label == prim_prov_label)));
+    let name_matches = !dup_provider_label.is_empty()
+        && dup_provider_label.len() >= 4
+        && dup_provider_label == prim_provider_label;
     let bal_close = balances_close(primary.current_balance_cents, dup.current_balance_cents);
     let tx_overlap = count_account_tx_overlap(conn, &primary.id, &dup.id);
     let reason = if mask_matches && tx_overlap >= 1 {
@@ -2592,8 +2717,9 @@ async fn list_duplicate_accounts(
     let db = state.lock_db()?;
     let conn = db.conn();
     let mut stmt = conn.prepare(
-        "SELECT id, connection_id, owner_user_id, visibility, name, provider_name, mask,
-                institution_name, account_type, currency, current_balance_cents, external_id
+        "SELECT id, connection_id, owner_user_id, visibility, name, provider_name,
+                is_name_custom, is_hidden, mask, institution_name, account_type, currency,
+                current_balance_cents, external_id
          FROM accounts
          WHERE is_hidden = 0
            AND connection_id IS NOT NULL
@@ -2610,13 +2736,15 @@ async fn list_duplicate_accounts(
                     visibility: r.get(3)?,
                     name: r.get(4)?,
                     provider_name: r.get(5)?,
-                    mask: r.get(6)?,
-                    institution_name: r.get(7)?,
-                    account_type: r.get(8)?,
-                    currency: r.get(9)?,
-                    current_balance_cents: r.get(10)?,
+                    is_name_custom: r.get(6)?,
+                    is_hidden: r.get(7)?,
+                    mask: r.get(8)?,
+                    institution_name: r.get(9)?,
+                    account_type: r.get(10)?,
+                    currency: r.get(11)?,
+                    current_balance_cents: r.get(12)?,
                 },
-                r.get::<_, Option<String>>(11)?,
+                r.get::<_, Option<String>>(13)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -2735,8 +2863,8 @@ async fn merge_duplicate_account(
             Ok(tx
                 .query_row(
                     "SELECT id, connection_id, owner_user_id, visibility, name, provider_name,
-                            mask, institution_name, account_type, currency, current_balance_cents,
-                            external_id, is_hidden
+                            is_name_custom, is_hidden, mask, institution_name, account_type,
+                            currency, current_balance_cents, external_id
                      FROM accounts WHERE id = ?1",
                     [id],
                     |r| {
@@ -2748,14 +2876,16 @@ async fn merge_duplicate_account(
                                 visibility: r.get(3)?,
                                 name: r.get(4)?,
                                 provider_name: r.get(5)?,
-                                mask: r.get(6)?,
-                                institution_name: r.get(7)?,
-                                account_type: r.get(8)?,
-                                currency: r.get(9)?,
-                                current_balance_cents: r.get(10)?,
+                                is_name_custom: r.get(6)?,
+                                is_hidden: r.get(7)?,
+                                mask: r.get(8)?,
+                                institution_name: r.get(9)?,
+                                account_type: r.get(10)?,
+                                currency: r.get(11)?,
+                                current_balance_cents: r.get(12)?,
                             },
-                            external_id: r.get(11)?,
-                            is_hidden: r.get(12)?,
+                            external_id: r.get(13)?,
+                            is_hidden: r.get(7)?,
                         })
                     },
                 )

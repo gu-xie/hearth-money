@@ -269,6 +269,9 @@ describe("Phase 2: Managed Plaid Link, Tier Gating & Secret Scrubbing (gate enab
 
     let forwardedBody = "";
     const { namespace: fakeRelay } = makeFakeRelay(async (req) => {
+      if (req.headers.get("x-hearth-target-path") === "/api/v1/connections/plaid/config") {
+        return Response.json({ vault_generation: 3 });
+      }
       forwardedBody = await req.text();
       return Response.json({ id: "conn-1" });
     });
@@ -315,8 +318,12 @@ describe("Phase 2: Managed Plaid Link, Tier Gating & Secret Scrubbing (gate enab
     expect(forwardedBody).toContain("access-sandbox-TOPSECRET");
     expect(forwardedBody).not.toContain(TEST_CLIENT_ID);
     expect(forwardedBody).not.toContain(TEST_SECRET);
-    const parsed = JSON.parse(forwardedBody) as { credentials: Record<string, unknown> };
+    const parsed = JSON.parse(forwardedBody) as {
+      credentials: Record<string, unknown>;
+      expected_vault_generation?: number;
+    };
     expect(parsed.credentials).toEqual({ access_token: "access-sandbox-TOPSECRET" });
+    expect(parsed.expected_vault_generation).toBe(3);
   });
 
   it("forwards access_token to CLOUD_VAULT_ORIGIN without platform PLAID_CLIENT_ID or PLAID_SECRET", async () => {
@@ -327,6 +334,9 @@ describe("Phase 2: Managed Plaid Link, Tier Gating & Secret Scrubbing (gate enab
     const app = createApp({
       store,
       plaidFetch: async (url, init) => {
+        if (url === "https://cloud-vault.internal/api/v1/connections/plaid/config") {
+          return Response.json({ vault_generation: 7 });
+        }
         if (url === "https://sandbox.plaid.com/item/public_token/exchange") {
           return Response.json({ access_token: "access-sandbox-CLOUDSECRET", item_id: "item-456" });
         }
@@ -361,8 +371,83 @@ describe("Phase 2: Managed Plaid Link, Tier Gating & Secret Scrubbing (gate enab
     expect(forwardedBody).toContain("access-sandbox-CLOUDSECRET");
     expect(forwardedBody).not.toContain(TEST_CLIENT_ID);
     expect(forwardedBody).not.toContain(TEST_SECRET);
-    const parsed = JSON.parse(forwardedBody) as { credentials: Record<string, unknown> };
+    const parsed = JSON.parse(forwardedBody) as {
+      credentials: Record<string, unknown>;
+      expected_vault_generation?: number;
+    };
     expect(parsed.credentials).toEqual({ access_token: "access-sandbox-CLOUDSECRET" });
+    expect(parsed.expected_vault_generation).toBe(7);
+  });
+
+  it("fails closed before calling Plaid exchange if vault generation preflight fails or is malformed", async () => {
+    const store = new InMemoryControlPlaneStore();
+    await createSessionForPlan(store, "pro_managed_sync", "sess-fail-closed", "privacy_vault");
+
+    let plaidExchangeCalled = false;
+    const { namespace: offlineRelay } = makeFakeRelay(async () =>
+      Response.json({ error: "Vault offline" }, { status: 503 }),
+    );
+    const app = createApp({
+      store,
+      plaidFetch: async (url) => {
+        if (url.endsWith("/item/public_token/exchange")) {
+          plaidExchangeCalled = true;
+        }
+        return Response.json({ access_token: "should-not-happen", item_id: "item-never" });
+      },
+    });
+    const headers = {
+      host: "hearthmoney.app",
+      origin: "https://hearthmoney.app",
+      cookie: `${SESSION_COOKIE_NAME}=sess-fail-closed`,
+      "content-type": "application/json",
+    };
+
+    const offlineRes = await app.request(
+      "https://hearthmoney.app/api/v1/plaid/exchange",
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ public_token: "pub-offline", institution_name: "Chase" }),
+      },
+      makeEnv({ MANAGED_PLAID_ENABLED: "true", VAULT_RELAY: offlineRelay }),
+    );
+    expect(offlineRes.status).toBe(503);
+    expect(plaidExchangeCalled).toBe(false);
+
+    const { namespace: malformedRelay } = makeFakeRelay(async () =>
+      Response.json({ configured: true }),
+    );
+    const malformedRes = await app.request(
+      "https://hearthmoney.app/api/v1/plaid/exchange",
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ public_token: "pub-malformed", institution_name: "Chase" }),
+      },
+      makeEnv({ MANAGED_PLAID_ENABLED: "true", VAULT_RELAY: malformedRelay }),
+    );
+    expect(malformedRes.status).toBe(503);
+    expect(await malformedRes.json()).toMatchObject({ code: "vault_generation_unavailable" });
+    expect(plaidExchangeCalled).toBe(false);
+
+    // If vault was reset between preflight and save, propagate 409 conflict cleanly.
+    const { namespace: conflictRelay } = makeFakeRelay(async (req) => {
+      if (req.headers.get("x-hearth-target-path") === "/api/v1/connections/plaid/config") {
+        return Response.json({ vault_generation: 2 });
+      }
+      return Response.json({ error: "Vault was reset while linking." }, { status: 409 });
+    });
+    const conflictRes = await app.request(
+      "https://hearthmoney.app/api/v1/plaid/exchange",
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ public_token: "pub-conflict", institution_name: "Chase" }),
+      },
+      makeEnv({ MANAGED_PLAID_ENABLED: "true", VAULT_RELAY: conflictRelay }),
+    );
+    expect(conflictRes.status).toBe(409);
   });
 });
 
@@ -831,7 +916,12 @@ describe("Managed Plaid Vault Proxy (/api/v1/plaid-vault) & CSP", () => {
   it("returns connection_id from /exchange and validates redirect_uri on /link-token", async () => {
     const store = new InMemoryControlPlaneStore();
     await createSessionForPlan(store, "pro_managed_sync", "sess-ex-id");
-    const { namespace: fakeRelay } = makeFakeRelay(async () => Response.json({ id: "conn-new-42" }));
+    const { namespace: fakeRelay } = makeFakeRelay(async (req) => {
+      if (req.headers.get("x-hearth-target-path") === "/api/v1/connections/plaid/config") {
+        return Response.json({ vault_generation: 0 });
+      }
+      return Response.json({ id: "conn-new-42" });
+    });
 
     const app = createApp({
       store,

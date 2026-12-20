@@ -487,4 +487,134 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
       { timeout: 5000 },
     );
   });
+
+  it("keeps newly confirmed vault visible even if follow-up GET /vaults returns a stale empty cache", async () => {
+    setDemoAdapterMode(false);
+    window.location.hash = "#/vault/pair?code=STAL-9999";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/auth/status")) {
+          return jsonResponse({
+            edition: "saas",
+            auth_mode: "google_oauth",
+            setup_required: false,
+            vault_locked: false,
+            demo_mode: false,
+            current_user: {
+              id: "u1",
+              email: "alex@example.com",
+              display_name: "Alex",
+              role: "admin",
+              platform_role: "user",
+              created_at: "2026-12-01T00:00:00Z",
+              updated_at: "2026-12-01T00:00:00Z",
+            },
+          });
+        }
+        if (url.endsWith("/vaults/pair/confirm") && init?.method === "POST") {
+          return jsonResponse({
+            ok: true,
+            vault: {
+              id: "v-fresh",
+              household_id: "hh-1",
+              device_name: "MacBook Pro",
+              os: "macos",
+              app_version: "0.14.3",
+              is_primary: true,
+              last_seen_at: null,
+              revoked_at: null,
+              created_at: "2026-12-20T00:00:00Z",
+            },
+          });
+        }
+        if (url.includes("/vaults")) {
+          // Simulate a stale Hyperdrive/edge read returning connected=true with empty vaults[]
+          return jsonResponse({ connected: true, vaults: [] });
+        }
+        if (url.endsWith("/household/users")) return jsonResponse([]);
+        if (url.includes("/transactions")) return jsonResponse([]);
+        if (url.endsWith("/sandbox/status")) return jsonResponse({ has_sample_data: false });
+        return jsonResponse({});
+      }),
+    );
+
+    render(<App />);
+
+    expect(await screen.findByText("MacBook Pro")).toBeInTheDocument();
+    expect(screen.queryByText(/No Privacy Vault is paired yet/)).not.toBeInTheDocument();
+    expect(screen.getByText("Pair a replacement Privacy Vault device")).toBeInTheDocument();
+  });
+
+  it("auto-refreshes an already-open #/vault screen on focus when paired in another tab", async () => {
+    setDemoAdapterMode(false);
+    window.location.hash = "#/vault";
+    let pairedElsewhere = false;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/auth/status")) {
+          return jsonResponse({
+            edition: "saas",
+            auth_mode: "google_oauth",
+            setup_required: false,
+            vault_locked: false,
+            demo_mode: false,
+            current_user: {
+              id: "u1",
+              email: "alex@example.com",
+              display_name: "Alex",
+              role: "admin",
+              platform_role: "user",
+              created_at: "2026-12-01T00:00:00Z",
+              updated_at: "2026-12-01T00:00:00Z",
+            },
+          });
+        }
+        if (url.includes("/vaults")) {
+          return jsonResponse({
+            connected: pairedElsewhere,
+            vaults: pairedElsewhere
+              ? [
+                  {
+                    id: "v-other-tab",
+                    household_id: "hh-1",
+                    device_name: "Office Studio",
+                    os: "macos",
+                    app_version: "0.14.3",
+                    is_primary: true,
+                    last_seen_at: "2026-12-20T00:00:00Z",
+                    revoked_at: null,
+                    created_at: "2026-12-20T00:00:00Z",
+                    connected: true,
+                  },
+                ]
+              : [],
+          });
+        }
+        if (url.endsWith("/household/users")) return jsonResponse([]);
+        if (url.includes("/transactions")) return jsonResponse([]);
+        if (url.endsWith("/sandbox/status")) return jsonResponse({ has_sample_data: false });
+        return jsonResponse({});
+      }),
+    );
+
+    render(<App />);
+
+    // Initially shows the manual pairing wizard
+    expect(await screen.findByText(/No Privacy Vault is paired yet/)).toBeInTheDocument();
+
+    // Another tab completes pairing, then user switches back to this tab
+    pairedElsewhere = true;
+    window.dispatchEvent(new Event("focus"));
+
+    await waitFor(() => {
+      expect(screen.getByText("Office Studio")).toBeInTheDocument();
+      expect(screen.queryByText(/No Privacy Vault is paired yet/)).not.toBeInTheDocument();
+    });
+  });
 });

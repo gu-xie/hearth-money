@@ -98,9 +98,10 @@ pub struct AppStateInner {
     /// Cached flag indicating whether shared BYO Plaid credentials are saved in SQLCipher.
     pub plaid_byo_configured: AtomicBool,
     /// Monotonic generation bumped inside the DB lock on every vault reset so in-flight
-    /// async credential workflows (SimpleFIN claim / Plaid exchange) can never commit stale
-    /// connections or secrets after a reset.
+    /// async credential workflows (SimpleFIN claim / Plaid exchange) and queued background
+    /// categorization work can never commit stale data or keep calling AI after a reset.
     pub vault_generation: AtomicU64,
+    pub vault_generation_tx: tokio::sync::watch::Sender<u64>,
     /// Shared concurrency budget across all `/import/monarch/decisions` calls.
     pub decision_semaphore: Arc<tokio::sync::Semaphore>,
     /// Small bounded cache of immutable parsed Monarch CSV sources keyed by `(user_id, source_token)`.
@@ -217,6 +218,7 @@ impl AppState {
         let insights_provider =
             Self::build_insights_provider(&config, demo_mode, &db, &vault);
         let (events_tx, _) = broadcast::channel(256);
+        let (vault_generation_tx, _) = tokio::sync::watch::channel(0u64);
         let demo_mocks = DemoMockConnectors::new(Arc::clone(&db));
 
         Ok(Self(Arc::new(AppStateInner {
@@ -234,6 +236,7 @@ impl AppState {
             cloud_relay,
             plaid_byo_configured: AtomicBool::new(plaid_byo_configured),
             vault_generation: AtomicU64::new(0),
+            vault_generation_tx,
             decision_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
             monarch_source_cache: Mutex::new(VecDeque::with_capacity(4)),
         })))
@@ -347,8 +350,14 @@ impl AppState {
         self.vault_generation.load(Ordering::Acquire)
     }
 
+    pub fn subscribe_vault_generation(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.vault_generation_tx.subscribe()
+    }
+
     pub fn bump_vault_generation(&self) -> u64 {
-        self.vault_generation.fetch_add(1, Ordering::AcqRel) + 1
+        let next = self.vault_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.vault_generation_tx.send(next);
+        next
     }
 
     pub fn emit_event(&self, event: impl Into<String>, data: serde_json::Value) {

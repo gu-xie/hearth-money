@@ -258,19 +258,49 @@ export function createPlaidRouter(plaidFetch: PlaidFetch = fetch) {
       );
     };
 
-    let expectedVaultGeneration: number | undefined;
+    // Fail closed: require a live vault generation precondition BEFORE exchanging the
+    // single-use Plaid public_token so a transient outage or concurrent Reset Vault
+    // can never allow unguarded credentials to be saved after a reset.
+    let expectedVaultGeneration: number;
     try {
       const genRes = await callVault("/api/v1/connections/plaid/config", "GET");
-      if (genRes?.ok) {
-        const meta = (await genRes.json().catch(() => null)) as {
-          vault_generation?: unknown;
-        } | null;
-        if (typeof meta?.vault_generation === "number") {
-          expectedVaultGeneration = meta.vault_generation;
-        }
+      if (!genRes || !genRes.ok) {
+        return c.json(
+          {
+            error:
+              session.household.storage_mode === "cloud_vault"
+                ? "Managed Cloud Vault is unavailable to verify vault state before linking Plaid."
+                : "Your Privacy Vault must be online before linking a Plaid connection.",
+            code: "vault_offline",
+          },
+          503,
+        );
       }
+      const meta = (await genRes.json().catch(() => null)) as {
+        vault_generation?: unknown;
+      } | null;
+      if (
+        typeof meta?.vault_generation !== "number" ||
+        !Number.isInteger(meta.vault_generation) ||
+        meta.vault_generation < 0
+      ) {
+        return c.json(
+          {
+            error: "Vault did not report a valid vault_generation; update your vault before linking Plaid.",
+            code: "vault_generation_unavailable",
+          },
+          503,
+        );
+      }
+      expectedVaultGeneration = meta.vault_generation;
     } catch {
-      // Older vaults or mocked relays that do not expose vault_generation fall back cleanly.
+      return c.json(
+        {
+          error: "Could not reach household vault before linking Plaid.",
+          code: "vault_offline",
+        },
+        503,
+      );
     }
 
     const exchangeResp = await plaidFetch(`${baseUrl}/item/public_token/exchange`, {
@@ -308,10 +338,8 @@ export function createPlaidRouter(plaidFetch: PlaidFetch = fetch) {
         access_token: exchanged.access_token,
       },
       config,
+      expected_vault_generation: expectedVaultGeneration,
     };
-    if (expectedVaultGeneration !== undefined) {
-      payloadObj.expected_vault_generation = expectedVaultGeneration;
-    }
     const connectionPayload = JSON.stringify(payloadObj);
 
     const saveRes = await callVault("/api/v1/connections", "POST", connectionPayload);

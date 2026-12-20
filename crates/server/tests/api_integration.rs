@@ -1669,7 +1669,8 @@ async fn streamlined_account_sync_simplefin_claim_managed_plaid_relay_and_byo_co
                 "connector_kind": "plaid",
                 "display_name": "Chase",
                 "credentials": { "access_token": "access-sandbox-chase" },
-                "config": { "managed": true, "environment": "sandbox", "institution_name": "Chase" }
+                "config": { "managed": true, "environment": "sandbox", "institution_name": "Chase" },
+                "expected_vault_generation": 0
             })),
         ))
         .await
@@ -1814,7 +1815,8 @@ async fn streamlined_account_sync_simplefin_claim_managed_plaid_relay_and_byo_co
                         "secret_key": "plaid.byo.secret",
                         "access_token_key": format!("connector.{plaid_conn_id}.access_token")
                     }
-                }
+                },
+                "expected_vault_generation": 0
             })),
         ))
         .await

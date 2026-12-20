@@ -203,6 +203,9 @@ async fn reset_vault(
         // DB lock so concurrent update_plaid_config / claim_simplefin / exchange_plaid_token
         // workflows stay strictly ordered with this reset.
         state.set_plaid_byo_configured(false);
+        if let Ok(mut cache) = state.monarch_source_cache.lock() {
+            cache.clear();
+        }
         state.bump_vault_generation();
         (accts, txs, conns, imports)
     };
@@ -214,15 +217,9 @@ async fn reset_vault(
         state.rebuild_ai_providers()?;
     }
 
-    state.emit_event(
-        "vault_reset",
-        serde_json::json!({
-            "wiped_accounts": wiped_accounts,
-            "wiped_transactions": wiped_transactions,
-            "wiped_connections": wiped_connections,
-            "wiped_imports": wiped_imports,
-        }),
-    );
+    // Emit a minimal household refresh event without private totals; detailed counts
+    // stay strictly in the admin-only HTTP response below.
+    state.emit_event("vault_reset", serde_json::json!({ "reset": true }));
 
     Ok(Json(ResetVaultResponse {
         reset: true,

@@ -35,6 +35,7 @@ export const VaultPage: React.FC = () => {
     connectingVaultName,
     beginVaultConnectionWatch,
     vaultOverview,
+    refreshVaultOverview,
     vaultUpdateProgress,
     triggerVaultUpdate,
     dismissVaultUpdateProgress,
@@ -60,34 +61,64 @@ export const VaultPage: React.FC = () => {
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [revokingVaultId, setRevokingVaultId] = useState<string | null>(null);
   const hadInitialOverviewRef = useRef(Boolean(vaultOverview));
+  const hadPrimaryInOverviewRef = useRef(
+    Boolean(vaultOverview?.vaults.some((v) => v.is_primary && !v.revoked_at)),
+  );
+  const loadSeqRef = useRef(0);
+  const confirmedPrimaryRef = useRef<CloudVaultInfo | null>(null);
+
+  const applyVaultList = useCallback((nextVaults: CloudVaultInfo[], nextConnected: boolean) => {
+    const hasPrimary = nextVaults.some((v) => v.is_primary && !v.revoked_at);
+    if (hasPrimary) {
+      confirmedPrimaryRef.current = null;
+      setVaults(nextVaults);
+    } else if (confirmedPrimaryRef.current) {
+      // Preserve a just-confirmed primary vault if an edge/cache read temporarily returns empty.
+      setVaults([
+        { ...confirmedPrimaryRef.current, connected: nextConnected },
+        ...nextVaults.filter((v) => v.id !== confirmedPrimaryRef.current!.id),
+      ]);
+    } else {
+      setVaults(nextVaults);
+    }
+    setConnected(nextConnected);
+  }, []);
 
   const loadVaults = useCallback(
     async (silent = false, forceRefresh = false) => {
+      const seq = ++loadSeqRef.current;
       if (!silent) setLoading(true);
       try {
         const res = await api.getVaults(forceRefresh ? { refresh: true } : undefined);
-        setVaults(Array.isArray(res?.vaults) ? res.vaults : []);
-        setConnected(Boolean(res?.connected));
+        if (loadSeqRef.current !== seq) return;
+        const list = Array.isArray(res?.vaults) ? res.vaults : [];
+        const foundPrimary = list.some((v) => v.is_primary && !v.revoked_at);
+        applyVaultList(list, Boolean(res?.connected));
         setLatestRelease(res?.latest_release ?? null);
+        if (foundPrimary && !hadPrimaryInOverviewRef.current) {
+          void refreshVaultOverview();
+        }
       } catch (err) {
-        if (!silent) {
+        if (!silent && loadSeqRef.current === seq) {
           pushToast(err instanceof Error ? err.message : "Failed to load vaults");
         }
       } finally {
-        if (!silent) setLoading(false);
+        if (!silent && loadSeqRef.current === seq) setLoading(false);
       }
     },
-    [pushToast],
+    [applyVaultList, pushToast, refreshVaultOverview],
   );
 
   // Keep local state in sync when background monitoring or remote update polling refreshes vaultOverview.
   useEffect(() => {
     if (!vaultOverview) return;
-    setVaults(vaultOverview.vaults);
-    setConnected(vaultOverview.connected);
+    hadPrimaryInOverviewRef.current = vaultOverview.vaults.some(
+      (v) => v.is_primary && !v.revoked_at,
+    );
+    applyVaultList(vaultOverview.vaults, vaultOverview.connected);
     setLatestRelease(vaultOverview.latest_release ?? null);
     setLoading(false);
-  }, [vaultOverview]);
+  }, [vaultOverview, applyVaultList]);
 
   useEffect(() => {
     void loadVaults(hadInitialOverviewRef.current);
@@ -101,6 +132,29 @@ export const VaultPage: React.FC = () => {
   }, [vaultConnectionPhase, loadVaults]);
 
   const activePrimary = vaults.find((v) => v.is_primary && !v.revoked_at);
+
+  // Auto-refresh while unpaired (or if relay reports online before vault metadata catches up)
+  // so pairing in another tab, via Connect in Browser, or via CLI immediately updates this screen.
+  useEffect(() => {
+    if (activePrimary || loading || pairing) return;
+    const pollMs = connected ? 1500 : 3000;
+    const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void loadVaults(true, connected);
+    }, pollMs);
+    const onFocusOrVisible = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void loadVaults(true, true);
+      void refreshVaultOverview();
+    };
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocusOrVisible);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+    };
+  }, [activePrimary, connected, loading, pairing, loadVaults, refreshVaultOverview]);
   const isConnecting = vaultConnectionPhase === "connecting" && !connected;
   const isUpdatingVault =
     vaultUpdateProgress.phase === "requesting" || vaultUpdateProgress.phase === "updating";
@@ -151,7 +205,20 @@ export const VaultPage: React.FC = () => {
         }
         setCode("");
         setDeviceName("");
-        await loadVaults(true);
+        // Immediately reflect the newly paired primary vault in UI state so the manual
+        // pairing wizard disappears right away without waiting on a follow-up GET.
+        if (res?.vault) {
+          confirmedPrimaryRef.current = res.vault;
+          loadSeqRef.current += 1;
+          setVaults((prev) => [
+            res.vault,
+            ...prev
+              .filter((v) => v.id !== res.vault.id)
+              .map((v) => (v.is_primary ? { ...v, is_primary: false } : v)),
+          ]);
+          setLoading(false);
+        }
+        await refreshVaultOverview();
         // Hand off to AppContext's global background poller so connecting finishes
         // even if the user clicks out to Dashboard or another view.
         beginVaultConnectionWatch(res.vault.device_name);
@@ -162,7 +229,7 @@ export const VaultPage: React.FC = () => {
         if (isAuto) setAutoPairing(false);
       }
     },
-    [beginVaultConnectionWatch, loadVaults],
+    [beginVaultConnectionWatch, loadVaults, refreshVaultOverview],
   );
 
   // Streamlined one-click pairing: when launched from Hearth Vault with a code in the URL,
@@ -191,6 +258,7 @@ export const VaultPage: React.FC = () => {
     setRevokingVaultId(vaultId);
     try {
       await api.revokeVault(vaultId);
+      confirmedPrimaryRef.current = null;
       setConfirmRevokeId(null);
       clearDataCache();
       pushToast("Vault revoked and disconnected");
@@ -793,6 +861,16 @@ export const VaultPage: React.FC = () => {
               </span>
             </div>
           </div>
+        ) : connected ? (
+          <div className="vault-connecting-box" role="status" data-testid="vault-syncing-state">
+            <div style={{ display: "flex", alignItems: "center", gap: 10, fontWeight: 600, fontSize: 13 }}>
+              <span className="vault-pulse-dot" aria-hidden="true" />
+              <span>Privacy Vault is online — syncing paired device details…</span>
+            </div>
+            <p style={{ margin: "6px 0 0", fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+              Your vault tunnel is already connected. Refreshing device metadata automatically.
+            </p>
+          </div>
         ) : (
           <div style={{ fontSize: 13, color: "var(--text-muted)", lineHeight: 1.6 }}>
             {isAdmin
@@ -804,6 +882,7 @@ export const VaultPage: React.FC = () => {
 
       {isAdmin &&
         !hasIncomingCode &&
+        !(!activePrimary && connected) &&
         (!activePrimary ? (
           <div className="card" style={{ padding: 20 }}>
             {provisioningWizard}
