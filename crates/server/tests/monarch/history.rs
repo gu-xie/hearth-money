@@ -3449,3 +3449,49 @@ async fn astra_r6_malformed_and_predating_combined_closing_dates_suppress_infere
         assert_eq!(acct["bulk_ready"], false, "predating closing date must block bulk for {name}: {acct}");
     }
 }
+
+#[tokio::test]
+async fn astra_r10_chained_debt_alias_inherits_root_inversion_past_skipped_middle_alias() {
+    let (_state, app) = fixture();
+    // Chain: Leaf Loan -> Middle Loan (skip_balances: true) -> Root Loan (invert_balances: true).
+    // Even though Middle Loan excludes balances and appears alphabetically after Leaf Loan,
+    // Leaf Loan must inherit Root Loan's inversion while an explicit override stays respected.
+    let input = json!({
+        "files": [csv(
+            "Date,Account,Account ID,Balance\n\
+             2024-01-31,Root Loan,mon-chain-loan,25000\n\
+             2024-03-31,Middle Loan,mon-chain-loan,22000\n\
+             2024-06-30,Leaf Loan,mon-chain-loan,19000"
+        )],
+        "mappings": {
+            "Root Loan": {"target": "new", "account_type": "loan", "invert_balances": true},
+            "Middle Loan": {"target": "source:Root Loan", "skip_balances": true},
+            "Leaf Loan": {"target": "source:Middle Loan"}
+        }
+    });
+    let plan = preview(&app, &input).await;
+    let leaf = plan["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "Leaf Loan")
+        .unwrap();
+    assert_eq!(leaf["invert_balances"], true, "{leaf}");
+    assert_eq!(leaf["latest_balance"], -1_900_000, "{leaf}");
+    assert_eq!(leaf["current_after"], -1_900_000, "{leaf}");
+    assert_eq!(leaf["bulk_ready"], true, "{leaf}");
+
+    // Explicit override on Leaf Loan (invert_balances: false) must remain respected and block bulk.
+    let mut overridden = input;
+    overridden["mappings"]["Leaf Loan"]["invert_balances"] = json!(false);
+    let plan_override = preview(&app, &overridden).await;
+    let leaf_ov = plan_override["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "Leaf Loan")
+        .unwrap();
+    assert_eq!(leaf_ov["invert_balances"], false, "{leaf_ov}");
+    assert_eq!(leaf_ov["latest_balance"], 1_900_000, "{leaf_ov}");
+    assert_eq!(leaf_ov["bulk_ready"], false, "{leaf_ov}");
+}

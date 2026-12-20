@@ -25,18 +25,42 @@ interface ClassificationBaseline {
   accounts: Map<string, AccountBaseline>;
 }
 
+function normalizeAccountKey(value: string): string {
+  return value.trim().split(/\s+/).filter(Boolean).join(" ").toLowerCase();
+}
+
+function buildCanonicalAccountLookup(
+  accounts: MonarchAccount[],
+  mappings: Record<string, AccountMapping>,
+): Map<string, string> {
+  const byKey = new Map<string, string>();
+  for (const a of accounts) {
+    const k = normalizeAccountKey(a.name);
+    if (!byKey.has(k)) byKey.set(k, a.name);
+  }
+  for (const name of Object.keys(mappings)) {
+    const k = normalizeAccountKey(name);
+    if (!byKey.has(k)) byKey.set(k, name);
+  }
+  return byKey;
+}
+
 function resolveDestinationRoot(
   name: string,
   accountMap: Map<string, MonarchAccount>,
   mappings: Record<string, AccountMapping>,
+  byKey: Map<string, string>,
 ): string {
-  let current = name;
+  let current = byKey.get(normalizeAccountKey(name)) ?? name;
   const visited = new Set<string>();
-  while (!visited.has(current)) {
-    visited.add(current);
+  while (true) {
+    const currentKey = normalizeAccountKey(current);
+    if (visited.has(currentKey)) break;
+    visited.add(currentKey);
     const target = getOwn(mappings, current)?.target ?? accountMap.get(current)?.target ?? "";
     if (!target.startsWith("source:")) break;
-    current = target.slice("source:".length);
+    const nextRaw = target.slice("source:".length);
+    current = byKey.get(normalizeAccountKey(nextRaw)) ?? nextRaw;
   }
   return current;
 }
@@ -47,11 +71,14 @@ function serializeDestinationGroup(
   mappings: Record<string, AccountMapping>,
 ): string {
   const accountMap = new Map(accounts.map((a) => [a.name, a]));
+  const byKey = buildCanonicalAccountLookup(accounts, mappings);
+  const primaryKey = normalizeAccountKey(primaryName);
   const allNames = new Set<string>(accounts.map((a) => a.name));
   for (const name of Object.keys(mappings)) allNames.add(name);
   const members: Array<[string, string, boolean, string | null]> = [];
   for (const name of allNames) {
-    if (resolveDestinationRoot(name, accountMap, mappings) !== primaryName) continue;
+    const root = resolveDestinationRoot(name, accountMap, mappings, byKey);
+    if (normalizeAccountKey(root) !== primaryKey) continue;
     const m = getOwn(mappings, name);
     const a = accountMap.get(name);
     const effectiveTarget = m?.target ?? a?.target ?? "";
@@ -433,9 +460,11 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
       // clear auto-filled closing dates on the affected root(s).
       if (changes.target !== undefined || changes.skip_balances !== undefined || changes.before !== undefined) {
         const accountMap = new Map(liveRows.map((item) => [item.name, item]));
+        const beforeByKey = buildCanonicalAccountLookup(liveRows, liveInput.mappings);
+        const afterByKey = buildCanonicalAccountLookup(liveRows, nextMappings);
         const affectedRoots = new Set<string>([
-          resolveDestinationRoot(name, accountMap, liveInput.mappings),
-          resolveDestinationRoot(name, accountMap, nextMappings),
+          resolveDestinationRoot(name, accountMap, liveInput.mappings, beforeByKey),
+          resolveDestinationRoot(name, accountMap, nextMappings, afterByKey),
         ]);
         let currentAuto = w.getLatestState().autoFilled;
         let autoChanged = false;

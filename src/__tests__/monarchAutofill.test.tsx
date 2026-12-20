@@ -2827,4 +2827,137 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
       expect(live.getAutoFilled()["Root Checking"]).toBeUndefined();
     }
   });
+
+  it("Astra R10: normalized case/whitespace alias targets (source:Closed Checking -> CLOSED CHECKING) invalidate closing dates both during and after auto-fill", async () => {
+    const makeNormalizedPlan = (): MonarchPreview => ({
+      revision: "rev-r10",
+      created_categories: [],
+      created_tags: [],
+      files: [{ name: "export.csv", kind: "balances", count: 2, needs_account: false }],
+      accounts: [
+        makeAccount({
+          name: "CLOSED  CHECKING",
+          target: "new",
+          account_type: "other",
+          balances: 5,
+          from: "2023-01-01",
+          to: "2024-02-01",
+          latest_balance: 50000,
+          current_after: 50000,
+          metadata: {
+            institution: null,
+            kind: null,
+            subtype: null,
+            status: "unknown",
+            closed_on: null,
+            suggested_closed_on: "2024-03-01",
+            closed_label: true,
+            ended_early: false,
+          },
+        }),
+        makeAccount({
+          name: "Alias Row",
+          target: "source:Closed Checking",
+          account_type: "other",
+          balances: 2,
+          latest_balance: 50000,
+          current_after: 50000,
+        }),
+      ],
+      categories: {},
+      rows: [],
+      balance_conflicts: [],
+      warnings: [],
+      blockers: [],
+      summary: emptySummary,
+    });
+
+    // Pending classification: skipping Alias Row pointing via case/whitespace-different "source:Closed Checking"
+    // must skip CLOSED  CHECKING.
+    {
+      let resolveClassify!: (value: Array<{ label: string; confidence: number } | null>) => void;
+      vi.spyOn(api, "reviewMonarch").mockImplementation(
+        () => new Promise((resolve) => { resolveClassify = resolve; }),
+      );
+      const plan = makeNormalizedPlan();
+      const live = makeLiveEdit(
+        baseInput({
+          mappings: {
+            "Alias Row": { target: "source:Closed Checking" },
+          },
+        }),
+        plan,
+      );
+      const { unmount } = render(
+        <AppProvider>
+          <LiveAccountStep
+            live={live}
+            plan={plan}
+            wizardOverrides={{
+              options: {
+                accounts: [],
+                categories: [],
+                manual_ids: [],
+                saved_imports: true,
+                decision_review: {
+                  revision: "rev-r10-dec",
+                  providers: ["Local"],
+                  mode: "single",
+                  minimum: 0.7,
+                  demo: false,
+                  structural_clues: true,
+                },
+              },
+            }}
+          />
+        </AppProvider>,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Stop" })).toBeVisible());
+
+      fireEvent.click(screen.getByRole("button", { name: /Review in bulk/i }));
+      fireEvent.change(screen.getByLabelText("Destination for Alias Row (bulk)"), { target: { value: "skip" } });
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+
+      resolveClassify([
+        { label: "checking", confidence: 0.95 },
+        { label: "closed", confidence: 0.95 },
+      ]);
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument());
+      expect(live.getInput().mappings["CLOSED  CHECKING"]).toBeUndefined();
+      unmount();
+    }
+
+    // Post-auto-fill: skipping Alias Row clears CLOSED  CHECKING's auto-filled closing date.
+    {
+      const plan = makeNormalizedPlan();
+      const live = makeLiveEdit(
+        baseInput({
+          mappings: {
+            "CLOSED  CHECKING": { target: "new", closed_on: "2024-03-01" },
+            "Alias Row": { target: "source:Closed Checking" },
+          },
+        }),
+        plan,
+        {
+          "CLOSED  CHECKING": {
+            badge: { confidence: 0.95, closedOn: "2024-03-01" },
+            fields: { closed_on: { before: undefined } },
+            created_mapping: true,
+          },
+        },
+      );
+      render(
+        <AppProvider>
+          <LiveAccountStep live={live} plan={plan} wizardOverrides={{}} />
+        </AppProvider>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: /Review in bulk/i }));
+      fireEvent.change(screen.getByLabelText("Destination for Alias Row (bulk)"), { target: { value: "skip" } });
+      expect(live.getInput().mappings["CLOSED  CHECKING"]).toBeUndefined();
+      expect(live.getAutoFilled()["CLOSED  CHECKING"]).toBeUndefined();
+    }
+  });
 });

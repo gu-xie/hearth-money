@@ -514,56 +514,83 @@ impl Plan {
             }
             self.preview.accounts.push(info);
         }
-        // Resolve aliases only after every direct destination is known. The
-        // combined history shares one tag, transaction and balance namespace.
-        for (i, label, other) in grouped {
-            let destination = self.destinations.get(&other).and_then(|(primary_idx, id)| {
-                self.targets
-                    .get(id)
-                    .filter(|target| target.create)
-                    .map(|target| (*primary_idx, target))
-            });
-            if let Some((primary_idx, target)) = destination {
-                let primary_invert = self.preview.accounts[primary_idx].invert_balances;
-                let account_type = target.account.account_type;
-                let asset_kind = AssetKind::from_subtype(target.account.account_subtype.as_deref());
-                let visibility = target.account.visibility;
-                let current_after = target.account.current_balance_cents;
-                let target_id = target.account.id.clone();
-                let info = &mut self.preview.accounts[i];
-                info.account_type = account_type;
-                info.asset_kind = asset_kind;
-                info.visibility = visibility;
-                // Untouched combined aliases inherit the primary account's
-                // balance-sign inversion when both histories share a non-negative
-                // balance convention, preventing mixed-sign debt histories.
-                let explicit_invert = input
-                    .mappings
-                    .get(&info.name)
-                    .and_then(|m| m.invert_balances);
-                if explicit_invert.is_none()
-                    && info.balances > 0
-                    && !info.skip_balances
-                    && primary_invert
-                    && info.latest_balance.is_none_or(|b| b >= 0)
-                {
-                    info.invert_balances = true;
-                    if let Some(bal) = info.latest_balance.as_mut() {
-                        *bal = -*bal;
-                    }
-                }
-                info.current_after = Some(current_after);
-                self.destinations.insert(label, (i, target_id));
-            } else {
-                let info = &mut self.preview.accounts[i];
-                self.preview.blockers.push(format!(
-                    "Choose a new manual account to combine with {}, or select a bank directly.",
-                    info.name
-                ));
-                info.target = None;
-                info.excluded_rows = info.transactions;
-                self.preview.summary.balance_excluded += info.balances;
+        // Track the ultimate root account index for each newly created destination
+        // so chained aliases (C -> B -> A) inherit sign inversion from A even if
+        // an intermediate alias B skips balances.
+        let mut root_by_target_id: HashMap<String, usize> = HashMap::new();
+        for &(idx, ref target_id) in self.destinations.values() {
+            if self.targets.get(target_id).is_some_and(|t| t.create) {
+                root_by_target_id.entry(target_id.clone()).or_insert(idx);
             }
+        }
+        // Resolve aliases iteratively so chained aliases (C -> B -> A) resolve
+        // regardless of source ordering.
+        let mut pending_grouped = grouped;
+        loop {
+            let mut unresolved = Vec::new();
+            let mut progressed = false;
+            for (i, label, other) in pending_grouped {
+                let destination = self.destinations.get(&other).and_then(|(parent_idx, id)| {
+                    self.targets
+                        .get(id)
+                        .filter(|target| target.create)
+                        .map(|target| (*parent_idx, target))
+                });
+                if let Some((parent_idx, target)) = destination {
+                    let root_idx = root_by_target_id
+                        .get(&target.account.id)
+                        .copied()
+                        .unwrap_or(parent_idx);
+                    let root_invert = self.preview.accounts[root_idx].invert_balances;
+                    let account_type = target.account.account_type;
+                    let asset_kind =
+                        AssetKind::from_subtype(target.account.account_subtype.as_deref());
+                    let visibility = target.account.visibility;
+                    let current_after = target.account.current_balance_cents;
+                    let target_id = target.account.id.clone();
+                    let info = &mut self.preview.accounts[i];
+                    info.account_type = account_type;
+                    info.asset_kind = asset_kind;
+                    info.visibility = visibility;
+                    // Untouched combined aliases inherit the ultimate destination's
+                    // balance-sign inversion when both histories share a non-negative
+                    // balance convention, preventing mixed-sign debt histories.
+                    let explicit_invert = input
+                        .mappings
+                        .get(&info.name)
+                        .and_then(|m| m.invert_balances);
+                    if explicit_invert.is_none()
+                        && info.balances > 0
+                        && !info.skip_balances
+                        && root_invert
+                        && info.latest_balance.is_none_or(|b| b >= 0)
+                    {
+                        info.invert_balances = true;
+                        if let Some(bal) = info.latest_balance.as_mut() {
+                            *bal = -*bal;
+                        }
+                    }
+                    info.current_after = Some(current_after);
+                    self.destinations.insert(label, (i, target_id));
+                    progressed = true;
+                } else {
+                    unresolved.push((i, label, other));
+                }
+            }
+            if !progressed {
+                for (i, _, _) in unresolved {
+                    let info = &mut self.preview.accounts[i];
+                    self.preview.blockers.push(format!(
+                        "Choose a new manual account to combine with {}, or select a bank directly.",
+                        info.name
+                    ));
+                    info.target = None;
+                    info.excluded_rows = info.transactions;
+                    self.preview.summary.balance_excluded += info.balances;
+                }
+                break;
+            }
+            pending_grouped = unresolved;
         }
         // Some exports contain the same Monarch account under two names.
         // Do not count it twice just because the user renamed it mid-export.
