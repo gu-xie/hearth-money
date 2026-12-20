@@ -247,6 +247,7 @@ struct ConnectionPurgePreviewResponse {
     account_count: i64,
     transaction_count: i64,
     balance_count: i64,
+    recurring_series_count: i64,
     linked_joint_account_count: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     purge_blocked_reason: Option<String>,
@@ -305,7 +306,25 @@ fn compute_purge_preview_revision(
         .query_map([connection_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let bytes = serde_json::to_vec(&(connection_id, accounts, transactions, balances, links))?;
+    let mut rec_stmt = conn.prepare(
+        "SELECT r.id, r.account_id, r.updated_at
+         FROM recurring_series r
+         JOIN accounts a ON a.id = r.account_id
+         WHERE a.connection_id = ?1
+         ORDER BY r.id ASC",
+    )?;
+    let recurring_series: Vec<(String, Option<String>, String)> = rec_stmt
+        .query_map([connection_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let bytes = serde_json::to_vec(&(
+        connection_id,
+        accounts,
+        transactions,
+        balances,
+        links,
+        recurring_series,
+    ))?;
     Ok(hex::encode(Sha256::digest(bytes)))
 }
 
@@ -385,6 +404,13 @@ async fn connection_purge_preview(
         rusqlite::params![&id, &user.id],
         |r| r.get(0),
     )?;
+    let recurring_series_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM recurring_series r
+         JOIN accounts a ON a.id = r.account_id
+         WHERE a.connection_id = ?1 AND (a.visibility = 'shared' OR a.owner_user_id = ?2)",
+        rusqlite::params![&id, &user.id],
+        |r| r.get(0),
+    )?;
     let linked_joint_account_count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM connection_account_links l
          JOIN accounts a ON a.id = l.account_id
@@ -402,6 +428,7 @@ async fn connection_purge_preview(
         account_count,
         transaction_count,
         balance_count,
+        recurring_series_count,
         linked_joint_account_count,
         purge_blocked_reason,
         accounts,
@@ -1393,6 +1420,9 @@ fn find_cross_connection_duplicate(
         }
         let name_matches =
             !inc_label.is_empty() && inc_label.len() >= 4 && inc_label == cand_provider_label;
+        // H55: Conservative privacy preservation also matches short legitimate provider labels
+        // (e.g. `HSA`, `IRA`, `CD`) while keeping the 4-character floor for automatic linking.
+        let privacy_name_matches = !inc_label.is_empty() && inc_label == cand_provider_label;
 
         let mask_matches = matches!((&inc_mask, &cand_mask), (Some(a), Some(b)) if a == b);
         let bal_close = balances_close(acct.current_balance_cents, cand.current_balance_cents);
@@ -1402,10 +1432,10 @@ fn find_cross_connection_duplicate(
             0
         };
 
-        // H51: Conservative same-owner privacy evidence is calculated independently of strict
+        // H51/H55: Conservative same-owner privacy evidence is calculated independently of strict
         // automatic-linking criteria (e.g. maskless account whose inferred type changed on
-        // balance-sign flip still matches via institution + specific provider label).
-        if is_own_private && (mask_matches || name_matches || tx_overlap >= 2) {
+        // balance-sign flip or short provider label like `HSA`/`IRA`).
+        if is_own_private && (mask_matches || privacy_name_matches || tx_overlap >= 2) {
             any_matched_private = true;
             private_matches += 1;
         }
@@ -1433,16 +1463,22 @@ fn find_cross_connection_duplicate(
         }
     }
 
-    // H45: Also evaluate detached same-owner retained/separated private link markers for
-    // conservative privacy evidence so a deleted private account reappearing under a
-    // replacement or additional external ID never defaults to Shared or reattaches to Shared.
+    // H45/H55/H56: Also evaluate both detached same-owner retained/separated private link
+    // markers AND live same-owner links pointing to a private account so deleted private
+    // accounts or rotated secondary external IDs never default to Shared or reattach to Shared.
     {
         let mut marker_stmt = conn.prepare(
-            "SELECT l.source_name, l.source_institution, l.source_mask
+            "SELECT l.source_name,
+                    COALESCE(NULLIF(l.source_institution, ''), a.institution_name),
+                    l.source_mask
              FROM connection_account_links l
              JOIN connections c ON c.id = l.connection_id
+             LEFT JOIN accounts a ON a.id = l.account_id
              WHERE c.owner_user_id = ?1
-               AND l.match_reason IN ('retained_private', 'user_separated_private')",
+               AND (
+                 l.match_reason IN ('retained_private', 'user_separated_private')
+                 OR (l.action = 'linked' AND a.visibility = 'private' AND a.owner_user_id = ?1)
+               )",
         )?;
         let markers: Vec<(Option<String>, Option<String>, Option<String>)> = marker_stmt
             .query_map([&record.owner_user_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -1465,7 +1501,7 @@ fn find_cross_connection_duplicate(
             }
             let marker_label = normalize_account_label(src_name.as_deref().unwrap_or(""));
             let mask_ok = matches!((&inc_mask, &marker_mask), (Some(a), Some(b)) if a == b);
-            let name_ok = !inc_label.is_empty() && inc_label.len() >= 4 && inc_label == marker_label;
+            let name_ok = !inc_label.is_empty() && inc_label == marker_label;
             if mask_ok || name_ok {
                 any_matched_private = true;
                 break;

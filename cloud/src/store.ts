@@ -710,7 +710,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
          ON pv.household_id = h.id AND pv.is_primary = TRUE AND pv.revoked_at IS NULL
        LEFT JOIN ai_usage_monthly ai
          ON ai.household_id = h.id AND ai.year_month = $1
-       WHERE h.deleted_at IS NULL
+       WHERE h.deleted_at IS NULL AND CLOCK_TIMESTAMP() IS NOT NULL
        ORDER BY h.created_at DESC`,
       [yearMonth],
     );

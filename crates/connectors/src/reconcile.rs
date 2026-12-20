@@ -306,7 +306,14 @@ pub fn plan_reconciliation(
     incoming: &[ConnectorTransaction],
     config: &ReconcileConfig,
 ) -> ReconcilePlan {
-    plan_with_imports(account_id, existing, incoming, config, &HashSet::new())
+    plan_with_imports(
+        account_id,
+        existing,
+        incoming,
+        config,
+        &HashSet::new(),
+        &HashSet::new(),
+    )
 }
 
 fn plan_with_imports(
@@ -315,6 +322,7 @@ fn plan_with_imports(
     incoming: &[ConnectorTransaction],
     config: &ReconcileConfig,
     imported: &HashSet<String>,
+    removed_external_ids: &HashSet<&str>,
 ) -> ReconcilePlan {
     // Index once. A bank refresh after importing years of history must not
     // fingerprint the whole ledger again for every new charge.
@@ -475,6 +483,32 @@ fn plan_with_imports(
             }
         }
 
+        // H57: When the provider explicitly removed a matching pending transaction in this
+        // same incremental batch (strong settlement evidence, e.g. Plaid `added: [B], removed: [P]`),
+        // defer `inc` to Pass 2 Stage 2 pending promotion so an unbound historical/manual posted
+        // purchase on the same day cannot hijack the settlement and lose P's annotations.
+        let has_removed_pending_settlement = !inc.is_pending
+            && !removed_external_ids.is_empty()
+            && pending.iter().any(|&ex| {
+                !matched_existing_ids.contains(&ex.id)
+                    && ex
+                        .external_id
+                        .as_deref()
+                        .is_some_and(|id| removed_external_ids.contains(id))
+                    && inc.currency == ex.currency
+                    && days_between(&ex.posted_date, &inc.posted_date)
+                        .is_some_and(|d| d <= config.pending_date_window_days)
+                    && amount_matches_pending(ex.amount_cents, inc.amount_cents, config)
+                    && merchant_similarity(&ex.merchant_name, &inc.merchant_name)
+                        .max(merchant_similarity(&ex.raw_name, &inc.raw_name))
+                        .max(merchant_similarity(&ex.merchant_name, &inc.raw_name))
+                        .max(merchant_similarity(&ex.raw_name, &inc.merchant_name))
+                        >= config.min_merchant_similarity
+            });
+        if has_removed_pending_settlement {
+            continue;
+        }
+
         // Same-state Stage 3a/3b reservation strictly for unbound historical rows (`external_id IS NULL`)
         // so feed-handoff backfill stays order-independent (H48) without stealing pending settlement
         // when a different active provider ID already exists on the same day (H52).
@@ -606,8 +640,9 @@ fn plan_with_imports(
 
         // Stage 2: Pending-to-posted fuzzy match (same account, existing is_pending=true,
         // ±5 days, exact or tip-tolerant amount, normalized merchant similarity).
+        // Prefer pending rows explicitly listed in `removed_external_ids` for this batch (H57).
         if !inc.is_pending {
-            let mut best_pending: Option<(&Transaction, f64, i64)> = None;
+            let mut best_pending: Option<(&Transaction, bool, f64, i64)> = None;
             for &ex in &pending {
                 if inc.currency != ex.currency || matched_existing_ids.contains(&ex.id) {
                     continue;
@@ -628,20 +663,26 @@ fn plan_with_imports(
                 if sim < config.min_merchant_similarity {
                     continue;
                 }
+                let is_removed = ex
+                    .external_id
+                    .as_deref()
+                    .is_some_and(|id| removed_external_ids.contains(id));
 
                 let is_better = match best_pending {
                     None => true,
-                    Some((_, best_sim, best_days)) => {
-                        sim > best_sim + 1e-6
-                            || ((sim - best_sim).abs() <= 1e-6 && day_diff < best_days)
+                    Some((_, best_removed, best_sim, best_days)) => {
+                        (is_removed && !best_removed)
+                            || (is_removed == best_removed
+                                && (sim > best_sim + 1e-6
+                                    || ((sim - best_sim).abs() <= 1e-6 && day_diff < best_days)))
                     }
                 };
                 if is_better {
-                    best_pending = Some((ex, sim, day_diff));
+                    best_pending = Some((ex, is_removed, sim, day_diff));
                 }
             }
 
-            if let Some((ex, _, _)) = best_pending {
+            if let Some((ex, _, _, _)) = best_pending {
                 matched_existing_ids.insert(ex.id.clone());
                 summary.promoted_pending += 1;
                 decisions_by_row[row] = Some(ReconcileDecision {
@@ -816,7 +857,19 @@ pub fn apply_reconciliation_to_db(
         )?
         .query_map([account_id], |r| r.get(0))?
         .collect::<Result<HashSet<String>, _>>()?;
-    let plan = plan_with_imports(account_id, &existing, incoming, config, &imported);
+    let removed_set: HashSet<&str> = removed_external_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let plan = plan_with_imports(
+        account_id,
+        &existing,
+        incoming,
+        config,
+        &imported,
+        &removed_set,
+    );
     let now = Utc::now().to_rfc3339();
 
     for decision in &plan.decisions {

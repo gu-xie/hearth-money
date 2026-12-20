@@ -1918,9 +1918,20 @@ export const AccountsPage: React.FC = () => {
                         <strong>{currentPreview.account_count}</strong>{" "}
                         {currentPreview.account_count === 1 ? "account" : "accounts"},{" "}
                         <strong>{currentPreview.transaction_count}</strong>{" "}
-                        {currentPreview.transaction_count === 1 ? "transaction" : "transactions"}, and{" "}
-                        <strong>{currentPreview.balance_count}</strong> balance{" "}
-                        {currentPreview.balance_count === 1 ? "snapshot" : "snapshots"} synced by this feed.
+                        {currentPreview.transaction_count === 1 ? "transaction" : "transactions"},{" "}
+                        {(currentPreview.recurring_series_count ?? 0) > 0 ? (
+                          <>
+                            <strong>{currentPreview.balance_count}</strong> balance{" "}
+                            {currentPreview.balance_count === 1 ? "snapshot" : "snapshots"}, and{" "}
+                            <strong>{currentPreview.recurring_series_count}</strong> recurring{" "}
+                            {currentPreview.recurring_series_count === 1 ? "series" : "series"} synced by this feed.
+                          </>
+                        ) : (
+                          <>
+                            and <strong>{currentPreview.balance_count}</strong> balance{" "}
+                            {currentPreview.balance_count === 1 ? "snapshot" : "snapshots"} synced by this feed.
+                          </>
+                        )}
                       </>
                     ) : (
                       <span>

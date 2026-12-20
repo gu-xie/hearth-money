@@ -1,8 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
 import { setDemoAdapterMode } from "../contracts/api";
+import type { CloudVaultInfo } from "../contracts/types";
 import { AppProvider, useApp } from "../state/AppContext";
+import { VaultPage } from "../ui/vault/VaultPairPage";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -1209,6 +1211,7 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
     let vaultCalls = 0;
     let resolveOrdinary1: ((res: Response) => void) | null = null;
     let resolveForcedWatch: ((res: Response) => void) | null = null;
+    let resolveUpdatePoll: ((res: Response) => void) | null = null;
     let onlineNow = false;
 
     vi.stubGlobal(
@@ -1235,6 +1238,16 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
             }),
           );
         }
+        if (url.includes("/vaults/v-m43/update")) {
+          return Promise.resolve(
+            jsonResponse({
+              ok: true,
+              status: "updating",
+              target_version: "0.15.0",
+              message: "Updating Hearth Vault to v0.15.0…",
+            }),
+          );
+        }
         if (url.includes("/vaults")) {
           vaultCalls += 1;
           if (vaultCalls === 2) {
@@ -1245,6 +1258,11 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
           if (vaultCalls === 3) {
             return new Promise<Response>((resolve) => {
               resolveForcedWatch = resolve;
+            });
+          }
+          if (vaultCalls === 5) {
+            return new Promise<Response>((resolve) => {
+              resolveUpdatePoll = resolve;
             });
           }
           return Promise.resolve(
@@ -1314,9 +1332,125 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
     expect(ordinaryRes2?.connected).toBe(true);
     await waitFor(() => expect(screen.getByTestId("m43-connected")).toHaveTextContent("true"));
 
-    // 6. M41: Stopping watcher during active update resets vaultUpdateProgress to idle
-    void ctxRef!.triggerVaultUpdate("v-m43");
-    ctxRef!.stopVaultConnectionWatch();
+    // 6. M41 & M44: Wait until remote update actually enters `"updating"` and starts polling,
+    // then cancel via `stopVaultConnectionWatch()`, verify `"idle"`, and confirm resolving
+    // the superseded update poll leaves phase `"idle"` (never transitions to `"completed"`).
+    await act(async () => {
+      await ctxRef!.triggerVaultUpdate("v-m43");
+    });
+    await waitFor(() => expect(screen.getByTestId("m43-update-phase")).toHaveTextContent("updating"));
+    await waitFor(() => expect(resolveUpdatePoll).not.toBeNull(), { timeout: 3500 });
+
+    act(() => {
+      ctxRef!.stopVaultConnectionWatch();
+    });
     await waitFor(() => expect(screen.getByTestId("m43-update-phase")).toHaveTextContent("idle"));
+
+    resolveUpdatePoll!(
+      jsonResponse({
+        connected: true,
+        vaults: [
+          {
+            id: "v-m43",
+            household_id: "hh-1",
+            device_name: "M43 Mac",
+            os: "macos",
+            app_version: "0.15.0",
+            is_outdated: false,
+            is_primary: true,
+            last_seen_at: "2026-12-20T00:05:00Z",
+            revoked_at: null,
+            created_at: "2026-12-20T00:00:00Z",
+            connected: true,
+          },
+        ],
+      }),
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("m43-update-phase")).toHaveTextContent("idle");
+  });
+
+  it("H59: auto-confirms a pairing code delivered via same-tab hash navigation without reloading", async () => {
+    setDemoAdapterMode(false);
+    window.location.hash = "#/vault";
+    const confirmedCodes: string[] = [];
+    let pairedVault: CloudVaultInfo | null = null;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/auth/status")) {
+          return Promise.resolve(
+            jsonResponse({
+              edition: "saas",
+              auth_mode: "google_oauth",
+              setup_required: false,
+              vault_locked: false,
+              demo_mode: false,
+              current_user: {
+                id: "u1",
+                email: "alex@example.com",
+                display_name: "Alex",
+                role: "admin",
+                platform_role: "user",
+                created_at: "2026-12-01T00:00:00Z",
+                updated_at: "2026-12-01T00:00:00Z",
+              },
+            }),
+          );
+        }
+        if (url.includes("/vaults/pair/confirm") && init?.method === "POST") {
+          const body = JSON.parse(String(init.body ?? "{}")) as { code?: string };
+          if (body.code) confirmedCodes.push(body.code);
+          pairedVault = {
+            id: "v-h59",
+            household_id: "hh-1",
+            device_name: "Same-Tab Mac",
+            os: "macos",
+            app_version: "0.15.0",
+            is_primary: true,
+            last_seen_at: "2026-12-20T00:00:00Z",
+            revoked_at: null,
+            created_at: "2026-12-20T00:00:00Z",
+            connected: true,
+          };
+          return Promise.resolve(jsonResponse({ vault: pairedVault }));
+        }
+        if (url.includes("/vaults")) {
+          return Promise.resolve(
+            jsonResponse({
+              connected: Boolean(pairedVault),
+              vaults: pairedVault ? [pairedVault] : [],
+            }),
+          );
+        }
+        return Promise.resolve(jsonResponse({}));
+      }),
+    );
+
+    render(
+      <AppProvider initialRoute="vault">
+        <VaultPage />
+      </AppProvider>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText(/No Privacy Vault is paired yet/i)).toBeInTheDocument(),
+    );
+    expect(confirmedCodes).toEqual([]);
+
+    // Same-tab navigation to the verification URL while VaultPage stays mounted
+    await act(async () => {
+      window.location.hash = "#/vault/pair?code=SAME-TAB1";
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+
+    await waitFor(() => expect(confirmedCodes).toEqual(["SAME-TAB1"]));
+    await waitFor(() => expect(screen.getByText("Same-Tab Mac")).toBeInTheDocument());
+    expect(window.location.hash).toBe("#/vault");
   });
 });

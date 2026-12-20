@@ -5761,3 +5761,492 @@ async fn test_astra_round10_h50_to_h54_and_m40() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn test_astra_round11_h55_to_h58_and_m45() {
+    let (state, app, cookie_admin, cookie_member) = setup_household_with_two_users().await;
+    let feeds: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_fake_simplefin(Arc::clone(&feeds)).await;
+
+    // --- H55: Short maskless account names (`HSA`) preserve privacy across ID rotation & deletion ---
+    feeds.lock().unwrap().insert(
+        "h55_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h55-orig",
+                "name": "HSA",
+                "currency": "USD",
+                "balance": "1500.00",
+                "balance-date": 1739577600,
+                "org": { "name": "HealthEquity", "domain": "healthequity.com" },
+                "transactions": [{
+                    "id": "h55-tx-old",
+                    "posted": 1739491200,
+                    "amount": "-40.00",
+                    "description": "CLINIC VISIT"
+                }]
+            }]
+        }),
+    );
+    let (_, _, c_h55) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Admin HSA",
+            "credentials": { "access_url": format!("{base_url}/feed/h55_feed") }
+        })),
+    )
+    .await;
+    let h55_conn = c_h55["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h55_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h55_acct_id: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h55_conn], |r| r.get(0))
+        .unwrap();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h55_acct_id}"),
+        Some(&cookie_admin),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Rotate external ID, flip balance negative, return only new transactions
+    feeds.lock().unwrap().insert(
+        "h55_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h55-rotated",
+                "name": "HSA",
+                "currency": "USD",
+                "balance": "-125.00",
+                "balance-date": 1739664000,
+                "org": { "name": "HealthEquity", "domain": "healthequity.com" },
+                "transactions": [{
+                    "id": "h55-tx-new",
+                    "posted": 1739664000,
+                    "amount": "-125.00",
+                    "description": "PHARMACY RX"
+                }]
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h55_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, member_txs) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_member), None).await;
+    assert!(
+        !member_txs.to_string().contains("PHARMACY RX"),
+        "H55: rotated short-named HSA private account must stay invisible to member: {member_txs}"
+    );
+    // Also delete both HSA accounts so only detached `retained_private` markers remain, then rotate again
+    let h55_all_accts: Vec<String> = {
+        let db = state.lock_db().unwrap();
+        let mut s = db.conn().prepare("SELECT id FROM accounts WHERE connection_id = ?1").unwrap();
+        s.query_map([&h55_conn], |r| r.get(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    for aid in h55_all_accts {
+        let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/accounts/{aid}"), Some(&cookie_admin), None).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    feeds.lock().unwrap().insert(
+        "h55_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h55-after-del",
+                "name": "HSA",
+                "currency": "USD",
+                "balance": "800.00",
+                "balance-date": 1739750400,
+                "org": { "name": "HealthEquity", "domain": "healthequity.com" },
+                "transactions": [{
+                    "id": "h55-tx-after-del",
+                    "posted": 1739750400,
+                    "amount": "-60.00",
+                    "description": "DENTAL COPAY"
+                }]
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h55_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, member_txs2) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_member), None).await;
+    assert!(
+        !member_txs2.to_string().contains("DENTAL COPAY"),
+        "H55: deleted short-named HSA marker must keep rotated replacement private: {member_txs2}"
+    );
+
+    // --- H56: Live private secondary link preserves privacy when its external ID rotates ---
+    feeds.lock().unwrap().insert(
+        "h56_primary".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h56-p1",
+                "name": "Everyday Checking",
+                "currency": "USD",
+                "balance": "2400.00",
+                "balance-date": 1739577600,
+                "org": { "name": "RegionBank", "domain": "regionbank.example" },
+                "transactions": [
+                    { "id": "h56-p-t1", "posted": 1739404800, "amount": "-31.50", "description": "LOCAL MARKET" },
+                    { "id": "h56-p-t2", "posted": 1739491200, "amount": "-14.25", "description": "BAKERY SHOP" }
+                ]
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "h56_secondary".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h56-s1",
+                "name": "Personal Spending",
+                "currency": "USD",
+                "balance": "2400.00",
+                "balance-date": 1739577600,
+                "org": { "name": "RegionBank", "domain": "regionbank.example" },
+                "transactions": [
+                    { "id": "h56-s-t1", "posted": 1739404800, "amount": "-31.50", "description": "LOCAL MARKET" },
+                    { "id": "h56-s-t2", "posted": 1739491200, "amount": "-14.25", "description": "BAKERY SHOP" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h56_p) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H56 Primary",
+            "credentials": { "access_url": format!("{base_url}/feed/h56_primary") }
+        })),
+    )
+    .await;
+    let h56_p_conn = c_h56_p["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h56_p_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h56_p_acct: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h56_p_conn], |r| r.get(0))
+        .unwrap();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h56_p_acct}"),
+        Some(&cookie_admin),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (_, _, c_h56_s) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H56 Secondary",
+            "credentials": { "access_url": format!("{base_url}/feed/h56_secondary") }
+        })),
+    )
+    .await;
+    let h56_s_conn = c_h56_s["id"].as_str().unwrap().to_string();
+    let (st, _, sync_s1) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h56_s_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sync_s1["deduplicated_accounts"].as_u64(), Some(1));
+
+    // Now rotate secondary external ID while keeping "Personal Spending" and returning only new transactions
+    feeds.lock().unwrap().insert(
+        "h56_secondary".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h56-s2-rotated",
+                "name": "Personal Spending",
+                "currency": "USD",
+                "balance": "2300.00",
+                "balance-date": 1739750400,
+                "org": { "name": "RegionBank", "domain": "regionbank.example" },
+                "transactions": [
+                    { "id": "h56-s-t3", "posted": 1739750400, "amount": "-99.00", "description": "SECRET PRIVATE PURCHASE" }
+                ]
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h56_s_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, member_accts_h56) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_member), None).await;
+    assert!(
+        !member_accts_h56.to_string().contains("Personal Spending"),
+        "H56: rotated live private secondary link must stay private: {member_accts_h56}"
+    );
+    let (_, _, member_txs_h56) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_member), None).await;
+    assert!(
+        !member_txs_h56.to_string().contains("SECRET PRIVATE PURCHASE"),
+        "H56: transactions on rotated live private secondary link must stay invisible to member: {member_txs_h56}"
+    );
+
+    // --- H57: Unbound historical posted purchase must NOT consume a removed-pending settlement ---
+    {
+        use hearth_connectors::reconcile::{apply_reconciliation_to_db, ReconcileConfig};
+        use hearth_connectors::ConnectorTransaction;
+
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let admin_id: String = conn
+            .query_row("SELECT id FROM users WHERE role = 'admin' LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let now = "2026-04-02T12:00:00Z";
+        conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, account_type, institution_name, currency, current_balance_cents, is_hidden, created_at, updated_at)
+             VALUES ('a-h57', ?1, 'shared', 'H57 Card', 'credit', 'Chase', 'USD', -2000, 0, ?2, ?2)",
+            rusqlite::params![&admin_id, now],
+        )
+        .unwrap();
+        // Existing unbound posted purchase A (external_id = NULL, e.g. handoff or manual entry)
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, is_pending, is_reviewed, is_hidden, is_transfer, user_locked_category, created_at, updated_at)
+             VALUES ('t-h57-unbound-a', 'a-h57', NULL, 'fp-h57-a', '2026-04-02', -1000, 'USD', 'CORNER CAFE', 'Corner Cafe', 'manual prior coffee', 0, 1, 0, 0, 0, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        // Existing pending purchase P from previous day with user annotation
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, is_pending, is_reviewed, is_hidden, is_transfer, user_locked_category, created_at, updated_at)
+             VALUES ('t-h57-pending-p', 'a-h57', 'plaid-h57-p', 'fp-h57-p', '2026-04-01', -1000, 'USD', 'CORNER CAFE', 'Corner Cafe', 'pending client coffee', 1, 1, 0, 0, 0, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+
+        let inc_b = vec![ConnectorTransaction {
+            external_id: Some("plaid-h57-b".to_string()),
+            account_external_id: "plaid-acct-h57".to_string(),
+            posted_date: "2026-04-02".to_string(),
+            authorized_date: Some("2026-04-01".to_string()),
+            amount_cents: -1000,
+            currency: "USD".to_string(),
+            raw_name: "CORNER CAFE".to_string(),
+            merchant_name: "Corner Cafe".to_string(),
+            is_pending: false,
+            category_hint: None,
+            notes: None,
+            tags: vec![],
+        }];
+        let removed = vec!["plaid-h57-p".to_string()];
+        let summary = apply_reconciliation_to_db(
+            conn,
+            "a-h57",
+            &inc_b,
+            &removed,
+            &ReconcileConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(summary.promoted_pending, 1, "H57: B must promote removed pending P: {summary:?}");
+        assert_eq!(summary.removed, 0, "H57: promoted pending P must not be deleted by removal loop");
+
+        let rows: Vec<(String, Option<String>, i64, String)> = conn
+            .prepare("SELECT id, external_id, is_pending, notes FROM transactions WHERE account_id = 'a-h57' ORDER BY id ASC")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("t-h57-pending-p".to_string(), Some("plaid-h57-b".to_string()), 0, "pending client coffee".to_string()),
+                ("t-h57-unbound-a".to_string(), None, 0, "manual prior coffee".to_string()),
+            ],
+            "H57: both purchases must survive with P promoted to B and A untouched: {rows:?}"
+        );
+    }
+
+    // --- H58: Same-feed Undo must NOT overwrite another member's newer edits on reimported row ---
+    feeds.lock().unwrap().insert(
+        "h58_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h58",
+                "name": "H58 Shared Checking 7788",
+                "currency": "USD",
+                "balance": "900.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Chase", "domain": "chase.com" },
+                "transactions": [{
+                    "id": "h58-tx-1",
+                    "posted": 1739491200,
+                    "amount": "-42.00",
+                    "description": "SHARED GROCER"
+                }]
+            }]
+        }),
+    );
+    let (_, _, c_h58) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H58 Shared Feed",
+            "credentials": { "access_url": format!("{base_url}/feed/h58_feed") }
+        })),
+    )
+    .await;
+    let h58_conn = c_h58["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h58_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (h58_acct, h58_tx_orig): (String, String) = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT t.account_id, t.id FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE a.connection_id = ?1",
+            [&h58_conn],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    // Create a tag for Sam to apply after reimport
+    let (st, _, sam_tag) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tags",
+        Some(&cookie_member),
+        Some(json!({ "name": "sam-reimbursed", "color": "#22c55e" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let sam_tag_id = sam_tag["id"].as_str().unwrap().to_string();
+
+    // 1. Alex deletes the transaction from the shared account
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/transactions/{h58_tx_orig}"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    // 2. Same feed reimports it under its original external_id
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h58_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h58_tx_reimported: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT id FROM transactions WHERE account_id = ?1 AND external_id = 'h58-tx-1'",
+            [&h58_acct],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // 3. Sam adds a new note, category, and tag to the reimported transaction
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/transactions/{h58_tx_reimported}"),
+        Some(&cookie_member),
+        Some(json!({
+            "notes": "Sam's newer note",
+            "category_id": "cat-groceries",
+            "tag_ids": [sam_tag_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // 4. Alex invokes Undo -> MUST return 409 Conflict, keep Sam's edits, and NOT consume Alex's Undo record!
+    let (st, _, undo_conflict) = send_json(&app, Method::POST, "/api/v1/undo", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::CONFLICT, "H58: Undo must return 409 when reimported row has newer edits: {undo_conflict}");
+    let (kept_notes, kept_cat, kept_tags, unconsumed_delete_ops): (String, Option<String>, i64, i64) = {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let (n, c): (String, Option<String>) = conn
+            .query_row(
+                "SELECT notes, category_id FROM transactions WHERE id = ?1",
+                [&h58_tx_reimported],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let tc: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM transaction_tags WHERE transaction_id = ?1 AND tag_id = ?2",
+                rusqlite::params![&h58_tx_reimported, &sam_tag_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let uo: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM op_log WHERE entity_type = 'transaction' AND entity_id = ?1 AND op_kind = 'delete' AND undone_at IS NULL",
+                [&h58_tx_orig],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (n, c, tc, uo)
+    };
+    assert_eq!(kept_notes, "Sam's newer note");
+    assert_eq!(kept_cat.as_deref(), Some("cat-groceries"));
+    assert_eq!(kept_tags, 1);
+    assert_eq!(unconsumed_delete_ops, 1, "H58: conflicted Undo must not consume Alex's delete op_log entry");
+
+    // --- M45: Purge preview revision includes affected recurring_series and discloses count ---
+    let (st, _, prev1) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/connections/{h58_conn}/purge-preview"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(prev1["recurring_series_count"].as_i64(), Some(0));
+    let rev_before = prev1["preview_revision"].as_str().unwrap().to_string();
+
+    // Insert a recurring series tied to h58_acct (as `/api/v1/recurring/detect` does)
+    state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .execute(
+            "INSERT INTO recurring_series (id, merchant_name, account_id, cadence, expected_amount_cents, last_amount_cents, next_expected_date, status, created_at, updated_at)
+             VALUES ('rec-m45', 'SHARED GROCER', ?1, 'monthly', -4200, -4200, '2026-05-01', 'active', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')",
+            [&h58_acct],
+        )
+        .unwrap();
+
+    // Submitting stale preview_revision MUST fail with 409 Conflict!
+    let (st, _, stale_purge) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/connections/{h58_conn}?purge=true&preview_revision={rev_before}"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "M45: newly detected recurring series must invalidate purge preview revision: {stale_purge}");
+
+    // Refreshed preview discloses recurring_series_count = 1 and returns a new revision
+    let (st, _, prev2) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/connections/{h58_conn}/purge-preview"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(prev2["recurring_series_count"].as_i64(), Some(1));
+    assert_ne!(prev2["preview_revision"].as_str().unwrap(), rev_before);
+
+    server_handle.abort();
+}

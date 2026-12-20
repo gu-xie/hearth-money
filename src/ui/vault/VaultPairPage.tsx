@@ -3,7 +3,12 @@ import { api, ApiError } from "../../contracts/api";
 import type { CloudVaultInfo, LatestVaultRelease } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
 import { clearDataCache } from "../../state/dataCache";
-import { clearPendingPairCode, readPendingPairCode } from "../../utils/pairing";
+import {
+  clearPendingPairCode,
+  readPendingPairCode,
+  readUrlPairCode,
+  savePendingPairCode,
+} from "../../utils/pairing";
 import { Icon } from "../shared/Icon";
 import { ReleaseNotesMarkdown } from "../shared/ReleaseNotesMarkdown";
 import { ResetVaultCard } from "../settings/ResetVaultCard";
@@ -337,6 +342,26 @@ export const VaultPage: React.FC = () => {
     },
     [beginVaultConnectionWatch, clearOptimisticPrimary, refreshVaultOverview],
   );
+
+  // H59: Pick up pairing codes delivered via same-tab navigation (e.g. `#/vault` ->
+  // `#/vault/pair?code=XXXX-YYYY`) without requiring a page reload, while retaining the
+  // `autoPairedCodeRef` duplicate-confirmation guard.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const syncUrlPairCode = () => {
+      const nextCode = readUrlPairCode();
+      if (!nextCode) return;
+      savePendingPairCode(nextCode);
+      setIncomingCode((prev) => (prev === nextCode ? prev : nextCode));
+      setCode((prev) => (prev === nextCode ? prev : nextCode));
+    };
+    window.addEventListener("hashchange", syncUrlPairCode);
+    window.addEventListener("popstate", syncUrlPairCode);
+    return () => {
+      window.removeEventListener("hashchange", syncUrlPairCode);
+      window.removeEventListener("popstate", syncUrlPairCode);
+    };
+  }, []);
 
   // Streamlined one-click pairing: when launched from Hearth Vault with a code in the URL,
   // automatically confirm and establish the connection without requiring an extra click.

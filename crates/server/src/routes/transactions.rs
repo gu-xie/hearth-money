@@ -1167,9 +1167,57 @@ async fn undo_last_operation(
                         });
                     match (same_feed, existing_same_ext_id) {
                         (true, Some(existing_id)) => {
-                            // H53: The same provider already reimported this purchase before Undo.
-                            // Reconcile the deleted snapshot's user edits onto the existing synced row
-                            // instead of inserting a duplicate ID-less copy!
+                            // H53/H58: The same provider already reimported this purchase before Undo.
+                            // Refuse to overwrite newer user edits (including edits made by another
+                            // household member on a shared account) and leave the Undo record unconsumed.
+                            let existing_tx =
+                                load_visible_transaction_by_id(conn, &existing_id, &user.id)?
+                                    .ok_or_else(|| {
+                                        ApiError::forbidden(
+                                            "Cannot undo deletion because the reimported transaction is not accessible.",
+                                        )
+                                    })?;
+                            let has_splits: bool = conn.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM transactions WHERE parent_transaction_id = ?1)",
+                                [&existing_id],
+                                |r| r.get(0),
+                            )?;
+                            let bulk_needle = format!("\"id\":\"{existing_id}\"");
+                            let has_newer_op_log_edit: bool = conn.query_row(
+                                "SELECT EXISTS(
+                                    SELECT 1 FROM op_log
+                                    WHERE undone_at IS NULL
+                                      AND entity_type = 'transaction'
+                                      AND (
+                                          (entity_id = ?1 AND op_kind IN ('update', 'split'))
+                                          OR (op_kind = 'bulk_update' AND before_json LIKE ?2)
+                                      )
+                                )",
+                                rusqlite::params![&existing_id, format!("%{bulk_needle}%")],
+                                |r| r.get(0),
+                            )?;
+                            let mut existing_tags = existing_tx.tag_ids.clone();
+                            existing_tags.sort();
+                            let mut prev_tags = prev.tag_ids.clone();
+                            prev_tags.sort();
+                            let has_conflicting_user_fields = (existing_tx.is_reviewed
+                                && (!prev.is_reviewed
+                                    || existing_tx.category_id != prev.category_id
+                                    || existing_tx.merchant_name != prev.merchant_name
+                                    || existing_tx.notes != prev.notes
+                                    || existing_tags != prev_tags))
+                                || (existing_tx.is_hidden && !prev.is_hidden)
+                                || (existing_tx.user_locked_category
+                                    && existing_tx.category_id != prev.category_id)
+                                || (!existing_tx.notes.trim().is_empty()
+                                    && existing_tx.notes != prev.notes)
+                                || (!existing_tags.is_empty() && existing_tags != prev_tags);
+                            if has_splits || has_newer_op_log_edit || has_conflicting_user_fields {
+                                return Err(ApiError::conflict(
+                                    "Cannot undo deletion because the reimported transaction already has newer edits.",
+                                ));
+                            }
+
                             let mut target = prev.clone();
                             target.id = existing_id;
                             restore_transaction_fields(conn, &target)?;
