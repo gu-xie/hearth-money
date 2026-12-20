@@ -500,10 +500,36 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
     account.current_balance_cents = 0;
   }
   for (const { info, account } of targets.values()) info.current_after = account?.current_balance_cents ?? null;
+  const destMembers = new Map<string, MonarchAccount[]>();
+  for (const { info, account } of targets.values()) {
+    if (!account) continue;
+    const list = destMembers.get(account.id) ?? [];
+    list.push(info);
+    destMembers.set(account.id, list);
+  }
+  const destSignConflict = new Set<string>();
+  for (const [id, members] of destMembers) {
+    const balMembers = members.filter((m) => m.balances > 0 && !m.skip_balances);
+    if (!balMembers.length) continue;
+    const rawPos = balMembers.some((m) => m.metadata?.has_positive_balance === true);
+    const rawNeg = balMembers.some((m) => m.metadata?.has_negative_balance === true);
+    for (const m of members) {
+      if (rawPos && m.metadata) m.metadata.has_positive_balance = true;
+      if (rawNeg && m.metadata) m.metadata.has_negative_balance = true;
+    }
+    const isDebt = ["credit", "loan", "mortgage"].includes(balMembers[0].account_type) && !balMembers[0].asset_kind;
+    const mixedInversion = balMembers.length >= 2 &&
+      balMembers.some((m) => m.invert_balances) &&
+      balMembers.some((m) => !m.invert_balances);
+    if ((isDebt && rawPos && rawNeg) || mixedInversion) {
+      destSignConflict.add(id);
+    }
+  }
   for (const info of plan.accounts) {
     const selectedCandidate = (info.candidates ?? []).find((c) => c.id === info.target);
     const prior = info.remembered_id ? byId(info.remembered_id) : undefined;
     const targetAcct = info.target ? byId(info.target) : undefined;
+    const destId = targets.get(key(info.name))?.account?.id;
     const linkFirst = Boolean(prior && options.manual_ids.includes(prior.id) && targetAcct && targetAcct.id !== prior.id);
     const targetValid = info.target === "new" || info.target === "skip" ||
       (!!info.target && info.target.startsWith("source:") && plan.accounts.some((o) => o.name === info.target!.slice(7) && o.target === "new")) ||
@@ -513,6 +539,7 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
       targetValid &&
       !(info.issues?.length) &&
       info.metadata?.status !== "conflict" &&
+      !(destId && destSignConflict.has(destId)) &&
       !selectedCandidate?.signals.includes("conflict") &&
       !linkFirst &&
       !(info.reason === "ambiguous" && !Object.hasOwn(input.mappings, info.name)),

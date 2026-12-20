@@ -3375,4 +3375,137 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
       expect(refreshed.mappings["Manual Loan"]?.invert_balances).toBe(true);
     }
   });
+
+  it("Astra R15: individual review exposes manual sign reversal for mixed-sign debt ending negative or zero, and offline demo blocks mixed-sign bulk confirmation", async () => {
+    // Part 1: Single credit card with +500, +250, -25 (ends negative) exposes the individual
+    // Reverse balances checkbox so the user can manually invert its sign convention.
+    const card = makeAccount({
+      name: "Mixed Sign Card",
+      target: "new",
+      account_type: "credit",
+      balances: 3,
+      latest_balance: -2500,
+      bulk_ready: false,
+      metadata: {
+        institution: null,
+        kind: null,
+        subtype: null,
+        status: "unknown",
+        closed_on: null,
+        closed_label: false,
+        ended_early: false,
+        has_positive_balance: true,
+        has_negative_balance: true,
+      },
+    });
+    const paidOffLoan = makeAccount({
+      name: "Paid Off Loan",
+      target: "new",
+      account_type: "loan",
+      balances: 3,
+      latest_balance: 0,
+      metadata: {
+        institution: null,
+        kind: null,
+        subtype: null,
+        status: "unknown",
+        closed_on: null,
+        closed_label: false,
+        ended_early: false,
+        has_positive_balance: true,
+      },
+    });
+    const plan: MonarchPreview = {
+      revision: "rev-r15",
+      files: [{ name: "balances.csv", kind: "balances", count: 6, needs_account: false }],
+      accounts: [card, paidOffLoan],
+      categories: {},
+      created_tags: [],
+      created_categories: [],
+      rows: [],
+      balance_conflicts: [],
+      warnings: [],
+      blockers: [],
+      summary: emptySummary,
+    };
+
+    const live = makeLiveEdit({
+      ...baseInput(),
+      mappings: {
+        "Mixed Sign Card": { target: "new", account_type: "credit" },
+        "Paid Off Loan": { target: "new", account_type: "loan" },
+      },
+    }, plan);
+    const StatefulAccountStep = () => {
+      const [currentAccount, setCurrentAccount] = useState<string | null>(null);
+      return (
+        <LiveAccountStep
+          live={live}
+          plan={plan}
+          wizardOverrides={{ currentAccount, setCurrentAccount }}
+        />
+      );
+    };
+    const { unmount } = render(<StatefulAccountStep />);
+
+    const cardToggle = screen.getByLabelText("Reverse balances for Mixed Sign Card") as HTMLInputElement;
+    expect(cardToggle.checked).toBe(false);
+    fireEvent.click(cardToggle);
+    expect(live.getInput().mappings["Mixed Sign Card"]?.invert_balances).toBe(true);
+
+    // Switch to the paid-off loan (latest_balance === 0, historical positive balances)
+    fireEvent.click(screen.getByRole("button", { name: /Review Paid Off Loan/i }));
+    const loanToggle = screen.getByLabelText("Reverse balances for Paid Off Loan") as HTMLInputElement;
+    expect(loanToggle.checked).toBe(false);
+    fireEvent.click(loanToggle);
+    expect(live.getInput().mappings["Paid Off Loan"]?.invert_balances).toBe(true);
+    unmount();
+
+    // Also verify single-account view (no bulk dialog available) still exposes manual reversal
+    const singlePlan: MonarchPreview = {
+      ...plan,
+      accounts: [card],
+    };
+    const singleLive = makeLiveEdit({
+      ...baseInput(),
+      mappings: { "Mixed Sign Card": { target: "new", account_type: "credit" } },
+    }, singlePlan);
+    const { unmount: unmountSingle } = render(
+      <LiveAccountStep live={singleLive} plan={singlePlan} wizardOverrides={{}} />,
+    );
+    expect(screen.queryByRole("button", { name: /Review in bulk/i })).toBeNull();
+    const singleToggle = screen.getByLabelText("Reverse balances for Mixed Sign Card") as HTMLInputElement;
+    expect(singleToggle.checked).toBe(false);
+    fireEvent.click(singleToggle);
+    expect(singleLive.getInput().mappings["Mixed Sign Card"]?.invert_balances).toBe(true);
+    unmountSingle();
+
+    // Part 2: Offline demo blocks bulk confirmation for mixed-sign debt accounts
+    const demoPreview = await demoApi.previewMonarch({
+      ...baseInput(),
+      files: [{
+        name: "balances.csv",
+        content: [
+          "Date,Account,Balance",
+          "2024-01-31,Overpaid Card,-500",
+          "2024-02-29,Overpaid Card,-250",
+          "2024-03-31,Overpaid Card,25",
+          "2024-03-31,Regular Checking,1200",
+        ].join("\n"),
+      }],
+      mappings: {
+        "Overpaid Card": { target: "new", account_type: "credit" },
+        "Regular Checking": { target: "new", account_type: "checking" },
+      },
+    });
+    const demoOptions = await demoApi.getMonarchOptions();
+    const demoCard = demoPreview.accounts.find((a) => a.name === "Overpaid Card")!;
+    const demoChecking = demoPreview.accounts.find((a) => a.name === "Regular Checking")!;
+    expect(demoCard.metadata?.has_positive_balance).toBe(true);
+    expect(demoCard.metadata?.has_negative_balance).toBe(true);
+    expect(demoCard.bulk_ready).toBe(false);
+    expect(accountBulkStatus(demoCard, demoOptions).ready).toBe(false);
+    expect(demoChecking.bulk_ready).toBe(true);
+    expect(accountBulkStatus(demoChecking, demoOptions).ready).toBe(true);
+  });
 });

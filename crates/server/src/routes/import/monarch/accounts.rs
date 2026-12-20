@@ -842,9 +842,10 @@ impl Plan {
                     AccountType::Credit | AccountType::Loan | AccountType::Mortgage
                 );
                 let mixed_debt_signs = is_debt
-                    && combined_signs
-                        .get(id)
-                        .is_some_and(|&(has_pos, has_neg)| has_pos && has_neg);
+                    && ((raw_pos && raw_neg)
+                        || combined_signs
+                            .get(id)
+                            .is_some_and(|&(has_pos, has_neg)| has_pos && has_neg));
                 let mixed_inversion = balance_members.len() >= 2
                     && balance_members
                         .iter()

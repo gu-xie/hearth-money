@@ -3597,3 +3597,32 @@ async fn astra_r14_single_mixed_sign_debt_reports_historical_signs_and_blocks_bu
     assert!(loan["metadata"].get("has_negative_balance").is_none(), "{loan}");
     assert_eq!(loan["bulk_ready"], true, "{loan}");
 }
+
+#[tokio::test]
+async fn astra_r15_overlapping_debt_exports_with_conflicting_signs_block_bulk() {
+    let (_state, app) = fixture();
+    // Overlapping credit card exports (+500 on Jan 31, +250 on Feb 29, and -250 on Feb 29 in a
+    // second export) must block bulk confirmation even when the first export's +250 row wins.
+    let input = json!({
+        "files": [
+            csv("Date,Account,Balance\n\
+                 2024-01-31,Overlap Card,500\n\
+                 2024-02-29,Overlap Card,250"),
+            csv("Date,Account,Balance\n\
+                 2024-02-29,Overlap Card,-250")
+        ],
+        "mappings": {
+            "Overlap Card": {"target": "new", "account_type": "credit"}
+        }
+    });
+    let plan = preview(&app, &input).await;
+    let card = plan["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "Overlap Card")
+        .unwrap();
+    assert_eq!(card["metadata"]["has_positive_balance"], true, "{card}");
+    assert_eq!(card["metadata"]["has_negative_balance"], true, "{card}");
+    assert_eq!(card["bulk_ready"], false, "{card}");
+}

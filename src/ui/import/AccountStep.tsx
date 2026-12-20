@@ -671,7 +671,8 @@ function AccountRow({ w, account: a, plan, advisor, autoFillBadge, onEditAccount
   const asset = local?.account_type ? local.asset_kind ?? null : a.asset_kind;
   const inverted = local?.invert_balances ?? a.invert_balances;
   const skipBalances = local?.skip_balances ?? a.skip_balances;
-  const positiveDebt = ["credit", "loan", "mortgage"].includes(a.account_type) && (a.latest_balance ?? 0) > 0;
+  const positiveDebt = ["credit", "loan", "mortgage"].includes(type) && !asset
+    && ((a.latest_balance ?? 0) > 0 || meta?.has_positive_balance === true);
   const patch = (changes: Partial<AccountMapping>) => {
     onEditAccount(a.name, changes);
   };
@@ -850,7 +851,7 @@ function AccountRow({ w, account: a, plan, advisor, autoFillBadge, onEditAccount
             Include balance history for {a.name}
           </label>
         )}
-        {active && !skipBalances && a.balances > 0 && (positiveDebt || inverted || asset && ((a.latest_balance ?? 0) < 0 || !!a.issues?.length)) && (
+        {active && !skipBalances && a.balances > 0 && (positiveDebt || inverted || asset && ((a.latest_balance ?? 0) < 0 || meta?.has_negative_balance === true || !!a.issues?.length)) && (
           <label className="migration-check"><input type="checkbox" aria-label={"Reverse balances for " + a.name} checked={inverted} onChange={(e) => patch({ invert_balances: e.target.checked })} />
             Reverse balance signs for {a.name}. {asset ? "Assets use positive values." : "Debts usually appear as negative amounts."}
           </label>
