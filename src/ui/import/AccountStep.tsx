@@ -25,21 +25,42 @@ interface ClassificationBaseline {
   accounts: Map<string, AccountBaseline>;
 }
 
-function serializeAliases(
+function resolveDestinationRoot(
+  name: string,
+  accountMap: Map<string, MonarchAccount>,
+  mappings: Record<string, AccountMapping>,
+): string {
+  let current = name;
+  const visited = new Set<string>();
+  while (!visited.has(current)) {
+    visited.add(current);
+    const target = getOwn(mappings, current)?.target ?? accountMap.get(current)?.target ?? "";
+    if (!target.startsWith("source:")) break;
+    current = target.slice("source:".length);
+  }
+  return current;
+}
+
+function serializeDestinationGroup(
   primaryName: string,
   accounts: MonarchAccount[],
   mappings: Record<string, AccountMapping>,
 ): string {
-  const prefix = "source:" + primaryName;
-  const members = new Set<string>();
-  for (const other of accounts) {
-    const effectiveTarget = getOwn(mappings, other.name)?.target ?? other.target;
-    if (effectiveTarget === prefix) members.add(other.name);
+  const accountMap = new Map(accounts.map((a) => [a.name, a]));
+  const allNames = new Set<string>(accounts.map((a) => a.name));
+  for (const name of Object.keys(mappings)) allNames.add(name);
+  const members: Array<[string, string, boolean, string | null]> = [];
+  for (const name of allNames) {
+    if (resolveDestinationRoot(name, accountMap, mappings) !== primaryName) continue;
+    const m = getOwn(mappings, name);
+    const a = accountMap.get(name);
+    const effectiveTarget = m?.target ?? a?.target ?? "";
+    const effectiveSkipBalances = m?.skip_balances ?? a?.skip_balances ?? false;
+    const effectiveBefore = m?.before !== undefined ? m.before : (a?.before ?? null);
+    members.push([name, effectiveTarget, effectiveSkipBalances, effectiveBefore]);
   }
-  for (const [name, m] of Object.entries(mappings)) {
-    if (m.target === prefix) members.add(name);
-  }
-  return JSON.stringify(Array.from(members).sort());
+  members.sort((a, b) => a[0].localeCompare(b[0]));
+  return JSON.stringify(members);
 }
 
 function serializeFiles(files: MonarchInput["files"]): string {
@@ -128,7 +149,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
       snap.set(a.name, {
         mappingKey: serializeMapping(mapping),
         accountKey: serializeAccount(a),
-        aliasesKey: serializeAliases(a.name, liveAccounts, latest.input.mappings),
+        aliasesKey: serializeDestinationGroup(a.name, liveAccounts, latest.input.mappings),
         reviewedEntry: latest.reviewed.get(a.name),
         wasReviewed: latest.reviewed.size > 0 ? isAccountReviewed(a, latest.reviewed) : w.isReviewed(a),
       });
@@ -156,7 +177,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           const liveMapping = getOwn(liveInput.mappings, a.name);
           if (serializeMapping(liveMapping) !== base.mappingKey) continue;
           if (serializeAccount(a) !== base.accountKey) continue;
-          if (serializeAliases(a.name, liveAccounts, liveInput.mappings) !== base.aliasesKey) continue;
+          if (serializeDestinationGroup(a.name, liveAccounts, liveInput.mappings) !== base.aliasesKey) continue;
           if (latest.reviewed.get(a.name) !== base.reviewedEntry) continue;
           if (isAccountReviewed(a, latest.reviewed) !== base.wasReviewed) continue;
         }
@@ -407,25 +428,26 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
       }
       let nextMappings = dict(liveInput.mappings);
       setOwn(nextMappings, name, updated);
-      // If combining or uncombining an alias changes another account's combined
-      // evidence, clear any auto-filled closing date on the affected primary.
-      if (changes.target !== undefined) {
-        const affectedPrimaries = new Set<string>();
-        if (target.startsWith("source:")) affectedPrimaries.add(target.slice("source:".length));
-        if (changes.target.startsWith("source:")) affectedPrimaries.add(changes.target.slice("source:".length));
-        if (affectedPrimaries.size) {
-          let currentAuto = w.getLatestState().autoFilled;
-          let autoChanged = false;
-          for (const primaryName of affectedPrimaries) {
-            const stripped = stripAutoFilledClosures(nextMappings, currentAuto, primaryName);
-            if (stripped.changed) {
-              nextMappings = stripped.mappings;
-              currentAuto = stripped.autoFilled;
-              autoChanged = true;
-            }
+      // If changing an account's destination, balance inclusion, or cutoff alters
+      // any combined destination group (including transitive chains C -> B -> A),
+      // clear auto-filled closing dates on the affected root(s).
+      if (changes.target !== undefined || changes.skip_balances !== undefined || changes.before !== undefined) {
+        const accountMap = new Map(liveRows.map((item) => [item.name, item]));
+        const affectedRoots = new Set<string>([
+          resolveDestinationRoot(name, accountMap, liveInput.mappings),
+          resolveDestinationRoot(name, accountMap, nextMappings),
+        ]);
+        let currentAuto = w.getLatestState().autoFilled;
+        let autoChanged = false;
+        for (const rootName of affectedRoots) {
+          const stripped = stripAutoFilledClosures(nextMappings, currentAuto, rootName);
+          if (stripped.changed) {
+            nextMappings = stripped.mappings;
+            currentAuto = stripped.autoFilled;
+            autoChanged = true;
           }
-          if (autoChanged) w.setAutoFilled(currentAuto);
         }
+        if (autoChanged) w.setAutoFilled(currentAuto);
       }
       return { mappings: nextMappings, resolutions };
     });

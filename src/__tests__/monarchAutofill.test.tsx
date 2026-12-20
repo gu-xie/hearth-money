@@ -2584,4 +2584,247 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     expect(live.getInput().mappings["Primary Checking"]).toBeUndefined();
     expect(live.getAutoFilled()["Primary Checking"]).toBeUndefined();
   });
+
+  it("Astra R9: chained aliases (C -> B -> A) and alias skip_balances changes invalidate closing dates both during and after auto-fill", async () => {
+    const makeChainPlan = (): MonarchPreview => ({
+      revision: "rev-r9",
+      created_categories: [],
+      created_tags: [],
+      files: [{ name: "export.csv", kind: "balances", count: 3, needs_account: false }],
+      accounts: [
+        makeAccount({
+          name: "Root Checking",
+          target: "new",
+          account_type: "other",
+          balances: 5,
+          from: "2023-01-01",
+          to: "2024-02-01",
+          latest_balance: 0,
+          current_after: 0,
+          metadata: {
+            institution: null,
+            kind: null,
+            subtype: null,
+            status: "unknown",
+            closed_on: null,
+            suggested_closed_on: "2024-03-01",
+            closed_label: true,
+            ended_early: false,
+          },
+        }),
+        makeAccount({
+          name: "Middle Alias",
+          target: "source:Root Checking",
+          account_type: "other",
+          transactions: 3,
+          balances: 2,
+          skip_balances: true,
+          latest_balance: 50000,
+          current_after: 50000,
+        }),
+        makeAccount({
+          name: "Leaf Alias",
+          target: "source:Middle Alias",
+          account_type: "other",
+          balances: 2,
+          latest_balance: 0,
+          current_after: 0,
+          metadata: {
+            institution: null,
+            kind: null,
+            subtype: null,
+            status: "closed",
+            closed_on: "2024-03-01",
+            suggested_closed_on: null,
+            closed_label: true,
+            ended_early: false,
+          },
+        }),
+      ],
+      categories: {},
+      rows: [],
+      balance_conflicts: [],
+      warnings: [],
+      blockers: [],
+      summary: emptySummary,
+    });
+
+    // Subcase 1: Chained alias C -> B -> A skipped while classification is pending.
+    {
+      let resolveClassify!: (value: Array<{ label: string; confidence: number } | null>) => void;
+      const reviewSpy = vi.spyOn(api, "reviewMonarch").mockImplementation(
+        () => new Promise((resolve) => { resolveClassify = resolve; }),
+      );
+      const plan = makeChainPlan();
+      const live = makeLiveEdit(
+        baseInput({
+          mappings: {
+            "Middle Alias": { target: "source:Root Checking", skip_balances: true },
+            "Leaf Alias": { target: "source:Middle Alias" },
+          },
+        }),
+        plan,
+      );
+      const { unmount } = render(
+        <AppProvider>
+          <LiveAccountStep
+            live={live}
+            plan={plan}
+            wizardOverrides={{
+              options: {
+                accounts: [],
+                categories: [],
+                manual_ids: [],
+                saved_imports: true,
+                decision_review: {
+                  revision: "rev-r9-1",
+                  providers: ["Local"],
+                  mode: "single",
+                  minimum: 0.7,
+                  demo: false,
+                  structural_clues: true,
+                },
+              },
+            }}
+          />
+        </AppProvider>,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
+      await waitFor(() => expect(reviewSpy).toHaveBeenCalledTimes(1));
+
+      // Skip Leaf Alias (chained C -> B -> A) while classification is pending.
+      fireEvent.click(screen.getByRole("button", { name: /Review in bulk/i }));
+      fireEvent.change(screen.getByLabelText("Destination for Leaf Alias (bulk)"), { target: { value: "skip" } });
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+
+      resolveClassify([
+        { label: "checking", confidence: 0.95 },
+        { label: "closed", confidence: 0.95 },
+      ]);
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument());
+      expect(live.getInput().mappings["Root Checking"]).toBeUndefined();
+      unmount();
+    }
+
+    // Subcase 2: Post-auto-fill skip of chained Leaf Alias clears Root Checking's auto-filled closing date.
+    {
+      const plan = makeChainPlan();
+      const live = makeLiveEdit(
+        baseInput({
+          mappings: {
+            "Root Checking": { target: "new", closed_on: "2024-03-01" },
+            "Middle Alias": { target: "source:Root Checking", skip_balances: true },
+            "Leaf Alias": { target: "source:Middle Alias" },
+          },
+        }),
+        plan,
+        {
+          "Root Checking": {
+            badge: { confidence: 0.95, closedOn: "2024-03-01" },
+            fields: { closed_on: { before: undefined } },
+            created_mapping: true,
+          },
+        },
+      );
+      const { unmount } = render(
+        <AppProvider>
+          <LiveAccountStep live={live} plan={plan} wizardOverrides={{}} />
+        </AppProvider>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: /Review in bulk/i }));
+      fireEvent.change(screen.getByLabelText("Destination for Leaf Alias (bulk)"), { target: { value: "skip" } });
+      expect(live.getInput().mappings["Root Checking"]).toBeUndefined();
+      expect(live.getAutoFilled()["Root Checking"]).toBeUndefined();
+      unmount();
+    }
+
+    // Subcase 3: Re-enabling an alias's excluded balances (skip_balances: false) invalidates Root Checking's closing date
+    // both during pending classification and after auto-fill completed.
+    {
+      let resolveClassify!: (value: Array<{ label: string; confidence: number } | null>) => void;
+      vi.spyOn(api, "reviewMonarch").mockImplementation(
+        () => new Promise((resolve) => { resolveClassify = resolve; }),
+      );
+      const plan = makeChainPlan();
+      const live = makeLiveEdit(
+        baseInput({
+          mappings: {
+            "Middle Alias": { target: "source:Root Checking", skip_balances: true },
+          },
+        }),
+        plan,
+      );
+      const { unmount } = render(
+        <AppProvider>
+          <LiveAccountStep
+            live={live}
+            plan={plan}
+            wizardOverrides={{
+              currentAccount: "Middle Alias",
+              options: {
+                accounts: [],
+                categories: [],
+                manual_ids: [],
+                saved_imports: true,
+                decision_review: {
+                  revision: "rev-r9-3",
+                  providers: ["Local"],
+                  mode: "single",
+                  minimum: 0.7,
+                  demo: false,
+                  structural_clues: true,
+                },
+              },
+            }}
+          />
+        </AppProvider>,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Stop" })).toBeVisible());
+
+      // Toggle "Include balance history for Middle Alias" on (re-enabling nonzero balances) while pending.
+      fireEvent.click(screen.getByLabelText("Include balance history for Middle Alias"));
+      expect(live.getInput().mappings["Middle Alias"]?.skip_balances).toBe(false);
+
+      resolveClassify([
+        { label: "checking", confidence: 0.95 },
+        { label: "closed", confidence: 0.95 },
+      ]);
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument());
+      expect(live.getInput().mappings["Root Checking"]).toBeUndefined();
+      unmount();
+    }
+
+    {
+      const plan = makeChainPlan();
+      const live = makeLiveEdit(
+        baseInput({
+          mappings: {
+            "Root Checking": { target: "new", closed_on: "2024-03-01" },
+            "Middle Alias": { target: "source:Root Checking", skip_balances: true },
+          },
+        }),
+        plan,
+        {
+          "Root Checking": {
+            badge: { confidence: 0.95, closedOn: "2024-03-01" },
+            fields: { closed_on: { before: undefined } },
+            created_mapping: true,
+          },
+        },
+      );
+      render(
+        <AppProvider>
+          <LiveAccountStep live={live} plan={plan} wizardOverrides={{ currentAccount: "Middle Alias" }} />
+        </AppProvider>,
+      );
+      fireEvent.click(screen.getByLabelText("Include balance history for Middle Alias"));
+      expect(live.getInput().mappings["Root Checking"]).toBeUndefined();
+      expect(live.getAutoFilled()["Root Checking"]).toBeUndefined();
+    }
+  });
 });
