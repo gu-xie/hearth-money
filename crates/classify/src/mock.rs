@@ -42,7 +42,19 @@ impl MockDecisionProvider {
             "monarch_duplicate" => {
                 let a = req.context["source_merchant"].as_str().unwrap_or_default();
                 let b = req.context["bank_merchant"].as_str().unwrap_or_default();
-                Some(if !a.is_empty() && !b.is_empty() && (a.contains(b) || b.contains(a)) { "same" } else { "unsure" })
+                let days_apart = req.context["days_apart"].as_u64().unwrap_or(99);
+                let shared_token = days_apart <= 1
+                    && a.split_whitespace()
+                        .filter(|w| w.len() >= 3)
+                        .any(|wa| b.split_whitespace().any(|wb| wb.len() >= 3 && wa == wb));
+                Some(if !a.is_empty()
+                    && !b.is_empty()
+                    && (a.contains(b) || b.contains(a) || shared_token)
+                {
+                    "same"
+                } else {
+                    "unsure"
+                })
             }
             "monarch_account_status" => {
                 let closure_in_label = req.context["closure_in_label"].as_bool().unwrap_or(false);

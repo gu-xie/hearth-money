@@ -7,6 +7,7 @@ export interface MonarchOptions {
   link_suggestions?: boolean;
   saved_imports?: boolean;
   session_tags?: boolean;
+  decision_pairs?: boolean;
   decision_review?: DecisionReview;
 }
 

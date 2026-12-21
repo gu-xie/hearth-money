@@ -555,7 +555,7 @@ describe("Onboarding AI setup, triage multi-select shortcuts, and seamless Monar
       bulk_eligible: true,
       matched: {
         id: "tx-bank-1",
-        date: "2026-06-11",
+        date: "2026-06-12",
         merchant: "BLUE BOTTLE COFFEE",
         amount_cents: -675,
         category: "Coffee & Cafes",
@@ -576,7 +576,7 @@ describe("Onboarding AI setup, triage multi-select shortcuts, and seamless Monar
       decision_eligible: true,
       matched: {
         id: "tx-bank-reviewed",
-        date: "2026-06-13",
+        date: "2026-06-14",
         merchant: "Cinemark",
         amount_cents: -1190,
         category: "Entertainment",
@@ -688,7 +688,7 @@ describe("Onboarding AI setup, triage multi-select shortcuts, and seamless Monar
         decision_eligible: true,
         matched: {
           id: "tx-bank-same",
-          date: "2026-12-16",
+          date: "2026-12-17",
           merchant: "Cinemark",
           merchant_from_statement: false,
           amount_cents: -1190,
@@ -711,7 +711,7 @@ describe("Onboarding AI setup, triage multi-select shortcuts, and seamless Monar
         decision_eligible: true,
         matched: {
           id: "tx-bank-sep",
-          date: "2026-12-16",
+          date: "2026-12-17",
           merchant: "City Parking",
           merchant_from_statement: false,
           amount_cents: -850,
@@ -734,7 +734,7 @@ describe("Onboarding AI setup, triage multi-select shortcuts, and seamless Monar
         decision_eligible: true,
         matched: {
           id: "tx-bank-stmt",
-          date: "2026-12-16",
+          date: "2026-12-17",
           merchant: "Coffee Bar",
           merchant_from_statement: false,
           amount_cents: -450,
@@ -757,7 +757,7 @@ describe("Onboarding AI setup, triage multi-select shortcuts, and seamless Monar
         decision_eligible: true,
         matched: {
           id: "tx-bank-cleared",
-          date: "2026-12-15",
+          date: "2026-12-16",
           merchant: "Already Cleared",
           merchant_from_statement: false,
           amount_cents: -1200,
@@ -909,7 +909,7 @@ describe("Onboarding AI setup, triage multi-select shortcuts, and seamless Monar
         decision_eligible: true,
         matched: {
           id: "tx-race-0",
-          date: "2026-12-16",
+          date: "2026-12-17",
           merchant: "Cinemark",
           merchant_from_statement: false,
           amount_cents: -1190,
@@ -932,7 +932,7 @@ describe("Onboarding AI setup, triage multi-select shortcuts, and seamless Monar
         decision_eligible: true,
         matched: {
           id: "tx-race-1",
-          date: "2026-12-16",
+          date: "2026-12-17",
           merchant: "Starbucks",
           merchant_from_statement: false,
           amount_cents: -1513,
@@ -1065,6 +1065,173 @@ describe("Onboarding AI setup, triage multi-select shortcuts, and seamless Monar
         omitted_rows: [],
       }),
     );
+  });
+
+  it("instantly auto-matches unambiguous 1-day same-account exact-amount pairs without calling Decision API, and sends only 2-3 day pairs", async () => {
+    const rows: MonarchRow[] = [
+      {
+        row_index: 0,
+        account_name: "Amex Gold",
+        posted_date: "2026-12-15",
+        merchant_name: "Cinemark",
+        merchant_from_statement: false,
+        amount_cents: -1190,
+        source_category: "Entertainment",
+        category_name: "Entertainment",
+        category_reason: "protected",
+        status: "review",
+        reason: "possible",
+        bulk_eligible: false,
+        decision_eligible: true,
+        matched: {
+          id: "tx-1d-0",
+          date: "2026-12-16",
+          merchant: "Cinemark",
+          merchant_from_statement: false,
+          amount_cents: -1190,
+          category: "Entertainment",
+        },
+      },
+      {
+        row_index: 1,
+        account_name: "Amex Gold",
+        posted_date: "2026-12-15",
+        merchant_name: "POS #9921 STARBUCKS",
+        merchant_from_statement: true,
+        amount_cents: -1513,
+        source_category: "Coffee",
+        category_name: "Coffee",
+        category_reason: "protected",
+        status: "review",
+        reason: "possible",
+        bulk_eligible: false,
+        decision_eligible: true,
+        matched: {
+          id: "tx-1d-stmt",
+          date: "2026-12-15",
+          merchant: "Starbucks",
+          merchant_from_statement: false,
+          amount_cents: -1513,
+          category: "Coffee",
+        },
+      },
+      {
+        row_index: 2,
+        account_name: "Amex Gold",
+        posted_date: "2026-12-13",
+        merchant_name: "Great Wall",
+        merchant_from_statement: false,
+        amount_cents: -498,
+        source_category: "Groceries",
+        category_name: "Groceries",
+        category_reason: "protected",
+        status: "review",
+        reason: "possible",
+        bulk_eligible: false,
+        decision_eligible: true,
+        matched: {
+          id: "tx-2d-2",
+          date: "2026-12-15",
+          merchant: "Great Wall Supermarket",
+          merchant_from_statement: false,
+          amount_cents: -498,
+          category: "Groceries",
+        },
+      },
+    ];
+    const plan: MonarchPreview = {
+      revision: "rev-1d-auto",
+      created_tags: [],
+      created_categories: [],
+      files: [],
+      accounts: [makeMonarchAccount({ name: "Amex Gold", target: "acct-amex", bulk_ready: true })],
+      categories: {},
+      rows,
+      balance_conflicts: [],
+      warnings: [],
+      blockers: [],
+      summary: {
+        new_rows: 0, matched_rows: 0, repeated_rows: 0, pending_rows: 0, excluded_rows: 0, needs_review: 3,
+        updated_rows: 0, linked_rows: 0, balance_new: 0, balance_duplicates: 0, balance_conflicts: 0,
+        balance_replaced: 0, balance_excluded: 0, recategorized: 0, marked_reviewed: 0, uncategorized: 0,
+        tags_added: 0, notes_added: 0, transfer_pairs: 0, accounts_created: 0, account_links_changed: 0,
+        connected_accounts: 1, manual_accounts: 0, invalid_rows: 0,
+      },
+    };
+    const reviewSpy = vi.spyOn(api, "reviewMonarch").mockResolvedValueOnce([
+      { label: "same", confidence: 0.96 },
+    ]);
+    const editRowsSpy = vi.fn();
+    let clearedRows: number[] = [];
+    const setClearedSpy = vi.fn((updater: number[] | ((prev: number[]) => number[])) => {
+      clearedRows = typeof updater === "function" ? updater(clearedRows) : updater;
+    });
+    const wizard: Wizard = {
+      step: "transactions",
+      setStep: vi.fn(),
+      input: makeBaseInput(),
+      preview: plan,
+      options: {
+        accounts: [],
+        categories: [],
+        manual_ids: [],
+        saved_imports: true,
+        decision_pairs: true,
+        decision_review: {
+          revision: "dr-1d-auto",
+          providers: ["Local Ollama"],
+          mode: "single",
+          minimum: 0.9,
+          demo: false,
+          max_batch_size: 24,
+        },
+      },
+      checking: false,
+      stale: false,
+      saving: false,
+      example: false,
+      isWritable: true,
+      queue: { filter: "review", account: "", search: "", row: 0 },
+      setQueue: vi.fn(),
+      refreshOptions: vi.fn(async () => {}),
+      editRows: editRowsSpy,
+      resumeFiles: vi.fn(),
+      clearedAutoTxRows: clearedRows,
+      setClearedAutoTxRows: setClearedSpy,
+      getLatestState: () => ({
+        input: makeBaseInput(),
+        preview: plan,
+        reviewed: new Map(),
+        autoFilled: {},
+        clearedFields: {},
+      }),
+    } as unknown as Wizard;
+
+    render(
+      <AppProvider>
+        <TransactionStep w={wizard} plan={plan} />
+      </AppProvider>,
+    );
+
+    // 1-day pairs (rows 0 & 1, including statement-only row 1) auto-match immediately without Decision API.
+    await waitFor(() =>
+      expect(editRowsSpy).toHaveBeenCalledWith({
+        resolutions: {
+          0: { action: "match", match_id: "tx-1d-0", match_revision: undefined },
+          1: { action: "match", match_id: "tx-1d-stmt", match_revision: undefined },
+        },
+        omitted_rows: [],
+      }),
+    );
+    // Only the 2-day pair (row 2) is sent to Decision API!
+    await waitFor(() => expect(reviewSpy).toHaveBeenCalledTimes(1));
+    expect(reviewSpy.mock.calls[0][1]).toHaveLength(1);
+    expect(reviewSpy.mock.calls[0][1][0]).toMatchObject({ kind: "pair", monarch: "Great Wall", days_apart: 2 });
+
+    // Undo auto-decisions reverts and records clearedAutoTxRows without firing extra Decision API calls.
+    fireEvent.click(await screen.findByRole("button", { name: /Undo auto-decisions/i }));
+    expect(clearedRows.length).toBeGreaterThan(0);
+    expect(reviewSpy).toHaveBeenCalledTimes(1);
   });
 
   it("supports keyboard navigation in Monarch AccountStep (J/K, Arrows, Enter, S, B) and BulkAccounts dialog", async () => {

@@ -87,6 +87,25 @@ export interface BulkPair {
   source?: string;
 }
 
+export function daysApart(a: string, b: string): number {
+  const msA = Date.parse(a);
+  const msB = Date.parse(b);
+  if (!Number.isFinite(msA) || !Number.isFinite(msB)) return Number.POSITIVE_INFINITY;
+  return Math.abs(msA - msB) / 86400000;
+}
+
+/**
+ * Unambiguous 1-to-1 same-account, exact-same-amount match within ±1 calendar day.
+ * Eligible to auto-match immediately without spending a Decision API call (with 1-click Undo).
+ */
+export function isAutoMatchOneDay(row: MonarchRow): boolean {
+  const bank = row.matched;
+  if (!bank || row.status !== "review" || row.reason !== "possible") return false;
+  if (row.amount_cents !== bank.amount_cents) return false;
+  if (row.bulk_eligible !== true && row.decision_eligible !== true) return false;
+  return daysApart(row.posted_date, bank.date) <= 1;
+}
+
 export function bulkPairs(rows: MonarchRow[], advisor: Advisor): BulkPair[] {
   return rows.flatMap((row): BulkPair[] => {
     const bank = row.matched;
@@ -94,10 +113,14 @@ export function bulkPairs(rows: MonarchRow[], advisor: Advisor): BulkPair[] {
     if (row.bulk_eligible !== true && row.decision_eligible !== true) return [];
     const preservesExisting = row.bulk_eligible !== true && row.decision_eligible === true;
     const suffix = preservesExisting ? " · keeps existing category & review" : "";
+    const oneDay = daysApart(row.posted_date, bank.date) <= 1;
     const same = row.merchant_name.trim().toLowerCase() === bank.merchant.trim().toLowerCase() && row.posted_date !== bank.date;
     const answer = advisor.answer(pairQuestion(row));
     if (answer && answer.confidence >= (advisor.provider?.minimum ?? 1) && ["same", "separate"].includes(answer.label)) {
       return [{ row, suggested: answer.label === "same" ? "match" : "separate", source: "Decision API · " + Math.round(answer.confidence * 100) + "%" + suffix }];
+    }
+    if (oneDay && (!answer || answer.label === "same")) {
+      return [{ row, suggested: "match", source: "Same account & amount within 1 day" + suffix }];
     }
     if (same && (!answer || answer.label === "same")) return [{ row, suggested: "match", source: "Same merchant and amount" + suffix }];
     return [{ row, ...(preservesExisting ? { source: "Keeps existing category & review on match" } : {}) }];

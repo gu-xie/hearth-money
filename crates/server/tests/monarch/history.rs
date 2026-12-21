@@ -4136,10 +4136,30 @@ async fn decision_eligible_allows_reviewed_locked_pairs_blocks_hidden_split_cont
         "cleared_auto_tx_rows must round-trip in draft checkpoints: {draft_resumed}"
     );
 
-    // 3. Decision endpoint advertises max_batch_size=24, accepts 24 questions, rejects 25.
+    // 3. Decision endpoint advertises decision_pairs=true and max_batch_size=24, accepts 24 questions, rejects 25.
     let opts = call(&app, "import/monarch", None, StatusCode::OK).await;
+    assert_eq!(opts["decision_pairs"], true);
     assert_eq!(opts["decision_review"]["max_batch_size"], 24);
     let consent = opts["decision_review"]["revision"].as_str().unwrap().to_string();
+
+    // 3b. Decision API mock criteria: 1-day pair with shared merchant word -> "same", unrelated -> "unsure".
+    let one_day_crit = call(
+        &app,
+        "import/monarch/decisions",
+        Some(json!({
+            "consent": consent,
+            "questions": [
+                { "kind": "pair", "monarch": "Cinemark Theatres", "hearth": "Cinemark USA", "days_apart": 1 },
+                { "kind": "pair", "monarch": "Alpha Bakery", "hearth": "Beta Hardware", "days_apart": 1 }
+            ]
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(one_day_crit[0]["label"], "same", "{one_day_crit}");
+    assert!(one_day_crit[0]["confidence"].as_f64().unwrap() >= 0.9, "{one_day_crit}");
+    assert_eq!(one_day_crit[1]["label"], "unsure", "{one_day_crit}");
+
     let q24: Vec<Value> = (0..24)
         .map(|i| json!({ "kind": "pair", "monarch": format!("Shop {}", (b'a' + (i % 26) as u8) as char), "hearth": format!("Shop {}", (b'a' + (i % 26) as u8) as char), "days_apart": 1 }))
         .collect();

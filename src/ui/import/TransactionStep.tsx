@@ -5,7 +5,7 @@ import { MoneyCell } from "../shared/MoneyCell";
 import { BulkDecisions } from "./BulkDecisions";
 import { confidence, DecisionAssist, pairQuestion, useDecisionAssist, type Advisor } from "./DecisionAssist";
 import { countLabel } from "./shared";
-import { bulkPairs, categoryReasons, changeRows, hasDecision, matchesFilter, mergeActions, reasons, rowLabel } from "./transactionReview";
+import { bulkPairs, categoryReasons, changeRows, daysApart, hasDecision, isAutoMatchOneDay, matchesFilter, mergeActions, reasons, rowLabel } from "./transactionReview";
 import type { RowChange, RowChoices } from "./transactionReview";
 import type { Wizard } from "./useMonarch";
 import "./transactionReview.css";
@@ -20,7 +20,12 @@ export function TransactionStep({ w, plan }: { w: Wizard; plan: MonarchPreview }
   const queue = w.queue ?? startQueue(remaining ? "review" : "all");
   const [bulk, setBulk] = useState(false);
   const [undo, setUndo] = useState<Array<{ before: RowChoices; queue: ReviewQueue; count: number; rowIndices: number[]; auto?: boolean }>>([]);
-  const [autoDecidedBanner, setAutoDecidedBanner] = useState<{ total: number; matched: number; separated: number } | null>(null);
+  const [autoDecidedBanner, setAutoDecidedBanner] = useState<{
+    source: "one_day" | "decision_api";
+    total: number;
+    matched: number;
+    separated: number;
+  } | null>(null);
   const advisor = useDecisionAssist(!linking && !w.example && w.isWritable ? w.options.decision_review : undefined);
   const clearedAutoSet = useMemo(() => new Set(w.clearedAutoTxRows ?? []), [w.clearedAutoTxRows]);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -37,17 +42,23 @@ export function TransactionStep({ w, plan }: { w: Wizard; plan: MonarchPreview }
   const selected = queue.filter === "review";
   const pairs = linking ? [] : bulkPairs(rows, advisor);
   const suggested = pairs.filter((p) => p.suggested).length;
-  const questions = pairs.flatMap(({ row }) => pairQuestion(row) ?? []);
+  // Unambiguous 1-to-1 same-account, exact-same-amount pairs within ±1 day are
+  // auto-matched immediately without spending Decision API calls; only 2-3 day
+  // pairs that truly require a decision are sent to the Decision API.
+  const questions = pairs.flatMap(({ row }) => (isAutoMatchOneDay(row) ? [] : (pairQuestion(row) ?? [])));
   const skippedStatementCount = linking || !selected ? 0 : pairs.filter(({ row }) =>
     (row.merchant_from_statement === true || row.matched?.merchant_from_statement === true) &&
     row.reason === "possible" &&
     row.matched &&
-    Math.abs(Date.parse(row.posted_date) - Date.parse(row.matched.date)) / 86400000 <= 3,
+    daysApart(row.posted_date, row.matched.date) <= 3,
   ).length;
   const hasPossibleReviewRows = rows.some((r) => r.status === "review" && r.reason === "possible");
+  const vaultSupportsDecisionPairs = Boolean(
+    w.options.decision_pairs || (w.options.decision_review?.max_batch_size ?? 0) >= 24,
+  );
   const bulkUnavailableMessage = selected && !linking && remaining > 1 && pairs.length === 0 && hasPossibleReviewRows
-    ? !w.options.saved_imports
-      ? "Individual review is required for this vault. Update Hearth Vault to enable bulk review."
+    ? !w.options.saved_imports || !vaultSupportsDecisionPairs
+      ? "Individual review is required for this vault. Update Hearth Vault to enable automatic 1-day matching and bulk review."
       : "These matches require individual review."
     : "";
   const complete = selected && !remaining;
@@ -111,8 +122,54 @@ export function TransactionStep({ w, plan }: { w: Wizard; plan: MonarchPreview }
   advisorRef.current = advisor;
   const pairsRef = useRef(pairs);
   pairsRef.current = pairs;
+  const appliedOneDaySigRef = useRef("");
   const appliedAutoSigRef = useRef("");
 
+  // Pass 1: Instantly auto-match unambiguous 1-to-1 same-account, exact-amount pairs
+  // within ±1 day (zero LLM calls, works even with Decision API off, 1-click Undo).
+  useEffect(() => {
+    if (busy || !selected || linking || w.example || !w.isWritable) return;
+    const liveInput = w.getLatestState?.().input ?? w.input;
+    const oneDayChanges: RowChange[] = [];
+    for (const { row } of pairsRef.current) {
+      if (
+        !isAutoMatchOneDay(row) ||
+        clearedAutoSet.has(row.row_index) ||
+        Object.hasOwn(liveInput.resolutions, row.row_index) ||
+        liveInput.omitted_rows.includes(row.row_index)
+      ) {
+        continue;
+      }
+      oneDayChanges.push({ row, action: "match" });
+    }
+    if (!oneDayChanges.length) return;
+    const sig =
+      (plan.revision ?? "") +
+      "|1d:" +
+      oneDayChanges.map((c) => c.row.row_index).join(",");
+    if (appliedOneDaySigRef.current === sig) return;
+    appliedOneDaySigRef.current = sig;
+    setAutoDecidedBanner({
+      source: "one_day",
+      total: oneDayChanges.length,
+      matched: oneDayChanges.length,
+      separated: 0,
+    });
+    applyRef.current(oneDayChanges, { auto: true });
+  }, [
+    busy,
+    clearedAutoSet,
+    linking,
+    pairs.length,
+    plan.revision,
+    queue.account,
+    queue.search,
+    selected,
+    w,
+  ]);
+
+  // Pass 2: Reactively apply cached high-confidence Decision API answers for remaining
+  // 2-3 day pairs that truly require a decision.
   useEffect(() => {
     if (busy || advisor.running || !selected || linking || w.example || !w.isWritable) return;
     const currentAdvisor = advisorRef.current;
@@ -124,6 +181,7 @@ export function TransactionStep({ w, plan }: { w: Wizard; plan: MonarchPreview }
     let separated = 0;
     for (const { row } of pairsRef.current) {
       if (
+        isAutoMatchOneDay(row) ||
         clearedAutoSet.has(row.row_index) ||
         Object.hasOwn(liveInput.resolutions, row.row_index) ||
         liveInput.omitted_rows.includes(row.row_index)
@@ -151,7 +209,7 @@ export function TransactionStep({ w, plan }: { w: Wizard; plan: MonarchPreview }
       autoChanges.map((c) => `${c.row.row_index}=${c.action}`).join(",");
     if (appliedAutoSigRef.current === sig) return;
     appliedAutoSigRef.current = sig;
-    setAutoDecidedBanner({ total: autoChanges.length, matched, separated });
+    setAutoDecidedBanner({ source: "decision_api", total: autoChanges.length, matched, separated });
     applyRef.current(autoChanges, { auto: true });
   }, [
     advisor.answerCount,
@@ -312,10 +370,21 @@ export function TransactionStep({ w, plan }: { w: Wizard; plan: MonarchPreview }
       <div className="migration-note migration-between" data-testid="tx-autofill-banner">
         <span>
           <Icon name="sparkles" size={13} />{" "}
-          <strong>
-            Decision API auto-decided {countLabel(autoDecidedBanner.total, "match", "matches")}
-          </strong>{" "}
-          ({autoDecidedBanner.matched} same transaction, {autoDecidedBanner.separated} kept separate)
+          {autoDecidedBanner.source === "one_day" ? (
+            <>
+              <strong>
+                Auto-matched {countLabel(autoDecidedBanner.total, "match", "matches")}
+              </strong>{" "}
+              (same account &amp; exact amount within 1 day)
+            </>
+          ) : (
+            <>
+              <strong>
+                Decision API auto-decided {countLabel(autoDecidedBanner.total, "match", "matches")}
+              </strong>{" "}
+              ({autoDecidedBanner.matched} same transaction, {autoDecidedBanner.separated} kept separate)
+            </>
+          )}
         </span>
         {previous?.auto && (
           <button

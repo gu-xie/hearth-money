@@ -295,6 +295,7 @@ struct Options {
     link_suggestions: bool,
     saved_imports: bool,
     session_tags: bool,
+    decision_pairs: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     decision_review: Option<decisions::Disclosure>,
 }
@@ -318,6 +319,7 @@ fn load_options(conn: &Connection, user_id: &str) -> ApiResult<Options> {
         link_suggestions: true,
         saved_imports: true,
         session_tags: true,
+        decision_pairs: true,
         decision_review: None,
     })
 }
