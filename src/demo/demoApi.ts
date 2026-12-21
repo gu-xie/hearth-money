@@ -24,7 +24,12 @@ import type {
   DecisionResponse,
   DeleteConnectionResult,
   DraftRuleResponse,
+  AccountTypeSuggestionsResponse,
+  CreateCategoryInput,
+  DeleteCategoryResult,
   DuplicateAccountSuggestion,
+  MergeDuplicateStrategy,
+  UpdateCategoryInput,
   ImportCommitResponse,
   ImportPreviewResponse,
   ImportPreviewRow,
@@ -1864,14 +1869,28 @@ export const demoApi = {
 
   async updateAccount(
     id: string,
-    patch: Partial<Pick<Account, "name" | "visibility" | "is_hidden" | "current_balance_cents">> & {
+    patch: Partial<
+      Pick<Account, "name" | "account_type" | "visibility" | "is_hidden" | "current_balance_cents">
+    > & {
       reset_name?: boolean;
     },
   ): Promise<Account> {
     const idx = state.accounts.findIndex((a) => a.id === id);
     if (idx === -1) throw new Error("Account not found");
     const existing = state.accounts[idx];
-    if (patch.visibility !== undefined || patch.is_hidden !== undefined) {
+    const isAsset =
+      existing.account_type === "other" &&
+      Boolean(existing.account_subtype) &&
+      ["real_estate", "vehicle", "valuable", "other_asset"].includes(existing.account_subtype!);
+    if (isAsset && patch.account_type !== undefined && patch.account_type !== existing.account_type) {
+      throw new Error("Use Edit Asset to manage tracked physical assets.");
+    }
+    const leavingLoan =
+      (existing.account_type === "loan" || existing.account_type === "mortgage") &&
+      patch.account_type !== undefined &&
+      patch.account_type !== "loan" &&
+      patch.account_type !== "mortgage";
+    if (patch.visibility !== undefined || patch.is_hidden !== undefined || leavingLoan) {
       for (const [accountId, link] of state.migration.assetLinks) {
         if (accountId === id || link.loan_id === id) link.loan_id = null;
       }
@@ -1999,6 +2018,105 @@ export const demoApi = {
 
   async getCategories(): Promise<Category[]> {
     return [...state.categories];
+  },
+
+  async createCategory(input: CreateCategoryInput): Promise<Category> {
+    const name = input.name.replace(/[\x00-\x1f\x7f]/g, "").trim();
+    const group_name = input.group_name.replace(/[\x00-\x1f\x7f]/g, "").trim();
+    if (!name || !group_name) throw new Error("category name and group_name are required");
+    if (name.length > 80 || group_name.length > 80) throw new Error("category labels must be 80 characters or fewer");
+    if (input.is_income && input.is_transfer) throw new Error("a category cannot be both income and transfer");
+    if (state.categories.some((c) => c.name.trim().toLowerCase() === name.toLowerCase())) {
+      throw new Error("A category with that name already exists.");
+    }
+    const cat: Category = {
+      id: `cat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      group_name,
+      name,
+      icon: input.icon?.trim() || "tag",
+      color: input.color?.trim() || "#7b889e",
+      is_income: Boolean(input.is_income),
+      is_transfer: Boolean(input.is_transfer),
+      is_system: false,
+      sort_order: input.sort_order ?? 100,
+    };
+    state.categories.push(cat);
+    return { ...cat };
+  },
+
+  async updateCategory(id: string, patch: UpdateCategoryInput): Promise<Category> {
+    const idx = state.categories.findIndex((c) => c.id === id);
+    if (idx === -1) throw new Error(`category '${id}' not found`);
+    const existing = state.categories[idx];
+    if (
+      existing.is_system &&
+      ((patch.is_income !== undefined && patch.is_income !== existing.is_income) ||
+        (patch.is_transfer !== undefined && patch.is_transfer !== existing.is_transfer))
+    ) {
+      throw new Error("System category income/transfer flags cannot be changed.");
+    }
+    const nextName =
+      patch.name !== undefined ? patch.name.replace(/[\x00-\x1f\x7f]/g, "").trim() : existing.name;
+    const nextGroup =
+      patch.group_name !== undefined
+        ? patch.group_name.replace(/[\x00-\x1f\x7f]/g, "").trim()
+        : existing.group_name;
+    if (!nextName || !nextGroup) throw new Error("category name and group_name are required");
+    const nextIncome = patch.is_income ?? existing.is_income;
+    const nextTransfer = patch.is_transfer ?? existing.is_transfer;
+    if (nextIncome && nextTransfer) throw new Error("a category cannot be both income and transfer");
+    if (state.categories.some((c) => c.id !== id && c.name.trim().toLowerCase() === nextName.toLowerCase())) {
+      throw new Error("A category with that name already exists.");
+    }
+    const updated: Category = {
+      ...existing,
+      group_name: nextGroup,
+      name: nextName,
+      icon: patch.icon?.trim() || existing.icon,
+      color: patch.color?.trim() || existing.color,
+      is_income: nextIncome,
+      is_transfer: nextTransfer,
+      sort_order: patch.sort_order ?? existing.sort_order,
+    };
+    state.categories[idx] = updated;
+    return { ...updated };
+  },
+
+  async deleteCategory(id: string, replacement_category_id?: string | null): Promise<DeleteCategoryResult> {
+    const existing = state.categories.find((c) => c.id === id);
+    if (!existing) throw new Error(`category '${id}' not found`);
+    if (existing.is_system) throw new Error("System categories cannot be deleted.");
+    const rep = replacement_category_id?.trim() || null;
+    if (rep === id) throw new Error("replacement_category_id must be different from the deleted category");
+    if (rep && !state.categories.some((c) => c.id === rep)) {
+      throw new Error(`replacement category '${rep}' not found`);
+    }
+    let reassigned_transactions = 0;
+    state.transactions = state.transactions.map((t) => {
+      if (t.category_id === id || t.ai_suggested_category_id === id) {
+        if (t.category_id === id && rep) reassigned_transactions += 1;
+        return {
+          ...t,
+          category_id: t.category_id === id ? rep : t.category_id,
+          ai_suggested_category_id:
+            t.ai_suggested_category_id === id ? rep : t.ai_suggested_category_id,
+        };
+      }
+      return t;
+    });
+    state.recurring = state.recurring.map((r) =>
+      r.category_id === id ? { ...r, category_id: rep } : r,
+    );
+    let updated_rules = 0;
+    state.rules = state.rules.map((r) => {
+      if (r.actions.set_category_id === id) {
+        updated_rules += 1;
+        return { ...r, actions: { ...r.actions, set_category_id: rep } };
+      }
+      return r;
+    });
+    state.categories = state.categories.filter((c) => c.id !== id);
+    return { deleted: true, id, reassigned_transactions, updated_rules };
   },
 
   async getTags(): Promise<Tag[]> {
@@ -2553,10 +2671,62 @@ export const demoApi = {
     return [];
   },
 
+  async suggestAccountTypes(): Promise<AccountTypeSuggestionsResponse> {
+    const active = state.accounts.filter(
+      (a) =>
+        !a.is_hidden &&
+        !(
+          a.account_type === "other" &&
+          a.account_subtype &&
+          ["real_estate", "vehicle", "valuable", "other_asset"].includes(a.account_subtype)
+        ),
+    );
+    const suggestions: AccountTypeSuggestionsResponse["suggestions"] = [];
+    for (const a of active) {
+      const text = `${a.name} ${a.account_subtype ?? ""}`.toLowerCase();
+      let suggested: Account["account_type"] | null = null;
+      if (/\b(mortgage)\b/.test(text)) suggested = "mortgage";
+      else if (/\b(loan|heloc)\b/.test(text)) suggested = "loan";
+      else if (
+        /\b(card|bonvoy|marriott|explorer|quest|sapphire|freedom|venture|quicksilver|savor|strata|platinum|amex|visa|mastercard|discover|skymiles|aadvantage|hilton|hyatt|ihg|rewards)\b/.test(
+          text,
+        ) &&
+        !/\b(checking|debit)\b/.test(text)
+      ) {
+        suggested = "credit";
+      } else if (/\b(cash reserve|money market|savings|saving|hysa)\b/.test(text)) {
+        suggested = "savings";
+      } else if (/\b(brokerage|invest|investing|investment|ira|roth|401k|retirement|pcra|crypto|hsa)\b/.test(text)) {
+        suggested = "investment";
+      } else if (/\b(checking|debit)\b/.test(text)) {
+        suggested = "checking";
+      }
+      if (suggested && suggested !== a.account_type) {
+        suggestions.push({
+          account_id: a.id,
+          account_name: a.name,
+          institution_name: a.institution_name,
+          current_type: a.account_type,
+          suggested_type: suggested,
+          confidence: 0.92,
+        });
+      }
+    }
+    return {
+      available: true,
+      reason: null,
+      provider: "Local demo",
+      checked_count: active.length,
+      failed_count: 0,
+      suggestions,
+    };
+  },
+
   async mergeDuplicateAccount(
     primary_account_id: string,
     duplicate_account_id: string,
     _merge_revision?: string,
+    strategy: MergeDuplicateStrategy = "merge",
   ): Promise<MergeDuplicateAccountResult> {
     const primary = state.accounts.find((a) => a.id === primary_account_id);
     const dup = state.accounts.find((a) => a.id === duplicate_account_id);
@@ -2564,13 +2734,28 @@ export const demoApi = {
       throw new Error("Invalid accounts for duplicate merge");
     }
     let moved_transactions = 0;
-    state.transactions = state.transactions.map((t) => {
-      if (t.account_id === dup.id) {
-        moved_transactions += 1;
-        return { ...t, account_id: primary.id };
-      }
-      return t;
-    });
+    let discarded_transactions = 0;
+    if (strategy === "keep_primary") {
+      const removedIds = new Set(
+        state.transactions.filter((t) => t.account_id === dup.id).map((t) => t.id),
+      );
+      discarded_transactions = removedIds.size;
+      state.transactions = state.transactions
+        .filter((t) => !removedIds.has(t.id))
+        .map((t) =>
+          t.transfer_pair_id && removedIds.has(t.transfer_pair_id)
+            ? { ...t, transfer_pair_id: null }
+            : t,
+        );
+    } else {
+      state.transactions = state.transactions.map((t) => {
+        if (t.account_id === dup.id) {
+          moved_transactions += 1;
+          return { ...t, account_id: primary.id };
+        }
+        return t;
+      });
+    }
     state.recurring = state.recurring.map((r) =>
       r.account_id === dup.id ? { ...r, account_id: primary.id } : r,
     );
@@ -2581,6 +2766,7 @@ export const demoApi = {
       removed_account_id: dup.id,
       moved_transactions,
       deduplicated_transactions: 0,
+      discarded_transactions,
       moved_balances: 0,
       linked_connection_id: dup.connection_id,
     };

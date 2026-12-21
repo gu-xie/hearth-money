@@ -20,6 +20,7 @@ import {
 import { Icon } from "../shared/Icon";
 import { formatCents, MoneyCell } from "../shared/MoneyCell";
 import { PrivacyBadge } from "../shared/PrivacyBadge";
+import { CategoriesManagerSection } from "../settings/CategoriesManagerSection";
 
 function formatRuleConditions(cond: RuleConditions): string {
   const parts: string[] = [];
@@ -62,6 +63,7 @@ export const RulesPage: React.FC = () => {
   const [categories, setCategories] = useState<Category[]>(() => cachedCategories ?? []);
   const [aiStatus, setAiStatus] = useState<AiStatus | null>(() => cachedAiStatus ?? null);
   const [exampleMerchants, setExampleMerchants] = useState<string[]>([]);
+  const [activeSection, setActiveSection] = useState<"rules" | "categories">("rules");
 
   // Full deterministic rule builder state (clean empty default — P1-4)
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
@@ -424,6 +426,31 @@ export const RulesPage: React.FC = () => {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <div className="segmented" role="tablist" aria-label="Rules and Categories sections" style={{ alignSelf: "flex-start" }}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeSection === "rules"}
+          className={activeSection === "rules" ? "active" : ""}
+          onClick={() => setActiveSection("rules")}
+        >
+          <Icon name="rules" size={13} /> Rules ({rules.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeSection === "categories"}
+          className={activeSection === "categories" ? "active" : ""}
+          onClick={() => setActiveSection("categories")}
+        >
+          <Icon name="tag" size={13} /> Categories ({categories.length})
+        </button>
+      </div>
+
+      {activeSection === "categories" ? (
+        <CategoriesManagerSection />
+      ) : (
+        <>
       {/* Plain-English AI Rule Drafter */}
       <div className="card card-compact">
         <form onSubmit={handleDraftRule} style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
@@ -864,6 +891,8 @@ export const RulesPage: React.FC = () => {
           </div>
         )}
       </div>
+        </>
+      )}
     </div>
   );
 };

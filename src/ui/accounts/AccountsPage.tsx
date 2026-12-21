@@ -6,6 +6,7 @@ import { AssetDialog } from "./AssetDialog";
 import type {
   Account,
   AccountType,
+  AccountTypeSuggestion,
   AccountVisibility,
   Connection,
   ConnectionAccountLinkInfo,
@@ -62,6 +63,21 @@ function formatConnectorBadge(conn: Connection): string {
 }
 
 const LIABILITY_TYPES = new Set<AccountType>(["credit", "loan", "mortgage"]);
+
+const INLINE_ACCOUNT_TYPE_OPTIONS: Array<{ value: AccountType; label: string }> = [
+  { value: "checking", label: "Checking" },
+  { value: "savings", label: "Savings" },
+  { value: "credit", label: "Credit" },
+  { value: "investment", label: "Investment" },
+  { value: "loan", label: "Loan" },
+  { value: "mortgage", label: "Mortgage" },
+  { value: "cash", label: "Cash" },
+  { value: "other", label: "Other" },
+];
+
+function formatAccountTypeLabel(type: AccountType): string {
+  return INLINE_ACCOUNT_TYPE_OPTIONS.find((opt) => opt.value === type)?.label ?? type;
+}
 
 const ACCOUNT_TYPES: Array<{ value: AccountType; label: string }> = [
   { value: "checking", label: "Checking" },
@@ -136,6 +152,12 @@ export const AccountsPage: React.FC = () => {
   const [editingBalanceId, setEditingBalanceId] = useState<string | null>(null);
   const [editingBalanceVal, setEditingBalanceVal] = useState("");
   const [savingBalance, setSavingBalance] = useState(false);
+  const [savingTypeId, setSavingTypeId] = useState<string | null>(null);
+  const [checkingAccountTypes, setCheckingAccountTypes] = useState(false);
+  const [typeSuggestions, setTypeSuggestions] = useState<AccountTypeSuggestion[]>([]);
+  const [typeSuggestionsProvider, setTypeSuggestionsProvider] = useState<string | null>(null);
+  const [acceptingAllTypes, setAcceptingAllTypes] = useState(false);
+  const typeCheckSeqRef = useRef(0);
   const [confirmDeleteAcctId, setConfirmDeleteAcctId] = useState<string | null>(null);
   const [busyConnId, setBusyConnId] = useState<string | null>(null);
   const [connLinks, setConnLinks] = useState<Record<string, ConnectionAccountLinkInfo[]>>({});
@@ -145,6 +167,21 @@ export const AccountsPage: React.FC = () => {
   const [swappedDupPairs, setSwappedDupPairs] = useState<Record<string, boolean>>({});
   const [hidingDupId, setHidingDupId] = useState<string | null>(null);
   const [mergingAllDups, setMergingAllDups] = useState(false);
+  const [keepPrimaryTarget, setKeepPrimaryTarget] = useState<{
+    primaryId: string;
+    primaryName: string;
+    primaryInst: string;
+    primaryBalanceCents?: number;
+    primaryTxCount?: number;
+    duplicateId: string;
+    duplicateName: string;
+    duplicateInst: string;
+    duplicateBalanceCents?: number;
+    duplicateTxCount?: number;
+    mask: string | null;
+    revision: string;
+    blockers: string[];
+  } | null>(null);
 
   // Remove / Purge Bank Feed modal state
   const [removeConnTarget, setRemoveConnTarget] = useState<Connection | null>(null);
@@ -474,6 +511,110 @@ export const AccountsPage: React.FC = () => {
     }
   };
 
+  const handleChangeAccountType = async (acct: Account, nextType: AccountType) => {
+    if (nextType === acct.account_type || savingTypeId === acct.id) return;
+    setSavingTypeId(acct.id);
+    try {
+      await api.updateAccount(acct.id, { account_type: nextType });
+      setTypeSuggestions((prev) => prev.filter((s) => s.account_id !== acct.id));
+      invalidateCache(["net-worth:", "accounts", "cash-flow:", "spend-pulse:"]);
+      triggerRefresh();
+      pushToast(`Updated ${acct.name} to ${formatAccountTypeLabel(nextType)}`);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Failed to update account type");
+    } finally {
+      setSavingTypeId(null);
+    }
+  };
+
+  const handleCheckAccountTypes = async () => {
+    if (checkingAccountTypes) return;
+    const seq = ++typeCheckSeqRef.current;
+    setCheckingAccountTypes(true);
+    try {
+      const res = await api.suggestAccountTypes();
+      if (typeCheckSeqRef.current !== seq) return;
+      if (!res.available) {
+        pushToast(
+          res.reason ??
+            "Decision API is off or blocked by privacy settings. Configure AI Inference in Settings -> AI & Automation.",
+        );
+        return;
+      }
+      setTypeSuggestionsProvider(res.provider ?? null);
+      setTypeSuggestions(res.suggestions);
+      if (res.suggestions.length === 0) {
+        const failNote = res.failed_count > 0 ? ` (${res.failed_count} could not be checked)` : "";
+        pushToast(`Checked ${res.checked_count} accounts — all account types look good.${failNote}`);
+      }
+    } catch (err) {
+      if (typeCheckSeqRef.current !== seq) return;
+      pushToast(err instanceof Error ? err.message : "Could not check account types");
+    } finally {
+      if (typeCheckSeqRef.current === seq) {
+        setCheckingAccountTypes(false);
+      }
+    }
+  };
+
+  const handleAcceptTypeSuggestion = async (sug: AccountTypeSuggestion) => {
+    if (savingTypeId === sug.account_id || acceptingAllTypes) return;
+    setSavingTypeId(sug.account_id);
+    try {
+      await api.updateAccount(sug.account_id, { account_type: sug.suggested_type });
+      setTypeSuggestions((prev) => prev.filter((s) => s.account_id !== sug.account_id));
+      invalidateCache(["net-worth:", "accounts", "cash-flow:", "spend-pulse:"]);
+      triggerRefresh();
+      pushToast(`Updated ${sug.account_name} to ${formatAccountTypeLabel(sug.suggested_type)}`);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Failed to update account type");
+    } finally {
+      setSavingTypeId(null);
+    }
+  };
+
+  const handleDismissTypeSuggestion = (accountId: string) => {
+    setTypeSuggestions((prev) => prev.filter((s) => s.account_id !== accountId));
+  };
+
+  const handleAcceptAllTypeSuggestions = async () => {
+    if (acceptingAllTypes || Boolean(savingTypeId) || typeSuggestions.length === 0) return;
+    setAcceptingAllTypes(true);
+    const snapshot = [...typeSuggestions];
+    const acceptedIds = new Set<string>();
+    let failedCount = 0;
+    let lastErr: string | null = null;
+    try {
+      for (const sug of snapshot) {
+        try {
+          await api.updateAccount(sug.account_id, { account_type: sug.suggested_type });
+          acceptedIds.add(sug.account_id);
+        } catch (err) {
+          failedCount += 1;
+          lastErr = err instanceof Error ? err.message : "Failed to update account type";
+        }
+      }
+      setTypeSuggestions((prev) => prev.filter((s) => !acceptedIds.has(s.account_id)));
+      if (acceptedIds.size > 0) {
+        invalidateCache(["net-worth:", "accounts", "cash-flow:", "spend-pulse:"]);
+        triggerRefresh();
+      }
+      if (acceptedIds.size > 0 && failedCount > 0) {
+        pushToast(
+          `Updated ${acceptedIds.size} account ${acceptedIds.size === 1 ? "type" : "types"} (${failedCount} failed: ${lastErr ?? "retry"})`,
+        );
+      } else if (acceptedIds.size > 0) {
+        pushToast(
+          `Updated ${acceptedIds.size} account ${acceptedIds.size === 1 ? "type" : "types"}`,
+        );
+      } else if (failedCount > 0) {
+        pushToast(lastErr ?? "Failed to update account types");
+      }
+    } finally {
+      setAcceptingAllTypes(false);
+    }
+  };
+
   const handleDeleteAccount = async (acct: Account) => {
     try {
       await api.deleteAccount(acct.id);
@@ -640,9 +781,25 @@ export const AccountsPage: React.FC = () => {
     }
   };
 
+  useEffect(() => {
+    if (!keepPrimaryTarget) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !mergingDupId) {
+        setKeepPrimaryTarget(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [keepPrimaryTarget, mergingDupId]);
+
   const resolveDupDirection = (sug: DuplicateAccountSuggestion) => {
     const pairKey = `${sug.primary_account_id}:${sug.duplicate_account_id}`;
     const swapped = Boolean(swappedDupPairs[pairKey] && sug.swap_merge_revision);
+    const blockers = swapped ? (sug.swap_blockers ?? sug.blockers ?? []) : (sug.blockers ?? []);
+    const rawKeepPrimaryBlockers = swapped
+      ? sug.swap_keep_primary_blockers
+      : sug.keep_primary_blockers;
+    const keepPrimaryBlockers = rawKeepPrimaryBlockers ?? blockers;
     return {
       pairKey,
       swapped,
@@ -651,13 +808,18 @@ export const AccountsPage: React.FC = () => {
       primaryInst: swapped
         ? (sug.duplicate_institution_name ?? sug.institution_name)
         : (sug.primary_institution_name ?? sug.institution_name),
+      primaryBalanceCents: swapped ? sug.duplicate_balance_cents : sug.primary_balance_cents,
+      primaryTxCount: swapped ? sug.duplicate_transaction_count : sug.primary_transaction_count,
       duplicateId: swapped ? sug.primary_account_id : sug.duplicate_account_id,
       duplicateName: swapped ? sug.primary_account_name : sug.duplicate_account_name,
       duplicateInst: swapped
         ? (sug.primary_institution_name ?? sug.institution_name)
         : (sug.duplicate_institution_name ?? sug.institution_name),
+      duplicateBalanceCents: swapped ? sug.primary_balance_cents : sug.duplicate_balance_cents,
+      duplicateTxCount: swapped ? sug.primary_transaction_count : sug.duplicate_transaction_count,
       revision: swapped ? (sug.swap_merge_revision ?? sug.merge_revision) : sug.merge_revision,
-      blockers: swapped ? (sug.swap_blockers ?? sug.blockers ?? []) : (sug.blockers ?? []),
+      blockers,
+      keepPrimaryBlockers,
     };
   };
 
@@ -678,6 +840,53 @@ export const AccountsPage: React.FC = () => {
       );
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Could not merge duplicate accounts");
+      triggerRefresh();
+    } finally {
+      setMergingDupId(null);
+    }
+  };
+
+  const openKeepPrimaryModal = (sug: DuplicateAccountSuggestion) => {
+    const dir = resolveDupDirection(sug);
+    if (mergingDupId || mergingAllDups || hidingDupId || dir.keepPrimaryBlockers.length > 0) return;
+    setKeepPrimaryTarget({
+      primaryId: dir.primaryId,
+      primaryName: dir.primaryName,
+      primaryInst: dir.primaryInst,
+      primaryBalanceCents: dir.primaryBalanceCents,
+      primaryTxCount: dir.primaryTxCount,
+      duplicateId: dir.duplicateId,
+      duplicateName: dir.duplicateName,
+      duplicateInst: dir.duplicateInst,
+      duplicateBalanceCents: dir.duplicateBalanceCents,
+      duplicateTxCount: dir.duplicateTxCount,
+      mask: sug.mask,
+      revision: dir.revision,
+      blockers: dir.blockers,
+    });
+  };
+
+  const confirmKeepPrimaryDuplicate = async () => {
+    if (!keepPrimaryTarget || mergingDupId || mergingAllDups) return;
+    const target = keepPrimaryTarget;
+    setMergingDupId(target.duplicateId);
+    try {
+      const res = await api.mergeDuplicateAccount(
+        target.primaryId,
+        target.duplicateId,
+        target.revision,
+        "keep_primary",
+      );
+      setKeepPrimaryTarget(null);
+      invalidateCache(["net-worth:", "accounts", "connections", "cash-flow:", "spend-pulse:", "transactions"]);
+      triggerRefresh();
+      const discarded = res.discarded_transactions ?? 0;
+      pushToast(
+        `Kept ${target.primaryName} & discarded duplicate ${target.duplicateName} (${discarded} duplicate ${discarded === 1 ? "transaction" : "transactions"} removed)`,
+      );
+    } catch (err) {
+      setKeepPrimaryTarget(null);
+      pushToast(err instanceof Error ? err.message : "Could not discard duplicate account");
       triggerRefresh();
     } finally {
       setMergingDupId(null);
@@ -1025,9 +1234,32 @@ export const AccountsPage: React.FC = () => {
                     </td>
                     <td style={{ color: "var(--text-secondary)" }}>{a.institution_name}</td>
                     <td>
-                      <span className="badge chip-shared" style={{ textTransform: "capitalize" }}>
-                        {a.account_type}
-                      </span>
+                      <select
+                        className="badge chip-shared"
+                        aria-label={`Account type for ${a.name}`}
+                        value={a.account_type}
+                        disabled={!isWritable || savingTypeId === a.id || acceptingAllTypes}
+                        onChange={(e) =>
+                          void handleChangeAccountType(a, e.target.value as AccountType)
+                        }
+                        style={{
+                          cursor: isWritable ? "pointer" : "default",
+                          border: "1px solid var(--border-hairline)",
+                          padding: "2px 6px",
+                          fontSize: 11.5,
+                          fontWeight: 500,
+                          borderRadius: 999,
+                          background: "var(--bg-well)",
+                          color: "var(--text-primary)",
+                        }}
+                        title="Change account type"
+                      >
+                        {INLINE_ACCOUNT_TYPE_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
                     </td>
                     <td>
                       <button
@@ -1176,6 +1408,18 @@ export const AccountsPage: React.FC = () => {
               {showHidden ? "Hide" : "Show"} Hidden ({hiddenCount})
             </button>
           )}
+          {!propertyOnly && activeAccounts.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={!isWritable || checkingAccountTypes || acceptingAllTypes}
+              onClick={() => void handleCheckAccountTypes()}
+              title="Use the Decision API to check for misclassified account types"
+            >
+              <Icon name="sparkles" size={12} />{" "}
+              {checkingAccountTypes ? "Checking Types…" : "Check Account Types"}
+            </button>
+          )}
           <button className={propertyOnly ? "btn btn-sm btn-primary" : "btn btn-sm"} disabled={!isWritable} onClick={showNewAsset}>
             <Icon name="plus" size={13} /> Add asset
           </button>
@@ -1192,6 +1436,111 @@ export const AccountsPage: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {!propertyOnly && typeSuggestions.length > 0 && (
+        <div
+          className="surface-card"
+          data-testid="account-type-suggestions-banner"
+          style={{
+            padding: "12px 16px",
+            borderColor: "var(--accent)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <Icon name="sparkles" size={14} />
+              <strong style={{ fontSize: 13 }}>
+                {typeSuggestions.length} account type{" "}
+                {typeSuggestions.length === 1 ? "change" : "changes"} suggested by Decision API
+              </strong>
+              {typeSuggestionsProvider && (
+                <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                  via {typeSuggestionsProvider}
+                </span>
+              )}
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                disabled={acceptingAllTypes || Boolean(savingTypeId)}
+                onClick={() => setTypeSuggestions([])}
+              >
+                Discard All
+              </button>
+              {typeSuggestions.length >= 2 && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={acceptingAllTypes || Boolean(savingTypeId)}
+                  onClick={() => void handleAcceptAllTypeSuggestions()}
+                >
+                  {acceptingAllTypes
+                    ? "Applying…"
+                    : `Accept All (${typeSuggestions.length})`}
+                </button>
+              )}
+            </div>
+          </div>
+          {typeSuggestions.map((sug) => {
+            const isSaving = savingTypeId === sug.account_id;
+            const pct = Math.round(sug.confidence * 100);
+            return (
+              <div
+                key={sug.account_id}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  flexWrap: "wrap",
+                  padding: "8px 10px",
+                  borderRadius: 8,
+                  background: "var(--surface-1)",
+                  border: "1px solid var(--border-subtle)",
+                  fontSize: 12,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <strong>{sug.account_name}</strong>
+                  <span style={{ color: "var(--text-muted)" }}>({sug.institution_name})</span>
+                  <span className="badge chip-shared">
+                    {formatAccountTypeLabel(sug.current_type)}
+                  </span>
+                  <span style={{ color: "var(--text-muted)" }}>→</span>
+                  <span className="pill-badge tone-green">
+                    {formatAccountTypeLabel(sug.suggested_type)}
+                  </span>
+                  <span className="tabular-nums" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    {pct}%
+                  </span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    disabled={isSaving || acceptingAllTypes}
+                    onClick={() => handleDismissTypeSuggestion(sug.account_id)}
+                  >
+                    Discard
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={isSaving || acceptingAllTypes}
+                    onClick={() => void handleAcceptTypeSuggestion(sug)}
+                  >
+                    {isSaving ? "Saving…" : "Accept"}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {!propertyOnly && duplicateSuggestions.length > 0 && (
         <div
@@ -1233,6 +1582,10 @@ export const AccountsPage: React.FC = () => {
           {duplicateSuggestions.map((sug) => {
             const dir = resolveDupDirection(sug);
             const hasBlockers = dir.blockers.length > 0;
+            const canKeepPrimary = hasBlockers && dir.keepPrimaryBlockers.length === 0;
+            const displayBlockers = hasBlockers
+              ? Array.from(new Set([...dir.blockers, ...dir.keepPrimaryBlockers]))
+              : [];
             const distinctInst =
               dir.primaryInst &&
               dir.duplicateInst &&
@@ -1292,24 +1645,38 @@ export const AccountsPage: React.FC = () => {
                     >
                       {hidingDupId === dir.duplicateId ? "Hiding…" : "Hide Duplicate"}
                     </button>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      style={{ fontSize: 12, padding: "4px 10px" }}
-                      disabled={hasBlockers || mergingAllDups || mergingDupId === dir.duplicateId}
-                      onClick={() => void handleMergeDuplicate(sug)}
-                    >
-                      {mergingDupId === dir.duplicateId
-                        ? "Merging…"
-                        : hasBlockers
-                          ? "Resolve Conflicts First"
-                          : "Merge & Deduplicate"}
-                    </button>
+                    {canKeepPrimary ? (
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        style={{ fontSize: 12, padding: "4px 10px" }}
+                        disabled={mergingAllDups || hidingDupId === dir.duplicateId || mergingDupId === dir.duplicateId}
+                        onClick={() => openKeepPrimaryModal(sug)}
+                      >
+                        {mergingDupId === dir.duplicateId
+                          ? "Discarding…"
+                          : "Keep Winner & Discard Duplicate"}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        style={{ fontSize: 12, padding: "4px 10px" }}
+                        disabled={hasBlockers || mergingAllDups || mergingDupId === dir.duplicateId}
+                        onClick={() => void handleMergeDuplicate(sug)}
+                      >
+                        {mergingDupId === dir.duplicateId
+                          ? "Merging…"
+                          : hasBlockers
+                            ? "Resolve Conflicts First"
+                            : "Merge & Deduplicate"}
+                      </button>
+                    )}
                   </div>
                 </div>
-                {hasBlockers && (
+                {displayBlockers.length > 0 && (
                   <div style={{ fontSize: 11, color: "var(--red)" }}>
-                    {dir.blockers.join(" ")}
+                    {displayBlockers.join(" ")}
                   </div>
                 )}
               </div>
@@ -2169,6 +2536,154 @@ export const AccountsPage: React.FC = () => {
         </div>
         );
       })()}
+
+      {keepPrimaryTarget && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Keep winner and discard duplicate"
+          data-testid="keep-primary-duplicate-modal"
+          onClick={() => {
+            if (!mergingDupId) setKeepPrimaryTarget(null);
+          }}
+        >
+          <div
+            className="glass-panel"
+            style={{ padding: 20, maxWidth: 480, width: "100%", maxHeight: "88vh", overflowY: "auto" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="card-header" style={{ marginBottom: 12 }}>
+              <div>
+                <h2 className="card-title">Keep Winner &amp; Discard Duplicate</h2>
+                <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>
+                  Keep your chosen account untouched and permanently remove the duplicate copy
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon"
+                onClick={() => setKeepPrimaryTarget(null)}
+                disabled={Boolean(mergingDupId)}
+                aria-label="Close keep winner modal"
+              >
+                <Icon name="x" size={14} />
+              </button>
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div
+                style={{
+                  padding: "10px 12px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "var(--bg-well)",
+                  border: "1px solid var(--border-hairline)",
+                  fontSize: 12.5,
+                }}
+              >
+                <div style={{ fontSize: 11, fontWeight: 600, color: "var(--green, #16a34a)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
+                  Keep (Winner — stays untouched)
+                </div>
+                <div style={{ marginTop: 4, fontWeight: 600 }}>
+                  {keepPrimaryTarget.primaryName}
+                  {keepPrimaryTarget.primaryInst ? (
+                    <span style={{ fontWeight: 400, color: "var(--text-muted)" }}>
+                      {" "}({keepPrimaryTarget.primaryInst})
+                    </span>
+                  ) : null}
+                </div>
+                <div style={{ marginTop: 3, fontSize: 12, color: "var(--text-secondary)", display: "flex", gap: 10, flexWrap: "wrap" }}>
+                  {keepPrimaryTarget.primaryBalanceCents !== undefined && (
+                    <span>Balance: <MoneyCell cents={keepPrimaryTarget.primaryBalanceCents} /></span>
+                  )}
+                  {keepPrimaryTarget.primaryTxCount !== undefined && (
+                    <span>
+                      {keepPrimaryTarget.primaryTxCount}{" "}
+                      {keepPrimaryTarget.primaryTxCount === 1 ? "transaction" : "transactions"}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div
+                style={{
+                  padding: "10px 12px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "var(--red-subtle, rgba(239,68,68,0.08))",
+                  border: "1px solid var(--red)",
+                  fontSize: 12.5,
+                }}
+              >
+                <div style={{ fontSize: 11, fontWeight: 600, color: "var(--red)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
+                  Discard (Duplicate — permanently deleted)
+                </div>
+                <div style={{ marginTop: 4, fontWeight: 600 }}>
+                  {keepPrimaryTarget.duplicateName}
+                  {keepPrimaryTarget.duplicateInst ? (
+                    <span style={{ fontWeight: 400, color: "var(--text-muted)" }}>
+                      {" "}({keepPrimaryTarget.duplicateInst})
+                    </span>
+                  ) : null}
+                </div>
+                <div style={{ marginTop: 3, fontSize: 12, color: "var(--text-secondary)", display: "flex", gap: 10, flexWrap: "wrap" }}>
+                  {keepPrimaryTarget.duplicateBalanceCents !== undefined && (
+                    <span>Balance: <MoneyCell cents={keepPrimaryTarget.duplicateBalanceCents} /></span>
+                  )}
+                  {keepPrimaryTarget.duplicateTxCount !== undefined && (
+                    <span>
+                      {keepPrimaryTarget.duplicateTxCount}{" "}
+                      {keepPrimaryTarget.duplicateTxCount === 1 ? "transaction" : "transactions"} will be deleted
+                    </span>
+                  )}
+                </div>
+                <div style={{ marginTop: 6, fontSize: 11.5, color: "var(--text-secondary)" }}>
+                  Its bank feed account will be linked to the winner so future syncs will not recreate this duplicate.
+                </div>
+              </div>
+
+              {keepPrimaryTarget.blockers.length > 0 && (
+                <div
+                  style={{
+                    fontSize: 11.5,
+                    color: "var(--text-secondary)",
+                    padding: "8px 10px",
+                    borderRadius: "var(--radius-sm)",
+                    background: "var(--bg-well)",
+                    border: "1px solid var(--border-hairline)",
+                  }}
+                >
+                  <strong>Why automatic merge was blocked:</strong>{" "}
+                  {keepPrimaryTarget.blockers.join(" ")}
+                </div>
+              )}
+
+              <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                Want to keep the other account instead? Cancel and click <strong>Swap Winner</strong> first.
+              </div>
+
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => setKeepPrimaryTarget(null)}
+                  disabled={Boolean(mergingDupId)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  onClick={() => void confirmKeepPrimaryDuplicate()}
+                  disabled={Boolean(mergingDupId)}
+                  data-testid="confirm-keep-primary-duplicate-btn"
+                >
+                  {mergingDupId ? "Discarding…" : "Discard Duplicate & Keep Winner"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       <ConnectAccountModal
         open={connectionModalOpen}

@@ -124,8 +124,35 @@ impl<'a> Classifier<'a> {
                 if self.input.category_mode == CategoryMode::Rebuild {
                     return Ok((None, "review"));
                 }
+                // Decision API fallback mapping: only consulted in `hearth` mode after local
+                // Hearth rules, reviewed merchant history, and deterministic heuristics miss.
+                if let Some(fb) = self.input.category_fallbacks.get(source).map(String::as_str) {
+                    match fb {
+                        "review" => return Ok((None, "review")),
+                        "source" => {}
+                        id => {
+                            let c = self.by_id.get(id).ok_or_else(|| {
+                                ApiError::bad_request("A category changed. Choose it again.")
+                            })?;
+                            return Ok((Some((*c).clone()), "mapped"));
+                        }
+                    }
+                }
             }
-            None => {}
+            None => {
+                if let Some(fb) = self.input.category_fallbacks.get(source).map(String::as_str) {
+                    match fb {
+                        "review" => return Ok((None, "review")),
+                        "source" => {}
+                        id => {
+                            let c = self.by_id.get(id).ok_or_else(|| {
+                                ApiError::bad_request("A category changed. Choose it again.")
+                            })?;
+                            return Ok((Some((*c).clone()), "mapped"));
+                        }
+                    }
+                }
+            }
         }
         let label = key(source);
         if label.is_empty() || label == "uncategorized" {

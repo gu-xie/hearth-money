@@ -20,10 +20,14 @@ const NAV_SAVE_DEBOUNCE_MS = 250;
 function substantiveKey(cp: Checkpoint): string {
   const autoFilled = cp.progress.auto_filled;
   const clearedFields = cp.progress.cleared_fields;
+  const autoMappedCategories = cp.progress.auto_mapped_categories;
+  const clearedCategories = cp.progress.cleared_categories;
+  const categoryFallbacks = cp.input.category_fallbacks;
   return JSON.stringify([
     cp.input.mappings,
     cp.input.category_mode,
     cp.input.category_mappings,
+    ...(categoryFallbacks && Object.keys(categoryFallbacks).length ? [{ category_fallbacks: categoryFallbacks }] : []),
     cp.input.recategorize_matches,
     cp.input.mark_categorized_reviewed,
     cp.input.skip_tags,
@@ -38,6 +42,10 @@ function substantiveKey(cp: Checkpoint): string {
     cp.progress.queue?.account ?? null,
     ...(autoFilled && Object.keys(autoFilled).length ? [{ auto_filled: autoFilled }] : []),
     ...(clearedFields && Object.keys(clearedFields).length ? [{ cleared_fields: clearedFields }] : []),
+    ...(autoMappedCategories && Object.keys(autoMappedCategories).length
+      ? [{ auto_mapped_categories: autoMappedCategories }]
+      : []),
+    ...(clearedCategories && clearedCategories.length ? [{ cleared_categories: clearedCategories }] : []),
   ]);
 }
 

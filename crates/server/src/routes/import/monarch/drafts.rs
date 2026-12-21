@@ -103,6 +103,14 @@ struct AutoFillEntry {
     created_mapping: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AutoMappedCategoryEntry {
+    target: String,
+    confidence: f64,
+    kind: String,
+    label: String,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Progress {
     step: Step,
@@ -120,6 +128,10 @@ struct Progress {
     auto_filled: BTreeMap<String, AutoFillEntry>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     cleared_fields: BTreeMap<String, Vec<ClearedField>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    auto_mapped_categories: BTreeMap<String, AutoMappedCategoryEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cleared_categories: Vec<String>,
     #[serde(default)]
     revision: String,
     account: Option<String>,

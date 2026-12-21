@@ -505,6 +505,35 @@ pub(super) fn preview(
         );
     } else if let Some(blocker) = dependent_blocker(conn, id, &effects)? {
         blockers.push(blocker);
+    } else {
+        let missing_restored_cat: bool = conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM monarch_import_changes c
+                 WHERE c.import_id = ?1
+                   AND c.entity = 'transactions'
+                   AND c.before_json IS NOT NULL
+                   AND (
+                       (json_extract(c.before_json, '$.category_id') IS NOT NULL
+                        AND NOT EXISTS (
+                            SELECT 1 FROM categories cat
+                            WHERE cat.id = json_extract(c.before_json, '$.category_id')
+                        ))
+                       OR (json_extract(c.before_json, '$.ai_suggested_category_id') IS NOT NULL
+                           AND NOT EXISTS (
+                               SELECT 1 FROM categories cat
+                               WHERE cat.id = json_extract(c.before_json, '$.ai_suggested_category_id')
+                           ))
+                   )
+             )",
+            [id],
+            |r| r.get(0),
+        )?;
+        if missing_restored_cat {
+            blockers.push(
+                "A category referenced by this import's rollback snapshot no longer exists; forget this import instead."
+                    .into(),
+            );
+        }
     }
     let revision = hex::encode(Sha256::digest(serde_json::to_vec(&(
         id, user, version, &current,

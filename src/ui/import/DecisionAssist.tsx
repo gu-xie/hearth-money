@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { api, ApiError, getDecisionFailures } from "../../contracts/api";
-import type { DecisionReview, MonarchAccount, MonarchRow, ReviewAnswer, ReviewQuestion } from "../../contracts/monarch";
+import type { Category } from "../../contracts/types";
+import type { DecisionReview, MonarchAccount, MonarchPreview, MonarchRow, ReviewAnswer, ReviewQuestion } from "../../contracts/monarch";
 import { Icon } from "../shared/Icon";
 import { countLabel } from "./shared";
 
@@ -89,6 +90,35 @@ export function pairQuestion(row: MonarchRow): ReviewQuestion | undefined {
   if (days_apart <= 3) return { kind: "pair", monarch: row.merchant_name, hearth: row.matched.merchant, days_apart };
 }
 
+export function categoryQuestions(
+  plan: MonarchPreview,
+  existingCategories: Category[],
+): Array<{ source: string; question: ReviewQuestion }> {
+  const existingNames = new Set(existingCategories.map((c) => c.name.trim().toLowerCase()));
+  const dirs = new Map<string, { inflow: boolean; outflow: boolean }>();
+  for (const row of plan.rows) {
+    if (["excluded", "repeated"].includes(row.status) || !row.source_category) continue;
+    const entry = dirs.get(row.source_category) ?? { inflow: false, outflow: false };
+    if (row.amount_cents > 0) entry.inflow = true;
+    else if (row.amount_cents < 0) entry.outflow = true;
+    dirs.set(row.source_category, entry);
+  }
+  const out: Array<{ source: string; question: ReviewQuestion }> = [];
+  for (const source of Object.keys(plan.categories)) {
+    const trimmed = source.trim();
+    if (!trimmed) continue;
+    if (existingNames.has(trimmed.toLowerCase())) continue;
+    const d = dirs.get(source);
+    const direction: "outflow" | "inflow" | "mixed" =
+      d?.inflow && d?.outflow ? "mixed" : d?.inflow ? "inflow" : "outflow";
+    out.push({
+      source,
+      question: { kind: "category", source: trimmed, direction },
+    });
+  }
+  return out;
+}
+
 export const confidence = (answer: ReviewAnswer) => Math.round(answer.confidence * 100) + "%";
 export const questionKey = (q: ReviewQuestion) => JSON.stringify(q);
 const key = questionKey;
@@ -100,6 +130,7 @@ function redactText(value: string): string {
 function sampleQuestionPreview(q: ReviewQuestion): string {
   if (q.kind === "pair") return redactText(q.monarch) + " ↔ " + redactText(q.hearth);
   if (q.kind === "closure") return redactText(q.name) + " (closure check)";
+  if (q.kind === "category") return redactText(q.source) + " (category mapping)";
   return [redactText(q.name), redactText(q.institution), q.declared_type].filter(Boolean).join(" · ");
 }
 
@@ -257,10 +288,11 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
 
 export type Advisor = ReturnType<typeof useDecisionAssist>;
 
-export function DecisionAssist({ advisor, questions, accounts = false, disabled, autoRun = true, skippedStatementCount = 0, onRefresh, onRunStart, onRunComplete }: {
+export function DecisionAssist({ advisor, questions, accounts = false, categories = false, disabled, autoRun = true, skippedStatementCount = 0, onRefresh, onRunStart, onRunComplete }: {
   advisor: Advisor;
   questions: ReviewQuestion[];
   accounts?: boolean;
+  categories?: boolean;
   disabled: boolean;
   autoRun?: boolean;
   skippedStatementCount?: number;
@@ -376,13 +408,15 @@ export function DecisionAssist({ advisor, questions, accounts = false, disabled,
       {reviewed > 0 && <p>{countLabel(suggested, "suggestion")} · {reviewed - suggested} unsure across {countLabel(reviewed, "unique question")}.</p>}
       <p>{accounts
         ? "Uses account labels, institution, type, subtype, balance sign and activity clues to classify types, flip debt balance signs, and suggest closing dates on new manual accounts. You can undo auto-fill in one click."
-        : "Compares merchant names and days apart for eligible pairs with equal signed amounts. The current filters limit which pairs are checked."}</p>
+        : categories
+          ? "Maps imported category labels and flow direction against your existing Hearth categories, or suggests creating a new category when none fits. Local Hearth rules and reviewed merchant history still run first in Hearth mode."
+          : "Compares merchant names and days apart for eligible pairs with equal signed amounts. The current filters limit which pairs are checked."}</p>
       {skippedStatementCount > 0 && <p>{countLabel(skippedStatementCount, "row")} using Original Statement text {skippedStatementCount === 1 ? "is" : "are"} excluded from this batch and kept for manual review.</p>}
       {samples.length > 0 && <p>Sample preview (digits redacted): {samples.join(" · ")}{ask.length > samples.length ? " · +" + (ask.length - samples.length) + " more" : ""}</p>}
       <p>Numeric identifiers are stripped. No amounts, dates, notes or files are sent to the provider. {provider.demo ? "The demo stays on this device." : "The provider may charge for requests."} {accounts ? "Existing accounts are never modified." : "Suggestions never change your ledger."}</p>
       <div className="migration-inline">
         {!!ask.length && <button type="button" className="btn btn-sm" disabled={disabled} onClick={startRun}>
-          {accounts ? "Classify & prefill " : "Check "}{countLabel(ask.length, "question")}
+          {accounts ? "Classify & prefill " : categories ? "Suggest mappings for " : "Check "}{countLabel(ask.length, "question")}
         </button>}
         <button type="button" className="migration-link" onClick={closeDisclosure}>{ask.length ? "Cancel" : "Close"}</button>
       </div>

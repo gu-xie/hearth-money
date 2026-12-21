@@ -32,7 +32,12 @@ import type {
   DecisionResponse,
   DeleteConnectionResult,
   DraftRuleResponse,
+  AccountTypeSuggestionsResponse,
+  CreateCategoryInput,
+  DeleteCategoryResult,
   DuplicateAccountSuggestion,
+  MergeDuplicateStrategy,
+  UpdateCategoryInput,
   HouseholdInvite,
   HouseholdInvitesResponse,
   ImportCommitResponse,
@@ -357,13 +362,24 @@ export const api = {
 
   updateAccount: (
     id: string,
-    patch: Partial<Pick<Account, "name" | "visibility" | "is_hidden" | "current_balance_cents">> & {
+    patch: Partial<
+      Pick<Account, "name" | "account_type" | "visibility" | "is_hidden" | "current_balance_cents">
+    > & {
       reset_name?: boolean;
     },
   ): Promise<Account> =>
     withFallback(
       () => fetchJson<Account>(`/accounts/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
       () => demoApi.updateAccount(id, patch),
+    ),
+
+  suggestAccountTypes: (): Promise<AccountTypeSuggestionsResponse> =>
+    withFallback(
+      () =>
+        fetchJson<AccountTypeSuggestionsResponse>("/accounts/type-suggestions", {
+          method: "POST",
+        }),
+      () => demoApi.suggestAccountTypes(),
     ),
 
   createManualAccount: (input: {
@@ -394,6 +410,29 @@ export const api = {
 
   getCategories: (): Promise<Category[]> =>
     withFallback(() => fetchJson<Category[]>("/categories"), () => demoApi.getCategories()),
+
+  createCategory: (input: CreateCategoryInput): Promise<Category> =>
+    withFallback(
+      () => fetchJson<Category>("/categories", { method: "POST", body: JSON.stringify(input) }),
+      () => demoApi.createCategory(input),
+    ),
+
+  updateCategory: (id: string, patch: UpdateCategoryInput): Promise<Category> =>
+    withFallback(
+      () => fetchJson<Category>(`/categories/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
+      () => demoApi.updateCategory(id, patch),
+    ),
+
+  deleteCategory: (id: string, replacement_category_id?: string | null): Promise<DeleteCategoryResult> =>
+    withFallback(
+      () => {
+        const qs = replacement_category_id
+          ? `?replacement_category_id=${encodeURIComponent(replacement_category_id)}`
+          : "";
+        return fetchJson<DeleteCategoryResult>(`/categories/${id}${qs}`, { method: "DELETE" });
+      },
+      () => demoApi.deleteCategory(id, replacement_category_id),
+    ),
 
   getTags: (): Promise<Tag[]> =>
     withFallback(() => fetchJson<Tag[]>("/tags"), () => demoApi.getTags()),
@@ -557,14 +596,25 @@ export const api = {
     primary_account_id: string,
     duplicate_account_id: string,
     merge_revision: string,
+    strategy?: MergeDuplicateStrategy,
   ): Promise<MergeDuplicateAccountResult> =>
     withFallback(
       () =>
         fetchJson<MergeDuplicateAccountResult>("/accounts/merge-duplicate", {
           method: "POST",
-          body: JSON.stringify({ primary_account_id, duplicate_account_id, merge_revision }),
+          body: JSON.stringify(
+            strategy
+              ? { primary_account_id, duplicate_account_id, merge_revision, strategy }
+              : { primary_account_id, duplicate_account_id, merge_revision },
+          ),
         }),
-      () => demoApi.mergeDuplicateAccount(primary_account_id, duplicate_account_id, merge_revision),
+      () =>
+        demoApi.mergeDuplicateAccount(
+          primary_account_id,
+          duplicate_account_id,
+          merge_revision,
+          strategy,
+        ),
     ),
 
   getSyncSettings: (): Promise<SyncSettings> =>
