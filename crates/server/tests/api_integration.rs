@@ -83,7 +83,7 @@ fn extract_session_cookie(headers: &axum::http::HeaderMap) -> String {
 #[tokio::test]
 async fn multi_user_auth_and_shared_vs_private_isolation() {
     let state = AppState::new_in_memory_fresh().unwrap();
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     // 1. Fresh instance requires setup and blocks unauthenticated requests.
     let (status, headers, body) = send_json(&app, Method::GET, "/api/v1/auth/status", None, None).await;
@@ -291,7 +291,7 @@ async fn multi_user_auth_and_shared_vs_private_isolation() {
 #[tokio::test]
 async fn demo_mode_triage_splits_undo_search_and_user_switching() {
     let state = AppState::new_in_memory_demo().unwrap();
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     // Seamless auto-session as Alex in demo mode (no cookie required).
     let (status, _, auth) = send_json(&app, Method::GET, "/api/v1/auth/status", None, None).await;
@@ -433,7 +433,7 @@ async fn demo_mode_triage_splits_undo_search_and_user_switching() {
 async fn spend_pulse_rules_dry_run_import_ai_and_privacy_endpoints() {
     let state = AppState::new_in_memory_demo().unwrap();
     let vault = state.vault.clone();
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     // 1. Spend Pulse & Cash Flow & Recurring & Net Worth.
     let (status, _, sp) = send_json(
@@ -709,7 +709,7 @@ async fn csrf_same_origin_protection_on_mutating_api_routes() {
     cfg.server.cookie_secure = true;
     cfg.server.public_url = Some("https://finance.tailnet.ts.net".to_string());
     let state = AppState::new(db, &key, cfg, PathBuf::from("./dist")).unwrap();
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     let account_payload = || {
         json!({
@@ -1037,7 +1037,7 @@ async fn server_binary_boots_with_key_file_creates_db_dir_and_shuts_down_on_sigt
 #[tokio::test]
 async fn sandbox_seed_status_clear_ai_scores_and_rbac_preserve_real_user_data() {
     let state = AppState::new_in_memory_fresh().unwrap();
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     // 1. Setup admin user and add a non-admin member user.
     let (status, headers, _) = send_json(
@@ -1608,7 +1608,7 @@ async fn streamlined_account_sync_simplefin_claim_managed_plaid_relay_and_byo_co
         }),
     )
     .unwrap();
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     let tunnel_req = |method: Method, path: &str, body: Option<Value>| {
         let mut builder = Request::builder()
@@ -1669,7 +1669,9 @@ async fn streamlined_account_sync_simplefin_claim_managed_plaid_relay_and_byo_co
                 "connector_kind": "plaid",
                 "display_name": "Chase",
                 "credentials": { "access_token": "access-sandbox-chase" },
-                "config": { "managed": true, "environment": "sandbox", "institution_name": "Chase" }
+                "config": { "managed": true, "environment": "sandbox", "institution_name": "Chase" },
+                "expected_vault_generation": 0,
+                "expected_vault_instance_id": state.vault_instance_id()
             })),
         ))
         .await
@@ -1814,7 +1816,9 @@ async fn streamlined_account_sync_simplefin_claim_managed_plaid_relay_and_byo_co
                         "secret_key": "plaid.byo.secret",
                         "access_token_key": format!("connector.{plaid_conn_id}.access_token")
                     }
-                }
+                },
+                "expected_vault_generation": 0,
+                "expected_vault_instance_id": state.vault_instance_id()
             })),
         ))
         .await
@@ -1847,7 +1851,7 @@ async fn streamlined_account_sync_simplefin_claim_managed_plaid_relay_and_byo_co
 #[tokio::test]
 async fn bulk_merchant_rename_and_undo_reverts_cleanly() {
     let state = AppState::new_in_memory_fresh().unwrap();
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     let (status, headers, _) = send_json(
         &app,

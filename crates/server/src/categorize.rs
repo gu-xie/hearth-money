@@ -73,6 +73,8 @@ pub struct CategorizeSummary {
     pub ai_deduplicated: usize,
     pub queued_background: usize,
     pub failed: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
 }
 
 pub fn serialize_top_ai_scores(scores: &BTreeMap<String, f64>) -> Option<String> {
@@ -167,7 +169,7 @@ pub(crate) fn load_accounts_in_scope(
             "SELECT id, connection_id, owner_user_id, visibility, external_id, name, mask,
                     institution_name, account_type, account_subtype, currency,
                     current_balance_cents, available_balance_cents, is_manual, is_hidden,
-                    created_at, updated_at
+                    created_at, updated_at, is_name_custom, provider_name
              FROM accounts
              WHERE visibility = 'shared' OR owner_user_id = ?1",
         )?;
@@ -179,7 +181,7 @@ pub(crate) fn load_accounts_in_scope(
             "SELECT id, connection_id, owner_user_id, visibility, external_id, name, mask,
                     institution_name, account_type, account_subtype, currency,
                     current_balance_cents, available_balance_cents, is_manual, is_hidden,
-                    created_at, updated_at
+                    created_at, updated_at, is_name_custom, provider_name
              FROM accounts",
         )?;
         for row in stmt.query_map([], row_to_account)? {
@@ -262,19 +264,28 @@ pub async fn run_categorization_pipeline(
         tx_ids: Vec<String>,
     }
 
-    let (categories, threshold, pending_ai_groups, deferred_ai_groups) = {
+    let (start_gen, categories, threshold, pending_ai_groups, deferred_ai_groups) = {
         let db = state.lock_db()?;
+        let start_gen = state.vault_generation();
         let conn = db.conn();
 
         ensure_system_transfer_categories(conn)?;
 
         let mut accounts = load_accounts_in_scope(conn, opts.user_id.as_deref())?;
         // Self-heal non-manual brokerage accounts that were previously mis-inferred as checking.
+        // Strictly use provider metadata (`provider_name`) rather than custom display nicknames.
         let heal_now = Utc::now().to_rfc3339();
         for acct in &mut accounts {
             if !acct.is_manual && acct.account_type == AccountType::Checking {
+                let Some(provider_label) = (if acct.is_name_custom {
+                    acct.provider_name.as_deref()
+                } else {
+                    acct.provider_name.as_deref().or(Some(acct.name.as_str()))
+                }) else {
+                    continue;
+                };
                 let inferred = infer_account_type(
-                    &acct.name,
+                    provider_label,
                     &acct.institution_name,
                     acct.current_balance_cents,
                 );
@@ -569,7 +580,7 @@ pub async fn run_categorization_pipeline(
             .map(|c| c.ai.decision.auto_apply_threshold)
             .unwrap_or(0.85);
 
-        (categories, threshold, all_groups, deferred)
+        (start_gen, categories, threshold, all_groups, deferred)
     };
 
     if !deferred_ai_groups.is_empty() {
@@ -585,11 +596,21 @@ pub async fn run_categorization_pipeline(
                 .collect();
         tokio::spawn(async move {
             let mut bg_summary = CategorizeSummary::default();
-            run_ai_groups(&bg_state, bg_categories, threshold, bg_groups, &mut bg_summary).await;
-            bg_state.emit_event(
-                "categorization_completed",
-                serde_json::json!(bg_summary),
-            );
+            run_ai_groups(
+                &bg_state,
+                start_gen,
+                bg_categories,
+                threshold,
+                bg_groups,
+                &mut bg_summary,
+            )
+            .await;
+            if !bg_summary.cancelled && bg_state.vault_generation() == start_gen {
+                bg_state.emit_event(
+                    "categorization_completed",
+                    serde_json::json!(bg_summary),
+                );
+            }
         });
     }
 
@@ -601,6 +622,7 @@ pub async fn run_categorization_pipeline(
                 .collect();
         run_ai_groups(
             state,
+            start_gen,
             Arc::new(categories),
             threshold,
             inline_groups,
@@ -609,16 +631,25 @@ pub async fn run_categorization_pipeline(
         .await;
     }
 
+    if state.vault_generation() != start_gen {
+        summary.cancelled = true;
+    }
+
     Ok(summary)
 }
 
 async fn run_ai_groups(
     state: &AppState,
+    start_gen: u64,
     categories: Arc<Vec<Category>>,
     threshold: f64,
     groups: Vec<(Transaction, Option<TransactionAccountContext>, Vec<String>)>,
     summary: &mut CategorizeSummary,
 ) {
+    if state.vault_generation() != start_gen {
+        summary.cancelled = true;
+        return;
+    }
     let decision_provider = match state.decision_provider.read() {
         Ok(guard) => guard.clone(),
         Err(_) => return,
@@ -631,19 +662,32 @@ async fn run_ai_groups(
 
     let results = stream::iter(groups)
         .map(|(rep_tx, acct_ctx, tx_ids)| {
+            let state_ref = state.clone();
             let provider = Arc::clone(&decision_provider);
             let cats = Arc::clone(&categories);
             async move {
-                let res = categorize_transaction_with_context(
-                    provider.as_ref(),
-                    &rep_tx,
-                    acct_ctx.as_ref(),
-                    &cats,
-                    false,
-                    threshold,
-                )
-                .await;
-                (rep_tx.merchant_name, tx_ids, res)
+                // Abort queued work before dispatching outbound AI calls if the vault was reset,
+                // and cancel any in-flight AI future immediately if a reset occurs mid-call.
+                if state_ref.vault_generation() != start_gen {
+                    return None;
+                }
+                let mut gen_rx = state_ref.subscribe_vault_generation();
+                if *gen_rx.borrow() != start_gen {
+                    return None;
+                }
+                let res = tokio::select! {
+                    biased;
+                    _ = gen_rx.wait_for(|&g| g != start_gen) => return None,
+                    res = categorize_transaction_with_context(
+                        provider.as_ref(),
+                        &rep_tx,
+                        acct_ctx.as_ref(),
+                        &cats,
+                        false,
+                        threshold,
+                    ) => res,
+                };
+                Some((rep_tx.merchant_name, tx_ids, res))
             }
         })
         .buffer_unordered(AI_CONCURRENCY)
@@ -653,10 +697,15 @@ async fn run_ai_groups(
     let Ok(db) = state.lock_db() else {
         return;
     };
+    // Discard in-flight categorization outputs if the vault was reset while AI calls were running.
+    if state.vault_generation() != start_gen {
+        summary.cancelled = true;
+        return;
+    }
     let conn = db.conn();
     let now_u = Utc::now().to_rfc3339();
 
-    for (merchant_label, tx_ids, res) in results {
+    for (merchant_label, tx_ids, res) in results.into_iter().flatten() {
         match res {
             Ok(CategorizationOutcome::AutoApplied {
                 category_id,

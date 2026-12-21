@@ -211,6 +211,110 @@ export function createPlaidRouter(plaidFetch: PlaidFetch = fetch) {
     const institutionId = sanitizeInstitutionId(body.institution_id);
 
     const { environment, baseUrl } = plaidBaseUrl(env);
+
+    // Capture the household vault's generation BEFORE performing the upstream Plaid
+    // token exchange so a concurrent Reset Vault invalidates this in-flight connection.
+    const makeVaultHeaders = (targetPath: string, method: string): Headers => {
+      const h = new Headers({
+        "Content-Type": "application/json",
+        "x-hearth-target-path": targetPath,
+        "x-hearth-target-query": "",
+        "x-hearth-target-method": method,
+        "x-hearth-household-id": session.household.id,
+        "x-hearth-user-id": session.user.id,
+        "x-hearth-user-email": session.user.email,
+        "x-hearth-user-name": session.user.display_name,
+        "x-hearth-user-role": session.household_role,
+      });
+      if (
+        session.household.storage_mode === "cloud_vault" &&
+        env.CLOUD_VAULT_SHARED_SECRET?.trim()
+      ) {
+        h.set("x-hearth-tunnel-secret", env.CLOUD_VAULT_SHARED_SECRET.trim());
+      }
+      return h;
+    };
+
+    const callVault = async (
+      targetPath: string,
+      method: string,
+      payload?: string,
+    ): Promise<Response | null> => {
+      const h = makeVaultHeaders(targetPath, method);
+      if (session.household.storage_mode === "cloud_vault") {
+        // H98: Managed Cloud Vault MUST fail closed when CLOUD_VAULT_ORIGIN is unavailable
+        // and must NEVER fall through to a legacy Privacy Vault relay.
+        const origin = env.CLOUD_VAULT_ORIGIN?.trim().replace(/\/+$/, "");
+        if (!origin) return null;
+        return plaidFetch(`${origin}${targetPath}`, {
+          method,
+          headers: h,
+          body: payload,
+        });
+      }
+      if (!env.VAULT_RELAY) return null;
+      const stub = env.VAULT_RELAY.get(env.VAULT_RELAY.idFromName(session.household.id));
+      return stub.fetch(
+        new Request("https://vault-relay.internal/proxy", {
+          method,
+          headers: h,
+          body: payload,
+        }),
+      );
+    };
+
+    // Fail closed: require both a live vault_generation AND vault_instance_id precondition
+    // BEFORE exchanging the single-use Plaid public_token so a transient outage, concurrent
+    // Reset Vault, or replacement vault at the same generation can never receive stale credentials (H27/H54).
+    let expectedVaultGeneration: number;
+    let expectedVaultInstanceId: string;
+    try {
+      const genRes = await callVault("/api/v1/connections/plaid/config", "GET");
+      if (!genRes || !genRes.ok) {
+        return c.json(
+          {
+            error:
+              session.household.storage_mode === "cloud_vault"
+                ? "Managed Cloud Vault is unavailable to verify vault state before linking Plaid."
+                : "Your Privacy Vault must be online before linking a Plaid connection.",
+            code: "vault_offline",
+          },
+          503,
+        );
+      }
+      const meta = (await genRes.json().catch(() => null)) as {
+        vault_generation?: unknown;
+        vault_instance_id?: unknown;
+      } | null;
+      const instanceId =
+        typeof meta?.vault_instance_id === "string" ? meta.vault_instance_id.trim() : "";
+      if (
+        typeof meta?.vault_generation !== "number" ||
+        !Number.isInteger(meta.vault_generation) ||
+        meta.vault_generation < 0 ||
+        !instanceId
+      ) {
+        return c.json(
+          {
+            error:
+              "Vault did not report a valid vault_generation and vault_instance_id; update your vault before linking Plaid.",
+            code: "vault_generation_unavailable",
+          },
+          503,
+        );
+      }
+      expectedVaultGeneration = meta.vault_generation;
+      expectedVaultInstanceId = instanceId;
+    } catch {
+      return c.json(
+        {
+          error: "Could not reach household vault before linking Plaid.",
+          code: "vault_offline",
+        },
+        503,
+      );
+    }
+
     const exchangeResp = await plaidFetch(`${baseUrl}/item/public_token/exchange`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -239,59 +343,47 @@ export function createPlaidRouter(plaidFetch: PlaidFetch = fetch) {
     if (institutionId) {
       config.institution_id = institutionId;
     }
-    const connectionPayload = JSON.stringify({
+    const payloadObj: Record<string, unknown> = {
       connector_kind: "plaid",
       display_name: displayName,
       credentials: {
         access_token: exchanged.access_token,
       },
       config,
-    });
+      expected_vault_generation: expectedVaultGeneration,
+      expected_vault_instance_id: expectedVaultInstanceId,
+    };
+    const connectionPayload = JSON.stringify(payloadObj);
 
-    const headers = new Headers({
-      "Content-Type": "application/json",
-      "x-hearth-target-path": "/api/v1/connections",
-      "x-hearth-target-query": "",
-      "x-hearth-target-method": "POST",
-      "x-hearth-household-id": session.household.id,
-      "x-hearth-user-id": session.user.id,
-      "x-hearth-user-email": session.user.email,
-      "x-hearth-user-name": session.user.display_name,
-      "x-hearth-user-role": session.household_role,
-    });
-
-    if (session.household.storage_mode === "cloud_vault" && env.CLOUD_VAULT_ORIGIN?.trim()) {
-      if (env.CLOUD_VAULT_SHARED_SECRET?.trim()) {
-        headers.set("x-hearth-tunnel-secret", env.CLOUD_VAULT_SHARED_SECRET.trim());
-      }
-      const res = await plaidFetch(
-        `${env.CLOUD_VAULT_ORIGIN.trim().replace(/\/+$/, "")}/api/v1/connections`,
-        { method: "POST", headers, body: connectionPayload },
+    const saveRes = await callVault("/api/v1/connections", "POST", connectionPayload);
+    if (!saveRes) {
+      return c.json(
+        {
+          error:
+            session.household.storage_mode === "cloud_vault"
+              ? "Managed Cloud Vault is unavailable"
+              : "Privacy Vault relay is unavailable",
+          code: "vault_offline",
+        },
+        503,
       );
-      if (!res.ok) {
+    }
+    if (saveRes.status === 409) {
+      const errBody = (await saveRes.json().catch(() => null)) as { error?: string } | null;
+      return c.json(
+        {
+          error:
+            errBody?.error ??
+            "Vault was reset while connecting this Plaid feed. Please reconnect again.",
+          code: "vault_reset_conflict",
+        },
+        409,
+      );
+    }
+    if (!saveRes.ok) {
+      if (session.household.storage_mode === "cloud_vault") {
         return c.json({ error: "failed to save Plaid connection in Cloud Vault" }, 502);
       }
-      const saved = (await res.json().catch(() => null)) as { id?: string } | null;
-      return c.json({
-        ok: true,
-        item_id: exchanged.item_id,
-        display_name: displayName,
-        connection_id: saved?.id ?? null,
-      });
-    }
-
-    if (!env.VAULT_RELAY) {
-      return c.json({ error: "Privacy Vault relay is unavailable", code: "vault_offline" }, 503);
-    }
-    const stub = env.VAULT_RELAY.get(env.VAULT_RELAY.idFromName(session.household.id));
-    const saveRes = await stub.fetch(
-      new Request("https://vault-relay.internal/proxy", {
-        method: "POST",
-        headers,
-        body: connectionPayload,
-      }),
-    );
-    if (!saveRes.ok) {
       return c.json(
         {
           error: "Your Privacy Vault must be online to store the newly linked Plaid connection.",

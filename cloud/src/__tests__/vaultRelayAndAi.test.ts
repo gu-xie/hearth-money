@@ -2,7 +2,11 @@ import { describe, expect, it } from "vitest";
 import { createApp } from "../app";
 import { sha256Hex } from "../crypto";
 import { SESSION_COOKIE_NAME } from "../routes/auth";
-import { InMemoryControlPlaneStore } from "../store";
+import {
+  CloudVaultPairingForbiddenError,
+  InMemoryControlPlaneStore,
+  PostgresControlPlaneStore,
+} from "../store";
 import { base64ToBytes, bytesToBase64, normalizePairingCode } from "../tunnelProtocol";
 import type { Env } from "../types";
 
@@ -554,5 +558,182 @@ describe("Vault Pairing, Relay Proxy & Managed AI Proxy", () => {
     );
     expect(offlineRes.status).toBe(503);
     expect(await offlineRes.json()).toMatchObject({ code: "vault_offline" });
+  });
+
+  it("H93: requires explicit replace_primary to replace an existing primary vault and blocks pairing in Managed Cloud mode", async () => {
+    const store = new InMemoryControlPlaneStore();
+    const { user, household } = await store.createUserWithNewHousehold({
+      googleSub: "sub-h93-admin",
+      email: "h93-admin@example.com",
+      displayName: "H93 Admin",
+      avatarUrl: null,
+      platformRole: "user",
+      householdName: "H93 Home",
+      maxMembers: 5,
+      trialDays: 30,
+      comped: false,
+    });
+    const sessionToken = "sess-h93-admin";
+    await store.createSession({
+      tokenHash: await sha256Hex(sessionToken),
+      userId: user.id,
+      activeHouseholdId: household.id,
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    });
+
+    const app = createApp({ store });
+    const env = makeEnv();
+    const adminHeaders = {
+      host: "hearthmoney.app",
+      origin: "https://hearthmoney.app",
+      "content-type": "application/json",
+      cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+    };
+
+    // 1. Pair first primary vault
+    const init1 = await app.request(
+      "https://hearthmoney.app/api/v1/vaults/pair/init",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ device_name: "Original Mac", os: "macos", app_version: "0.15.0" }),
+      },
+      env,
+    );
+    const { code: code1 } = (await init1.json()) as { code: string };
+    const confirm1 = await app.request(
+      "https://hearthmoney.app/api/v1/vaults/pair/confirm",
+      { method: "POST", headers: adminHeaders, body: JSON.stringify({ code: code1 }) },
+      env,
+    );
+    expect(confirm1.status).toBe(200);
+    const { vault: vault1 } = (await confirm1.json()) as { vault: { id: string } };
+
+    // 2. Second device initiates pairing; confirming WITHOUT replace_primary: true MUST fail 409
+    //    without revoking Original Mac and without consuming code2.
+    const init2 = await app.request(
+      "https://hearthmoney.app/api/v1/vaults/pair/init",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ device_name: "Replacement Mac", os: "macos", app_version: "0.15.0" }),
+      },
+      env,
+    );
+    const { code: code2 } = (await init2.json()) as { code: string };
+    const unapproved = await app.request(
+      "https://hearthmoney.app/api/v1/vaults/pair/confirm",
+      { method: "POST", headers: adminHeaders, body: JSON.stringify({ code: code2 }) },
+      env,
+    );
+    expect(unapproved.status).toBe(409);
+    const primaryAfterBlocked = await store.findPrimaryVault(household.id);
+    expect(primaryAfterBlocked?.id).toBe(vault1.id);
+
+    // 3. Explicit replace_primary: true WITHOUT expected_primary_vault_id fails 409 (H107)
+    const missingExpected = await app.request(
+      "https://hearthmoney.app/api/v1/vaults/pair/confirm",
+      {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ code: code2, replace_primary: true }),
+      },
+      env,
+    );
+    expect(missingExpected.status).toBe(409);
+
+    // 4. Explicit replace_primary: true WITH matching expected_primary_vault_id succeeds
+    const approved = await app.request(
+      "https://hearthmoney.app/api/v1/vaults/pair/confirm",
+      {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          code: code2,
+          replace_primary: true,
+          expected_primary_vault_id: vault1.id,
+        }),
+      },
+      env,
+    );
+    expect(approved.status).toBe(200);
+    const primaryAfterApproved = await store.findPrimaryVault(household.id);
+    expect(primaryAfterApproved?.device_name).toBe("Replacement Mac");
+
+    // 4b. H107: Second admin tab still holding stale expected_primary_vault_id = vault1.id
+    //     MUST fail 409 without revoking Replacement Mac and without consuming code2b.
+    const init2b = await app.request(
+      "https://hearthmoney.app/api/v1/vaults/pair/init",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ device_name: "Stale Tab Mac", os: "macos", app_version: "0.15.0" }),
+      },
+      env,
+    );
+    const { code: code2b } = (await init2b.json()) as { code: string };
+    const staleReplace = await app.request(
+      "https://hearthmoney.app/api/v1/vaults/pair/confirm",
+      {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          code: code2b,
+          replace_primary: true,
+          expected_primary_vault_id: vault1.id,
+        }),
+      },
+      env,
+    );
+    expect(staleReplace.status).toBe(409);
+    expect((await store.findPrimaryVault(household.id))?.id).toBe(primaryAfterApproved?.id);
+
+    // 5. Managed Cloud Vault households reject local vault pairing with 409
+    await store.setHouseholdStorageMode(household.id, "cloud_vault");
+    const init3 = await app.request(
+      "https://hearthmoney.app/api/v1/vaults/pair/init",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ device_name: "Cloud Blocked Mac", os: "macos", app_version: "0.15.0" }),
+      },
+      env,
+    );
+    const { code: code3 } = (await init3.json()) as { code: string };
+    const cloudBlocked = await app.request(
+      "https://hearthmoney.app/api/v1/vaults/pair/confirm",
+      {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ code: code3, replace_primary: true }),
+      },
+      env,
+    );
+    expect(cloudBlocked.status).toBe(409);
+
+    // 5. H97: PostgresControlPlaneStore locks household row (`FOR UPDATE`) and checks live
+    //    `storage_mode` BEFORE reading/revoking vaults or consuming the pairing code.
+    const seenSql: string[] = [];
+    const pgStore = new PostgresControlPlaneStore({
+      async query<T extends Record<string, unknown>>(sql: string) {
+        seenSql.push(sql.replace(/\s+/g, " ").trim());
+        if (sql.includes("FROM households WHERE id = $1 FOR UPDATE")) {
+          return { rows: [{ storage_mode: "cloud_vault" } as unknown as T], rowCount: 1 };
+        }
+        return { rows: [] as T[], rowCount: 0 };
+      },
+    });
+    await expect(
+      pgStore.confirmPairingCode({
+        codeHash: "hash-h97",
+        householdId: "hh-h97",
+        userId: "u-h97",
+        replacePrimary: false,
+        nowIso: new Date().toISOString(),
+      }),
+    ).rejects.toBeInstanceOf(CloudVaultPairingForbiddenError);
+    expect(seenSql[0]).toBe("BEGIN");
+    expect(seenSql[1]).toContain("SELECT storage_mode FROM households WHERE id = $1 FOR UPDATE");
+    expect(seenSql[2]).toBe("ROLLBACK");
   });
 });

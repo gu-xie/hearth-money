@@ -312,12 +312,18 @@ async fn list_transactions(
         params.push(i64::from(pending).into());
     }
 
+    let explicit_account_scope = q.account_id.as_deref().is_some_and(|s| !s.is_empty())
+        || !parsed.account_filters.is_empty();
     if let Some(hidden) = parsed.is_hidden {
         sql.push_str(" AND t.is_hidden = ?");
         params.push(i64::from(hidden).into());
     } else {
-        // By default, exclude split-parent hidden rows unless explicitly searching `is:hidden`.
+        // By default, exclude split-parent hidden rows and transactions from hidden accounts
+        // unless explicitly searching `is:hidden` or scoping to a specific account.
         sql.push_str(" AND t.is_hidden = 0");
+        if !explicit_account_scope {
+            sql.push_str(" AND a.is_hidden = 0");
+        }
     }
 
     if let Some(xfer) = parsed.is_transfer {
@@ -745,6 +751,47 @@ async fn delete_transaction(
     let before = load_visible_transaction_by_id(db.conn(), &id, &user.id)?
         .ok_or_else(|| ApiError::not_found(format!("transaction '{id}' not found")))?;
 
+    let acct_conn_id: Option<String> = db
+        .conn()
+        .query_row(
+            "SELECT connection_id FROM accounts WHERE id = ?1",
+            [&before.account_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let now = Utc::now().to_rfc3339();
+    // H81: Record `deleted_at` and any transaction IDs on this account with `created_at >= deleted_at`
+    // (O(1) same-timestamp tie-break) so post-delete Undo fallback establishes true insertion
+    // provenance independent of mutable date/amount fields and immune to SQLite rowid reuse.
+    let same_ts_ids_at_delete: Vec<String> = {
+        let mut stmt = db.conn().prepare(
+            "SELECT id FROM transactions
+             WHERE account_id = ?1
+               AND parent_transaction_id IS NULL
+               AND created_at >= ?2
+               AND id != ?3",
+        )?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![&before.account_id, &now, &id],
+                |r| r.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+
+    // M58: Snapshot any statement-promotion provenance before `ON DELETE CASCADE` removes it
+    // so Undo restores settlement handoff eligibility alongside the transaction.
+    let promoted_pending_retired: Option<i64> = db
+        .conn()
+        .query_row(
+            "SELECT retired FROM statement_promoted_pending WHERE transaction_id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .optional()?;
+
     db.conn()
         .execute("DELETE FROM transactions WHERE id = ?1", [&id])?;
     record_op_log(
@@ -754,7 +801,15 @@ async fn delete_transaction(
         &id,
         "delete",
         Some(serde_json::to_string(&before)?),
-        None,
+        Some(
+            serde_json::json!({
+                "connection_id": acct_conn_id,
+                "deleted_at": now,
+                "same_ts_ids_at_delete": same_ts_ids_at_delete,
+                "statement_promoted_pending_retired": promoted_pending_retired
+            })
+            .to_string(),
+        ),
     )?;
 
     Ok(Json(serde_json::json!({ "deleted": true, "id": id })))
@@ -982,6 +1037,7 @@ async fn categorize_transactions_batch(
         recategorize_suggested: true,
         detect_transfers: true,
     });
+    let start_gen = state.vault_generation();
     let summary = run_categorization_pipeline(
         &state,
         CategorizeOptions {
@@ -993,6 +1049,11 @@ async fn categorize_transactions_batch(
         },
     )
     .await?;
+    if summary.cancelled || state.vault_generation() != start_gen {
+        return Err(ApiError::conflict(
+            "Vault was reset while categorization was running; please retry if needed.",
+        ));
+    }
     state.emit_event("categorization_completed", serde_json::json!(&summary));
     Ok(Json(summary))
 }
@@ -1018,13 +1079,15 @@ async fn undo_last_operation(
         op_kind: String,
         before_json: Option<String>,
         after_json: Option<String>,
+        created_at: String,
     }
 
     let row: Option<OpLogRow> = conn
         .query_row(
-            "SELECT id, entity_type, entity_id, op_kind, before_json, after_json
+            "SELECT id, entity_type, entity_id, op_kind, before_json, after_json, created_at
              FROM op_log
              WHERE user_id = ?1 AND undone_at IS NULL
+               AND op_kind NOT IN ('purge', 'reset')
              ORDER BY created_at DESC, rowid DESC
              LIMIT 1",
             [&user.id],
@@ -1036,6 +1099,7 @@ async fn undo_last_operation(
                     op_kind: r.get(3)?,
                     before_json: r.get(4)?,
                     after_json: r.get(5)?,
+                    created_at: r.get(6)?,
                 })
             },
         )
@@ -1048,6 +1112,7 @@ async fn undo_last_operation(
         op_kind,
         before_json,
         after_json,
+        created_at: op_created_at,
     }) = row
     else {
         return Ok(Json(UndoResponse {
@@ -1060,7 +1125,8 @@ async fn undo_last_operation(
         ("transaction", "update") => {
             if let Some(raw) = before_json {
                 let prev: Transaction = serde_json::from_str(&raw)?;
-                restore_transaction_fields(conn, &prev)?;
+                ensure_transaction_undo_authorized(conn, &prev.id, &user.id)?;
+                restore_transaction_fields(conn, &prev, &user.id)?;
                 format!("Reverted edit on {}", prev.merchant_name)
             } else {
                 "Reverted transaction edit".to_string()
@@ -1069,9 +1135,14 @@ async fn undo_last_operation(
         ("transaction", "bulk_update") | ("transaction", "rule_apply") => {
             if let Some(raw) = before_json {
                 let prev_list: Vec<Transaction> = serde_json::from_str(&raw)?;
+                // H99: Revalidate current account visibility across all surviving rows BEFORE
+                // applying any mutation so a newly private account is never partially mutated.
+                for prev in &prev_list {
+                    ensure_transaction_undo_authorized(conn, &prev.id, &user.id)?;
+                }
                 let mut n = 0;
                 for prev in &prev_list {
-                    n += usize::from(restore_transaction_fields(conn, prev)?);
+                    n += usize::from(restore_transaction_fields(conn, prev, &user.id)?);
                 }
                 match n {
                     0 => "No remaining transactions to restore".to_owned(),
@@ -1083,30 +1154,299 @@ async fn undo_last_operation(
             }
         }
         ("transaction", "split") => {
-            if let Some(raw_children) = after_json {
-                if let Ok(child_ids) = serde_json::from_str::<Vec<String>>(&raw_children) {
-                    for cid in child_ids {
-                        conn.execute("DELETE FROM transactions WHERE id = ?1", [&cid])?;
-                    }
-                }
+            let child_ids: Vec<String> = after_json
+                .as_deref()
+                .and_then(|raw_children| serde_json::from_str::<Vec<String>>(raw_children).ok())
+                .unwrap_or_default();
+            let parent_opt: Option<Transaction> = before_json
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?;
+            // H99: Revalidate current account visibility for parent and all split children
+            // before deleting any child rows or restoring the parent.
+            ensure_transaction_undo_authorized(conn, &entity_id, &user.id)?;
+            if let Some(ref parent) = parent_opt {
+                ensure_transaction_undo_authorized(conn, &parent.id, &user.id)?;
             }
-            if let Some(raw_parent) = before_json {
-                let parent: Transaction = serde_json::from_str(&raw_parent)?;
-                restore_transaction_fields(conn, &parent)?;
+            for cid in &child_ids {
+                ensure_transaction_undo_authorized(conn, cid, &user.id)?;
+            }
+            for cid in &child_ids {
+                conn.execute(
+                    "DELETE FROM transactions
+                     WHERE id = ?1
+                       AND account_id IN (
+                           SELECT id FROM accounts WHERE visibility = 'shared' OR owner_user_id = ?2
+                       )",
+                    rusqlite::params![cid, &user.id],
+                )?;
+            }
+            if let Some(parent) = parent_opt {
+                restore_transaction_fields(conn, &parent, &user.id)?;
                 format!("Reverted split on {}", parent.merchant_name)
             } else {
                 "Reverted transaction split".to_string()
             }
         }
         ("transaction", "create") => {
-            conn.execute("DELETE FROM transactions WHERE id = ?1", [&entity_id])?;
+            // H99: Revalidate current account visibility before deleting a created transaction.
+            ensure_transaction_undo_authorized(conn, &entity_id, &user.id)?;
+            // H87: Never delete a transaction via manual-create Undo once a bank feed has
+            // bound a provider external_id onto that row (e.g. via pending promotion or rebind).
+            let bound_ext_id: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT external_id FROM transactions WHERE id = ?1",
+                    [&entity_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if bound_ext_id
+                .flatten()
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+            {
+                return Err(ApiError::conflict(
+                    "Cannot undo manual creation because this transaction is now linked to a bank feed.",
+                ));
+            }
+            conn.execute(
+                "DELETE FROM transactions
+                 WHERE id = ?1
+                   AND account_id IN (
+                       SELECT id FROM accounts WHERE visibility = 'shared' OR owner_user_id = ?2
+                   )",
+                rusqlite::params![&entity_id, &user.id],
+            )?;
             "Deleted newly created transaction".to_string()
         }
         ("transaction", "delete") => {
             if let Some(raw) = before_json {
-                let prev: Transaction = serde_json::from_str(&raw)?;
-                insert_transaction_row(conn, &prev)?;
-                format!("Restored deleted transaction {}", prev.merchant_name)
+                let mut prev: Transaction = serde_json::from_str(&raw)?;
+                let acct_meta: Option<(Option<String>, String, String)> = conn
+                    .query_row(
+                        "SELECT connection_id, visibility, owner_user_id FROM accounts WHERE id = ?1",
+                        [&prev.account_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                if let Some((current_conn_id, vis, owner_id)) = acct_meta {
+                    // H47: Recheck account visibility on Undo so a member cannot restore
+                    // into an account that became private to another household member.
+                    if vis == "private" && owner_id != user.id {
+                        return Err(ApiError::forbidden(
+                            "Cannot undo a deletion on another household member's private account.",
+                        ));
+                    }
+                    // H47: Only preserve `external_id` if the account still belongs to the
+                    // exact same provider connection recorded at delete time AND the ID is not
+                    // already claimed; otherwise clear it so stale provider IDs from a detached
+                    // or replaced feed can never collide on a promoted feed's backfill.
+                    let after_val = after_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+                    let recorded_conn_id = after_val
+                        .as_ref()
+                        .and_then(|v| v.get("connection_id").and_then(|c| c.as_str()).map(str::to_string));
+                    let deleted_at = after_val
+                        .as_ref()
+                        .and_then(|v| v.get("deleted_at").and_then(|s| s.as_str()).map(str::to_string));
+                    let same_ts_ids_at_delete: Option<std::collections::HashSet<String>> = after_val
+                        .as_ref()
+                        .and_then(|v| v.get("same_ts_ids_at_delete").and_then(|a| a.as_array()))
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        });
+                    let promoted_pending_retired: Option<i64> = after_val.as_ref().and_then(|v| {
+                        v.get("statement_promoted_pending_retired")
+                            .and_then(|x| x.as_i64())
+                    });
+                    let same_feed = recorded_conn_id.is_some() && recorded_conn_id == current_conn_id;
+                    let existing_same_ext_id: Option<String> = prev
+                        .external_id
+                        .as_deref()
+                        .and_then(|ext| {
+                            conn.query_row(
+                                "SELECT id FROM transactions WHERE account_id = ?1 AND external_id = ?2",
+                                rusqlite::params![&prev.account_id, ext],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()
+                            .ok()
+                            .flatten()
+                        });
+                    let reconcile_target_id: Option<String> = if same_feed {
+                        existing_same_ext_id.clone()
+                    } else {
+                        None
+                    };
+                    // H75/H76/H81/H89: Only reconcile against a DIFFERENT provider external_id when
+                    // the account has switched to a different active connection (`!same_feed &&
+                    // current_conn_id.is_some()`), proving a cross-feed provider-ID handoff, AND
+                    // the candidate is a synced row provably inserted strictly after deletion.
+                    // On the SAME connection (`same_feed == true`), a different provider ID is a
+                    // distinct purchase B and must NEVER be collapsed by undoing A (H89).
+                    let reconcile_target_id = if let Some(id) = reconcile_target_id {
+                        Some(id)
+                    } else if !same_feed
+                        && current_conn_id.is_some()
+                        && prev.external_id.is_some()
+                        && recorded_conn_id.is_some()
+                    {
+                        let cands: Vec<(String, String, String, String, String)> = {
+                            let mut cand_stmt = conn.prepare(
+                                "SELECT id, fingerprint, merchant_name, raw_name, created_at
+                                 FROM transactions
+                                 WHERE account_id = ?1
+                                   AND parent_transaction_id IS NULL
+                                   AND external_id IS NOT NULL
+                                   AND posted_date = ?2
+                                   AND amount_cents = ?3
+                                   AND UPPER(currency) = UPPER(?4)
+                                   AND is_pending = ?5",
+                            )?;
+                            let rows = cand_stmt
+                                .query_map(
+                                    rusqlite::params![
+                                        &prev.account_id,
+                                        &prev.posted_date,
+                                        prev.amount_cents,
+                                        &prev.currency,
+                                        i32::from(prev.is_pending),
+                                    ],
+                                    |r| {
+                                        Ok((
+                                            r.get(0)?,
+                                            r.get(1)?,
+                                            r.get(2)?,
+                                            r.get(3)?,
+                                            r.get(4)?,
+                                        ))
+                                    },
+                                )?
+                                .collect::<Result<Vec<_>, _>>()?;
+                            rows
+                        };
+                        let matching: Vec<String> = cands
+                            .into_iter()
+                            .filter(|(id, fp, merch, raw, created_at)| {
+                                let is_post_delete = match (deleted_at.as_deref(), same_ts_ids_at_delete.as_ref()) {
+                                    (Some(del_ts), Some(pre_ids)) => {
+                                        created_at.as_str() >= del_ts && !pre_ids.contains(id)
+                                    }
+                                    (Some(del_ts), None) => created_at.as_str() > del_ts,
+                                    (None, _) => created_at.as_str() > op_created_at.as_str(),
+                                };
+                                is_post_delete
+                                    && (*fp == prev.fingerprint
+                                        || hearth_connectors::reconcile::merchant_similarity(
+                                            merch,
+                                            &prev.merchant_name,
+                                        )
+                                        .max(hearth_connectors::reconcile::merchant_similarity(
+                                            raw,
+                                            &prev.raw_name,
+                                        ))
+                                        .max(hearth_connectors::reconcile::merchant_similarity(
+                                            merch,
+                                            &prev.raw_name,
+                                        ))
+                                        .max(hearth_connectors::reconcile::merchant_similarity(
+                                            raw,
+                                            &prev.merchant_name,
+                                        ))
+                                            >= 0.80)
+                            })
+                            .map(|(id, _, _, _, _)| id)
+                            .collect();
+                        if matching.len() > 1 {
+                            return Err(ApiError::conflict(
+                                "Cannot undo deletion because multiple matching reimported transactions already exist on this account.",
+                            ));
+                        }
+                        matching.into_iter().next()
+                    } else {
+                        None
+                    };
+
+                    if let Some(existing_id) = reconcile_target_id {
+                            // H53/H58/H64/H75: The provider (same or promoted feed) already
+                            // reimported this purchase before Undo. Refuse to overwrite newer
+                            // user edits and leave the Undo record unconsumed.
+                            let existing_tx =
+                                load_visible_transaction_by_id(conn, &existing_id, &user.id)?
+                                    .ok_or_else(|| {
+                                        ApiError::forbidden(
+                                            "Cannot undo deletion because the reimported transaction is not accessible.",
+                                        )
+                                    })?;
+                            let has_splits: bool = conn.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM transactions WHERE parent_transaction_id = ?1)",
+                                [&existing_id],
+                                |r| r.get(0),
+                            )?;
+                            let bulk_needle = format!("\"id\":\"{existing_id}\"");
+                            let has_newer_op_log_edit: bool = conn.query_row(
+                                "SELECT EXISTS(
+                                    SELECT 1 FROM op_log
+                                    WHERE undone_at IS NULL
+                                      AND entity_type = 'transaction'
+                                      AND (
+                                          (entity_id = ?1 AND op_kind IN ('update', 'split'))
+                                          OR (op_kind IN ('bulk_update', 'rule_apply') AND before_json LIKE ?2)
+                                      )
+                                )",
+                                rusqlite::params![&existing_id, format!("%{bulk_needle}%")],
+                                |r| r.get(0),
+                            )?;
+                            let mut existing_tags = existing_tx.tag_ids.clone();
+                            existing_tags.sort();
+                            let mut prev_tags = prev.tag_ids.clone();
+                            prev_tags.sort();
+                            let has_conflicting_user_fields = (existing_tx.is_reviewed
+                                && (!prev.is_reviewed
+                                    || existing_tx.category_id != prev.category_id
+                                    || existing_tx.merchant_name != prev.merchant_name
+                                    || existing_tx.notes != prev.notes
+                                    || existing_tags != prev_tags))
+                                || (existing_tx.is_hidden && !prev.is_hidden)
+                                || existing_tx.transfer_pair_id.is_some()
+                                || (existing_tx.is_transfer && !prev.is_transfer)
+                                || (existing_tx.user_locked_category
+                                    && existing_tx.category_id != prev.category_id)
+                                || (!existing_tx.notes.trim().is_empty()
+                                    && existing_tx.notes != prev.notes)
+                                || (!existing_tags.is_empty() && existing_tags != prev_tags);
+                            if has_splits || has_newer_op_log_edit || has_conflicting_user_fields {
+                                return Err(ApiError::conflict(
+                                    "Cannot undo deletion because the reimported transaction already has newer edits.",
+                                ));
+                            }
+
+                            let mut target = prev.clone();
+                            target.id = existing_id;
+                            restore_transaction_fields(conn, &target, &user.id)?;
+                            format!("Reconciled restored edits onto {}", prev.merchant_name)
+                    } else {
+                        if !same_feed || existing_same_ext_id.is_some() {
+                            prev.external_id = None;
+                        }
+                        insert_transaction_row(conn, &prev)?;
+                        if let Some(retired_flag) = promoted_pending_retired {
+                            if same_feed && existing_same_ext_id.is_none() {
+                                conn.execute(
+                                    "INSERT OR REPLACE INTO statement_promoted_pending (transaction_id, retired)
+                                     VALUES (?1, ?2)",
+                                    rusqlite::params![&prev.id, if retired_flag != 0 { 1 } else { 0 }],
+                                )?;
+                            }
+                        }
+                        format!("Restored deleted transaction {}", prev.merchant_name)
+                    }
+                } else {
+                    "Skipped restore because the account was removed".to_string()
+                }
             } else {
                 "Restored deleted transaction".to_string()
             }
@@ -1140,17 +1480,55 @@ fn replace_transaction_tags(conn: &Connection, tx_id: &str, tag_ids: &[String]) 
     Ok(())
 }
 
-fn restore_transaction_fields(conn: &Connection, tx: &Transaction) -> ApiResult<bool> {
+fn ensure_transaction_undo_authorized(
+    conn: &Connection,
+    tx_id: &str,
+    user_id: &str,
+) -> ApiResult<()> {
+    let owner_vis: Option<(String, String)> = conn
+        .query_row(
+            "SELECT a.visibility, a.owner_user_id
+             FROM transactions t
+             JOIN accounts a ON a.id = t.account_id
+             WHERE t.id = ?1",
+            [tx_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((vis, owner_id)) = owner_vis {
+        if vis == "private" && owner_id != user_id {
+            return Err(ApiError::forbidden(
+                "Cannot undo an operation on another household member's private account.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn restore_transaction_fields(
+    conn: &Connection,
+    tx: &Transaction,
+    user_id: &str,
+) -> ApiResult<bool> {
     // A bulk edit can outlive an account merge. Leave retired duplicates and
     // newly split bank parents alone while still undoing the rest of the edit.
+    // Restore manual `is_transfer` when the row is not currently linked via `transfer_pair_id` (M48).
+    // H99: Always enforce current account visibility inside the UPDATE itself.
     let changed = conn.execute(
         "UPDATE transactions
          SET category_id = ?1, merchant_name = ?2, notes = ?3,
              is_reviewed = ?4, is_hidden = ?5, user_locked_category = ?6,
-             updated_at = ?7
-         WHERE id = ?8 AND (?5 OR NOT EXISTS (
-             SELECT 1 FROM transactions child WHERE child.parent_transaction_id = ?8
-         ))",
+             is_transfer = CASE WHEN transfer_pair_id IS NULL THEN ?7 ELSE is_transfer END,
+             updated_at = ?8
+         WHERE id = ?9
+           AND EXISTS (
+               SELECT 1 FROM accounts a
+               WHERE a.id = transactions.account_id
+                 AND (a.visibility = 'shared' OR a.owner_user_id = ?10)
+           )
+           AND (?5 OR NOT EXISTS (
+               SELECT 1 FROM transactions child WHERE child.parent_transaction_id = ?9
+           ))",
         rusqlite::params![
             tx.category_id,
             tx.merchant_name,
@@ -1158,8 +1536,10 @@ fn restore_transaction_fields(conn: &Connection, tx: &Transaction) -> ApiResult<
             i32::from(tx.is_reviewed),
             i32::from(tx.is_hidden),
             i32::from(tx.user_locked_category),
+            i32::from(tx.is_transfer),
             Utc::now().to_rfc3339(),
             tx.id,
+            user_id,
         ],
     )?;
     if changed > 0 {

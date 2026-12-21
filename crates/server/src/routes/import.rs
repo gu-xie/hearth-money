@@ -57,14 +57,36 @@ fn default_monarch() -> WireImportFormat {
     WireImportFormat::MonarchCsv
 }
 
+fn default_usd() -> String {
+    "USD".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportPreviewRow {
     pub row_index: usize,
     pub posted_date: String,
+    /// Optional bank authorization date (e.g. OFX `DTUSER`) preserved from preview to commit (H124).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorized_date: Option<String>,
     pub merchant_name: String,
     pub category_name: String,
     pub account_name: String,
+    /// Resolved target account ID captured at preview time so commit rejects renamed/swapped
+    /// accounts instead of redirecting rows across Private/Shared boundaries (H102).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    /// Target account visibility captured at preview time so commit rejects visibility changes
+    /// (e.g. Private -> Shared) before mutating or reinserting transactions (H109).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_visibility: Option<String>,
+    /// Exact matched transaction ID captured at preview time for `duplicate` / `pending_match`
+    /// rows so commit rejects stale reconciliation swaps (H117).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_transaction_id: Option<String>,
     pub amount_cents: i64,
+    /// Transaction currency preserved from the parsed statement (H103).
+    #[serde(default = "default_usd")]
+    pub currency: String,
     pub tags: Vec<String>,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -122,10 +144,15 @@ async fn preview_import(
                 .map(|row| ImportPreviewRow {
                     row_index: row.row_index,
                     posted_date: row.posted_date,
+                    authorized_date: None,
                     merchant_name: row.merchant_name,
                     category_name: row.category_name,
                     account_name: row.account_name,
+                    account_id: None,
+                    account_visibility: None,
+                    matched_transaction_id: None,
                     amount_cents: row.amount_cents,
+                    currency: "USD".to_string(),
                     tags: row.tags,
                     status: match row.status {
                         "new" | "review" | "excluded" => row.status,
@@ -169,26 +196,57 @@ async fn preview_import(
         .map(|c| c.name.to_ascii_lowercase())
         .collect();
 
-    // Map account name (lowercased) -> account_id for visible accounts.
+    // Map ALL visible account names, current `provider_name`, and historical
+    // `account_provider_aliases` into ONE unified lookup (H102/H109/H116/H123) so preview
+    // and commit enforce identical ambiguity and renamed-Private resolution semantics.
     let mut acct_stmt = conn.prepare(
-        "SELECT id, lower(name) FROM accounts
+        "SELECT id, lower(trim(name)), lower(trim(COALESCE(provider_name, ''))), visibility
+         FROM accounts
          WHERE visibility = 'shared' OR owner_user_id = ?1",
     )?;
-    let acct_map: HashMap<String, String> = acct_stmt
-        .query_map([&user.id], |r| {
-            Ok((r.get::<_, String>(1)?, r.get::<_, String>(0)?))
-        })?
-        .collect::<Result<HashMap<_, _>, _>>()?;
+    let mut acct_vis_by_id: HashMap<String, String> = HashMap::new();
+    let mut name_to_ids: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+    for pair in acct_stmt.query_map([&user.id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })? {
+        let (id, lname, prov_lname, vis) = pair?;
+        acct_vis_by_id.insert(id.clone(), vis);
+        if !lname.is_empty() {
+            name_to_ids.entry(lname).or_default().insert(id.clone());
+        }
+        if !prov_lname.is_empty() {
+            name_to_ids.entry(prov_lname).or_default().insert(id);
+        }
+    }
+    let mut alias_stmt = conn.prepare(
+        "SELECT apa.account_id, lower(trim(apa.alias_name))
+         FROM account_provider_aliases apa
+         JOIN accounts a ON a.id = apa.account_id
+         WHERE a.visibility = 'shared' OR a.owner_user_id = ?1",
+    )?;
+    for pair in alias_stmt.query_map([&user.id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (id, alias_lower) = pair?;
+        if !alias_lower.is_empty() {
+            name_to_ids.entry(alias_lower).or_default().insert(id);
+        }
+    }
 
-    // Group incoming transactions by account name to run reconciliation planning.
-    let mut existing_by_acct: HashMap<String, Vec<hearth_core::types::Transaction>> =
-        HashMap::new();
+    // H100/H102/H103/H109/H116/H117/H123/H124: Group incoming transactions by resolved account_id
+    // and plan reconciliation ONCE per account with 1-to-1 assignments, binding `account_id`,
+    // `account_visibility`, `matched_transaction_id`, `authorized_date`, and `currency`.
     let rec_cfg = ReconcileConfig::default();
 
-    let mut rows = Vec::with_capacity(parsed_txs.len());
-    let mut new_rows = 0usize;
-    let mut duplicate_rows = 0usize;
     let mut missing_cats_set: BTreeSet<String> = BTreeSet::new();
+    let mut row_meta: Vec<(String, String, Option<String>, Option<String>)> =
+        Vec::with_capacity(parsed_txs.len());
+    let mut grouped_by_acct: HashMap<String, Vec<(usize, ConnectorTransaction)>> = HashMap::new();
 
     for (idx, tx) in parsed_txs.iter().enumerate() {
         let acct_name = if tx.account_external_id.trim().is_empty() {
@@ -196,6 +254,7 @@ async fn preview_import(
         } else {
             tx.account_external_id.clone()
         };
+        let acct_lower = acct_name.trim().to_ascii_lowercase();
         let cat_name = tx
             .category_hint
             .clone()
@@ -206,52 +265,100 @@ async fn preview_import(
         {
             missing_cats_set.insert(cat_name.clone());
         }
-
-        let (status, reason) = if let Some(acct_id) = acct_map.get(&acct_name.to_ascii_lowercase())
-        {
-            let existing = existing_by_acct
-                .entry(acct_id.clone())
-                .or_insert_with(|| load_account_transactions(conn, acct_id).unwrap_or_default());
-            let plan = plan_reconciliation(acct_id, existing, std::slice::from_ref(tx), &rec_cfg);
-            match plan.decisions.first().map(|d| &d.action) {
-                Some(ReconcileAction::SkipDuplicate { stage, .. }) => {
-                    duplicate_rows += 1;
-                    (
-                        "duplicate".to_string(),
-                        Some(format!("Matched existing transaction ({stage:?})")),
-                    )
-                }
-                Some(ReconcileAction::PromotePending { .. }) => {
-                    new_rows += 1;
-                    (
-                        "pending_match".to_string(),
-                        Some("Will promote pending charge to posted".to_string()),
-                    )
-                }
-                Some(ReconcileAction::UpdateInPlace { .. }) => {
-                    duplicate_rows += 1;
-                    (
-                        "duplicate".to_string(),
-                        Some("Exact external ID already imported".to_string()),
-                    )
-                }
-                _ => {
-                    new_rows += 1;
-                    ("new".to_string(), None)
-                }
+        let (resolved_acct_id, resolved_acct_vis) = match name_to_ids.get(&acct_lower) {
+            Some(ids) if ids.len() > 1 => {
+                return Err(ApiError::conflict(format!(
+                    "Multiple visible accounts match '{acct_name}'. Rename one before importing."
+                )));
             }
+            Some(ids) => {
+                let id = ids.iter().next().cloned();
+                let vis = id.as_ref().and_then(|i| acct_vis_by_id.get(i).cloned());
+                (id, vis)
+            }
+            None => (None, None),
+        };
+        if let Some(ref acct_id) = resolved_acct_id {
+            let mut preview_tx = tx.clone();
+            preview_tx.external_id = None;
+            grouped_by_acct
+                .entry(acct_id.clone())
+                .or_default()
+                .push((idx, preview_tx));
+        }
+        row_meta.push((acct_name, cat_name, resolved_acct_id, resolved_acct_vis));
+    }
+
+    let mut row_status: Vec<(String, Option<String>, Option<String>)> =
+        vec![("new".to_string(), None, None); parsed_txs.len()];
+    for (acct_id, items) in grouped_by_acct {
+        let existing = load_account_transactions(conn, &acct_id).unwrap_or_default();
+        let batch: Vec<ConnectorTransaction> = items.iter().map(|(_, t)| t.clone()).collect();
+        let plan = plan_reconciliation(&acct_id, &existing, &batch, &rec_cfg);
+        for ((row_idx, _), decision) in items.into_iter().zip(plan.decisions) {
+            row_status[row_idx] = match decision.action {
+                ReconcileAction::SkipDuplicate {
+                    existing_id, stage, ..
+                } => (
+                    "duplicate".to_string(),
+                    Some(format!("Matched existing transaction ({stage:?})")),
+                    Some(existing_id),
+                ),
+                ReconcileAction::PromotePending { existing_id, .. } => (
+                    "pending_match".to_string(),
+                    Some("Will promote pending charge to posted".to_string()),
+                    Some(existing_id),
+                ),
+                ReconcileAction::UpdateInPlace { existing_id, .. } => (
+                    "duplicate".to_string(),
+                    Some("Exact external ID already imported".to_string()),
+                    Some(existing_id),
+                ),
+                ReconcileAction::Insert { .. } => ("new".to_string(), None, None),
+            };
+        }
+    }
+
+    let mut rows = Vec::with_capacity(parsed_txs.len());
+    let mut new_rows = 0usize;
+    let mut duplicate_rows = 0usize;
+
+    for (
+        idx,
+        (
+            (tx, (acct_name, cat_name, resolved_acct_id, resolved_acct_vis)),
+            (status, reason, matched_tx_id),
+        ),
+    ) in parsed_txs
+        .iter()
+        .zip(row_meta)
+        .zip(row_status)
+        .enumerate()
+    {
+        if status == "duplicate" {
+            duplicate_rows += 1;
         } else {
             new_rows += 1;
-            ("new".to_string(), None)
+        }
+
+        let currency = if tx.currency.trim().is_empty() {
+            "USD".to_string()
+        } else {
+            tx.currency.trim().to_ascii_uppercase()
         };
 
         rows.push(ImportPreviewRow {
             row_index: idx,
             posted_date: tx.posted_date.clone(),
+            authorized_date: tx.authorized_date.clone(),
             merchant_name: tx.merchant_name.clone(),
             category_name: cat_name,
             account_name: acct_name,
+            account_id: resolved_acct_id,
+            account_visibility: resolved_acct_vis,
+            matched_transaction_id: matched_tx_id,
             amount_cents: tx.amount_cents,
+            currency,
             tags: tx.tags.clone(),
             status,
             reason,
@@ -286,6 +393,202 @@ async fn commit_import(
     let conn = db.conn();
     let now = Utc::now().to_rfc3339();
 
+    // 0. H102: Validate every row's resolved account binding BEFORE writing any categories,
+    // accounts, or transactions so renamed/swapped Private->Shared accounts fail closed (409).
+    let mut validated_targets: Vec<Option<String>> = Vec::with_capacity(preview.rows.len());
+    for row in &preview.rows {
+        // M55: Strictly validate row status and required account/transaction bindings upfront
+        // before grouping so unbound `duplicate` / `pending_match` rows can never silently skip
+        // or create a Shared account, and resolved rows always carry a visibility binding.
+        if !matches!(row.status.as_str(), "new" | "duplicate" | "pending_match") {
+            return Err(ApiError::bad_request(format!(
+                "Invalid import preview row status '{}'.",
+                row.status
+            )));
+        }
+        if (row.status == "duplicate" || row.status == "pending_match")
+            && (row.account_id.is_none() || row.matched_transaction_id.is_none())
+        {
+            return Err(ApiError::conflict(
+                "Import preview is missing required account or matched transaction bindings. Preview again before committing.",
+            ));
+        }
+        let acct_name = if row.account_name.trim().is_empty() {
+            "Imported Account".to_string()
+        } else {
+            row.account_name.trim().to_string()
+        };
+        let acct_lower = acct_name.to_ascii_lowercase();
+        let matching_ids: Vec<String> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT DISTINCT a.id FROM accounts a
+                 LEFT JOIN account_provider_aliases apa ON apa.account_id = a.id
+                 WHERE (
+                     lower(trim(a.name)) = ?1
+                     OR lower(trim(COALESCE(a.provider_name, ''))) = ?1
+                     OR lower(trim(COALESCE(apa.alias_name, ''))) = ?1
+                 )
+                   AND (a.visibility = 'shared' OR a.owner_user_id = ?2)",
+            )?;
+            let ids = stmt
+                .query_map(rusqlite::params![&acct_lower, &user.id], |r| r.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            ids
+        };
+        if matching_ids.len() > 1 {
+            return Err(ApiError::conflict(format!(
+                "Multiple visible accounts match '{acct_name}'. Rename one and preview again."
+            )));
+        }
+        if let Some(ref expected_id) = row.account_id {
+            let live_acct: Option<(String, String, String, String)> = conn
+                .query_row(
+                    "SELECT lower(trim(name)), lower(trim(COALESCE(provider_name, ''))), visibility, owner_user_id
+                     FROM accounts WHERE id = ?1",
+                    [expected_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((live_lower, live_prov_lower, vis, owner)) = live_acct else {
+                return Err(ApiError::conflict(
+                    "Import preview is stale because a target account was removed. Preview again before committing.",
+                ));
+            };
+            if vis == "private" && owner != user.id {
+                return Err(ApiError::forbidden(
+                    "Import preview targets an account that is no longer accessible.",
+                ));
+            }
+            // H109/M55: Require the visibility binding for resolved target accounts and reject
+            // if the target account's visibility changed since preview (e.g. Private -> Shared).
+            let Some(ref expected_vis) = row.account_visibility else {
+                return Err(ApiError::conflict(
+                    "Import preview is missing target account visibility binding. Preview again before committing.",
+                ));
+            };
+            if vis != *expected_vis {
+                return Err(ApiError::conflict(
+                    "Import preview is stale because a target account's visibility changed. Preview again before committing.",
+                ));
+            }
+            let has_historical_alias: bool = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM account_provider_aliases
+                    WHERE account_id = ?1 AND lower(trim(alias_name)) = ?2
+                 )",
+                rusqlite::params![expected_id, &acct_lower],
+                |r| r.get(0),
+            )?;
+            let name_still_matches =
+                live_lower == acct_lower || live_prov_lower == acct_lower || has_historical_alias;
+            if !name_still_matches || matching_ids.first() != Some(expected_id) {
+                return Err(ApiError::conflict(
+                    "Import preview is stale because a target account was renamed or reassigned. Preview again before committing.",
+                ));
+            }
+            validated_targets.push(Some(expected_id.clone()));
+        } else if !matching_ids.is_empty() {
+            return Err(ApiError::conflict(
+                "Import preview is stale because an account with this name now exists. Preview again before committing.",
+            ));
+        } else {
+            validated_targets.push(None);
+        }
+    }
+
+    // H109/H117: Compare EVERY individual row's preview decision and matched transaction ID
+    // against live reconciliation BEFORE any writes so neither deleted duplicates nor swapped
+    // duplicate identities (same aggregate count, different transactions) can resurrect rows.
+    let rec_cfg = ReconcileConfig::default();
+    {
+        struct PreviewRowExpectation {
+            tx: ConnectorTransaction,
+            expected_status: String,
+            expected_matched_id: Option<String>,
+        }
+        let mut preview_check_by_acct: HashMap<String, Vec<PreviewRowExpectation>> = HashMap::new();
+        for (row, target_id_opt) in preview.rows.iter().zip(validated_targets.iter()) {
+            let Some(ref acct_id) = target_id_opt else {
+                continue;
+            };
+            let acct_name = if row.account_name.trim().is_empty() {
+                "Imported Account".to_string()
+            } else {
+                row.account_name.trim().to_string()
+            };
+            let currency = if row.currency.trim().is_empty() {
+                "USD".to_string()
+            } else {
+                row.currency.trim().to_ascii_uppercase()
+            };
+            preview_check_by_acct
+                .entry(acct_id.clone())
+                .or_default()
+                .push(PreviewRowExpectation {
+                    tx: ConnectorTransaction {
+                        external_id: None,
+                        account_external_id: acct_name,
+                        posted_date: row.posted_date.clone(),
+                        authorized_date: row.authorized_date.clone(),
+                        amount_cents: row.amount_cents,
+                        currency,
+                        raw_name: row.merchant_name.clone(),
+                        merchant_name: row.merchant_name.clone(),
+                        is_pending: false,
+                        category_hint: Some(row.category_name.clone()),
+                        notes: None,
+                        tags: row.tags.clone(),
+                    },
+                    expected_status: row.status.clone(),
+                    expected_matched_id: row.matched_transaction_id.clone(),
+                });
+        }
+        for (acct_id, expectations) in preview_check_by_acct {
+            let existing = load_account_transactions(conn, &acct_id).unwrap_or_default();
+            let existing_ids: std::collections::HashSet<&str> =
+                existing.iter().map(|t| t.id.as_str()).collect();
+            let batch: Vec<ConnectorTransaction> =
+                expectations.iter().map(|e| e.tx.clone()).collect();
+            let live_plan = plan_reconciliation(&acct_id, &existing, &batch, &rec_cfg);
+            if live_plan.decisions.len() != expectations.len() {
+                return Err(ApiError::conflict(
+                    "Import preview is stale because existing transactions changed since preview. Preview again before committing.",
+                ));
+            }
+            for (exp, decision) in expectations.iter().zip(live_plan.decisions.iter()) {
+                let (live_status, live_matched_id) = match &decision.action {
+                    ReconcileAction::SkipDuplicate { existing_id, .. }
+                    | ReconcileAction::UpdateInPlace { existing_id, .. } => {
+                        ("duplicate", Some(existing_id.as_str()))
+                    }
+                    ReconcileAction::PromotePending { existing_id, .. } => {
+                        ("pending_match", Some(existing_id.as_str()))
+                    }
+                    ReconcileAction::Insert { .. } => ("new", None),
+                };
+                if live_status != exp.expected_status {
+                    return Err(ApiError::conflict(
+                        "Import preview is stale because existing transactions changed since preview. Preview again before committing.",
+                    ));
+                }
+                if exp.expected_status == "duplicate" || exp.expected_status == "pending_match" {
+                    let Some(ref exp_id) = exp.expected_matched_id else {
+                        return Err(ApiError::conflict(
+                            "Import preview is missing matched transaction bindings. Preview again before committing.",
+                        ));
+                    };
+                    if !existing_ids.contains(exp_id.as_str())
+                        || live_matched_id != Some(exp_id.as_str())
+                    {
+                        return Err(ApiError::conflict(
+                            "Import preview is stale because a matched transaction changed or was deleted. Preview again before committing.",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     // 1. Create missing categories.
     let mut created_categories = Vec::new();
     let mut cat_id_by_lower: HashMap<String, String> = load_all_categories(conn)?
@@ -311,53 +614,60 @@ async fn commit_import(
         }
     }
 
-    // 2. Group rows by account_name and resolve/create local accounts.
-    let mut by_acct_id: HashMap<String, Vec<(ConnectorTransaction, Option<String>)>> =
+    // 2. Group rows by validated account_id (creating new accounts once per lowercased name).
+    // H100: Keep duplicate rows belonging to existing accounts in the per-account reconciliation
+    // batch so 1-to-1 duplicate multiplicity matches preview.
+    let mut by_acct_id: HashMap<String, Vec<(ConnectorTransaction, Option<String>, bool)>> =
         HashMap::new();
+    let mut created_acct_by_lower: HashMap<String, String> = HashMap::new();
     let mut skipped_duplicates = 0usize;
 
-    for row in &preview.rows {
-        if row.status == "duplicate" {
-            skipped_duplicates += 1;
-            continue;
-        }
+    for (row, target_id_opt) in preview.rows.iter().zip(validated_targets) {
+        let is_preview_dup = row.status == "duplicate";
         let acct_name = if row.account_name.trim().is_empty() {
             "Imported Account".to_string()
         } else {
             row.account_name.trim().to_string()
         };
+        let currency = if row.currency.trim().is_empty() {
+            "USD".to_string()
+        } else {
+            row.currency.trim().to_ascii_uppercase()
+        };
 
-        let existing_acct_id: Option<String> = conn
-            .query_row(
-                "SELECT id FROM accounts
-                 WHERE lower(name) = lower(?1) AND (visibility = 'shared' OR owner_user_id = ?2)
-                 LIMIT 1",
-                rusqlite::params![&acct_name, &user.id],
-                |r| r.get(0),
-            )
-            .optional()?;
-
-        let acct_id = if let Some(id) = existing_acct_id {
+        let acct_id = if let Some(id) = target_id_opt {
             id
         } else {
-            let id = format!("acct-{}", Uuid::new_v4());
-            conn.execute(
-                "INSERT INTO accounts (
-                    id, connection_id, owner_user_id, visibility, external_id, name, mask,
-                    institution_name, account_type, account_subtype, currency,
-                    current_balance_cents, available_balance_cents, is_manual, is_hidden,
-                    created_at, updated_at
-                 ) VALUES (?1, NULL, ?2, ?3, NULL, ?4, NULL, 'Imported', ?5, NULL, 'USD', 0, NULL, 1, 0, ?6, ?6)",
-                rusqlite::params![
-                    id,
-                    user.id,
-                    AccountVisibility::Shared.as_str(),
-                    acct_name,
-                    AccountType::Checking.as_str(),
-                    now,
-                ],
-            )?;
-            id
+            if row.status != "new" {
+                return Err(ApiError::conflict(
+                    "Import preview row cannot create a new account without status 'new'. Preview again before committing.",
+                ));
+            }
+            let acct_lower = acct_name.to_ascii_lowercase();
+            if let Some(id) = created_acct_by_lower.get(&acct_lower) {
+                id.clone()
+            } else {
+                let id = format!("acct-{}", Uuid::new_v4());
+                conn.execute(
+                    "INSERT INTO accounts (
+                        id, connection_id, owner_user_id, visibility, external_id, name, mask,
+                        institution_name, account_type, account_subtype, currency,
+                        current_balance_cents, available_balance_cents, is_manual, is_hidden,
+                        created_at, updated_at
+                     ) VALUES (?1, NULL, ?2, ?3, NULL, ?4, NULL, 'Imported', ?5, NULL, ?6, 0, NULL, 1, 0, ?7, ?7)",
+                    rusqlite::params![
+                        id,
+                        user.id,
+                        AccountVisibility::Shared.as_str(),
+                        acct_name,
+                        AccountType::Checking.as_str(),
+                        currency,
+                        now,
+                    ],
+                )?;
+                created_acct_by_lower.insert(acct_lower, id.clone());
+                id
+            }
         };
 
         let cat_id = cat_id_by_lower
@@ -368,9 +678,9 @@ async fn commit_import(
             external_id: None,
             account_external_id: acct_name,
             posted_date: row.posted_date.clone(),
-            authorized_date: None,
+            authorized_date: row.authorized_date.clone(),
             amount_cents: row.amount_cents,
-            currency: "USD".to_string(),
+            currency,
             raw_name: row.merchant_name.clone(),
             merchant_name: row.merchant_name.clone(),
             is_pending: false,
@@ -381,26 +691,27 @@ async fn commit_import(
         by_acct_id
             .entry(acct_id)
             .or_default()
-            .push((conn_tx, cat_id));
+            .push((conn_tx, cat_id, is_preview_dup));
     }
 
-    let rec_cfg = ReconcileConfig::default();
     let mut imported_count = 0usize;
 
     for (acct_id, items) in by_acct_id {
-        let incoming: Vec<ConnectorTransaction> = items.iter().map(|(t, _)| t.clone()).collect();
+        let incoming: Vec<ConnectorTransaction> =
+            items.iter().map(|(t, _, _)| t.clone()).collect();
         let summary = apply_reconciliation_to_db(conn, &acct_id, &incoming, &[], &rec_cfg)?;
         imported_count += summary.inserted + summary.promoted_pending;
         skipped_duplicates += summary.skipped_duplicates;
 
-        // Apply category hints to newly inserted rows.
-        for (tx, cat_opt) in &items {
-            if let Some(cid) = cat_opt {
+        // M54: Apply category hints strictly to the exact newly inserted transaction IDs
+        // so existing uncategorized duplicate rows are never modified.
+        for (incoming_idx, inserted_tx_id) in &summary.inserted_ids {
+            if let Some((_, Some(cid), false)) = items.get(*incoming_idx) {
                 let _ = conn.execute(
                     "UPDATE transactions
                      SET category_id = COALESCE(category_id, ?1)
-                     WHERE account_id = ?2 AND posted_date = ?3 AND amount_cents = ?4 AND merchant_name = ?5",
-                    rusqlite::params![cid, acct_id, tx.posted_date, tx.amount_cents, tx.merchant_name],
+                     WHERE id = ?2",
+                    rusqlite::params![cid, inserted_tx_id],
                 );
             }
         }

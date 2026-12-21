@@ -467,10 +467,23 @@ pub fn map_simplefin_batch(payload: SimpleFinResponse) -> Result<ConnectorSyncBa
             .map(parse_amount_to_cents)
             .transpose()?;
 
+        // H82: Treat blank/whitespace `org.name` as absent so `org.domain` (or fallback) is used.
         let institution_name = acct
             .org
             .as_ref()
-            .and_then(|o| o.name.clone().or_else(|| o.domain.clone()))
+            .and_then(|o| {
+                o.name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        o.domain
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(str::to_string)
+            })
             .unwrap_or_else(|| "SimpleFIN Institution".to_string());
 
         let account_name = if acct.name.trim().is_empty() {
@@ -641,14 +654,109 @@ pub fn infer_account_type(name: &str, institution: &str, balance_cents: i64) -> 
     }
 }
 
-fn extract_mask_from_name(name: &str) -> Option<String> {
-    // Extract trailing 4 digits if present (e.g. "Chase Checking (...4821)")
-    let digits: String = name.chars().rev().take_while(|c| c.is_ascii_digit() || *c == ')').filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() == 4 {
-        Some(digits.chars().rev().collect())
-    } else {
-        None
+/// Returns true when the text immediately before a 4-digit candidate ends with an
+/// explicit masking delimiter (e.g. `...`, `****`, `••••`, `#`, `ending in`, or a
+/// standalone `x`/`X` masking run like `x2050`, `xxxx2050`, `XXXX-2050`).
+/// Deliberately rejects English words ending in `x` such as `"Freedom Index 2050"`.
+pub fn has_explicit_mask_prefix(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.ends_with("...")
+        || trimmed.ends_with("..")
+        || trimmed.ends_with('*')
+        || trimmed.ends_with('•')
+        || trimmed.ends_with('#')
+        || lower.ends_with("ending in")
+    {
+        return true;
     }
+    // Check standalone `x`/`X` masking runs, optionally followed by `-` or space (e.g. `xxxx-2050`, `x2050`).
+    let without_sep = trimmed.trim_end_matches(['-', ' ']);
+    if let Some(last) = without_sep.chars().last() {
+        if last == 'x' || last == 'X' {
+            let before_xs = without_sep.trim_end_matches(['x', 'X']);
+            return before_xs
+                .chars()
+                .last()
+                .map(|c| !c.is_ascii_alphabetic())
+                .unwrap_or(true);
+        }
+    }
+    false
+}
+
+fn looks_like_unmarked_year_in_name(candidate: &str, name: &str) -> bool {
+    if !(1900..=2099).contains(&candidate.parse::<u16>().unwrap_or(0)) {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    let mut found_in_name = false;
+    let mut idx = 0usize;
+    while let Some(rel) = name[idx..].find(candidate) {
+        let start = idx + rel;
+        let end = start + candidate.len();
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
+        if left_ok && right_ok {
+            found_in_name = true;
+            if has_explicit_mask_prefix(&name[..start]) {
+                return false;
+            }
+        }
+        idx = end;
+    }
+    found_in_name
+}
+
+fn scan_trusted_mask_in_name(name: &str, trailing_only: bool) -> Option<String> {
+    let trimmed = name.trim_end();
+    let target = if trailing_only {
+        trimmed.strip_suffix(')').unwrap_or(trimmed).trim_end()
+    } else {
+        name
+    };
+    let bytes = target.as_bytes();
+    let mut i = bytes.len();
+    let min_end = if trailing_only { bytes.len() } else { 4 };
+    while i >= 4 && i >= min_end {
+        if bytes[i - 4..i].iter().all(|b| b.is_ascii_digit()) {
+            let start = i - 4;
+            let left_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
+            let right_ok = i == bytes.len() || !bytes[i].is_ascii_digit();
+            if left_ok && right_ok {
+                let candidate = &target[start..i];
+                let looks_like_year = (1900..=2099).contains(&candidate.parse::<u16>().unwrap_or(0));
+                if !looks_like_year || has_explicit_mask_prefix(&target[..start]) {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+        if trailing_only {
+            break;
+        }
+        i -= 1;
+    }
+    None
+}
+
+/// Shared strict last-4 mask extractor used by both SimpleFIN ingestion and
+/// cross-connection deduplication. Rejects unmarked 4-digit years such as
+/// `"Target Retirement 2050"` or `"Freedom Index 2050"`.
+pub fn extract_trusted_last4_mask(mask: Option<&str>, name: &str) -> Option<String> {
+    if let Some(m) = mask {
+        let digits: String = m.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 4 {
+            let last4 = &digits[digits.len() - 4..];
+            if !looks_like_unmarked_year_in_name(last4, name) {
+                return Some(last4.to_string());
+            }
+        }
+    }
+    scan_trusted_mask_in_name(name, false)
+}
+
+pub fn extract_mask_from_name(name: &str) -> Option<String> {
+    scan_trusted_mask_in_name(name, true)
 }
 
 #[cfg(test)]
@@ -953,5 +1061,32 @@ mod tests {
             l.privacy_scope == hearth_core::types::PrivacyScope::Blocked
                 && l.host == "evil.example.com"
         }));
+    }
+
+    #[test]
+    fn extract_mask_ignores_unmarked_year_suffixes() {
+        assert_eq!(extract_mask_from_name("Target Retirement 2050"), None);
+        assert_eq!(extract_mask_from_name("Target Retirement (2050)"), None);
+        assert_eq!(extract_mask_from_name("Freedom Index 2050"), None);
+        assert_eq!(
+            extract_trusted_last4_mask(Some("2050"), "Freedom Index 2050"),
+            None
+        );
+        assert_eq!(
+            extract_mask_from_name("Checking x2050").as_deref(),
+            Some("2050")
+        );
+        assert_eq!(
+            extract_mask_from_name("Checking XXXX-2050").as_deref(),
+            Some("2050")
+        );
+        assert_eq!(
+            extract_mask_from_name("Chase Checking (...2050)").as_deref(),
+            Some("2050")
+        );
+        assert_eq!(
+            extract_mask_from_name("Chase Sapphire Reserve (...9012)").as_deref(),
+            Some("9012")
+        );
     }
 }

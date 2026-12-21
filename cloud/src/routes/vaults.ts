@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { randomHex, sha256Hex } from "../crypto";
+import { CloudVaultPairingForbiddenError, ExistingPrimaryVaultError } from "../store";
 import { generatePairingCode, normalizePairingCode } from "../tunnelProtocol";
 import type { VaultAuthContext, VaultOs } from "../types";
 import {
@@ -136,10 +137,26 @@ export function createVaultsRouter(releaseFetch?: ReleaseFetch) {
     if (session.household_role !== "admin") {
       return c.json({ error: "household admin privileges required to pair a vault" }, 403);
     }
+    if (session.household.storage_mode === "cloud_vault") {
+      return c.json(
+        { error: "Managed Cloud Vault households do not pair local Privacy Vault devices." },
+        409,
+      );
+    }
 
-    let body: { code?: unknown; device_name?: unknown };
+    let body: {
+      code?: unknown;
+      device_name?: unknown;
+      replace_primary?: unknown;
+      expected_primary_vault_id?: unknown;
+    };
     try {
-      body = (await c.req.json()) as { code?: unknown; device_name?: unknown };
+      body = (await c.req.json()) as {
+        code?: unknown;
+        device_name?: unknown;
+        replace_primary?: unknown;
+        expected_primary_vault_id?: unknown;
+      };
     } catch {
       return c.json({ error: "invalid JSON body" }, 400);
     }
@@ -152,15 +169,33 @@ export function createVaultsRouter(releaseFetch?: ReleaseFetch) {
       typeof body.device_name === "string" && body.device_name.trim()
         ? body.device_name.trim().slice(0, 80)
         : undefined;
+    const replacePrimary = body.replace_primary === true;
+    const expectedPrimaryVaultId =
+      typeof body.expected_primary_vault_id === "string" && body.expected_primary_vault_id.trim()
+        ? body.expected_primary_vault_id.trim()
+        : undefined;
 
     const codeHash = await sha256Hex(normalized);
-    const vault = await c.get("store").confirmPairingCode({
-      codeHash,
-      householdId: session.household.id,
-      userId: session.user.id,
-      deviceNameOverride,
-      nowIso: new Date().toISOString(),
-    });
+    let vault;
+    try {
+      vault = await c.get("store").confirmPairingCode({
+        codeHash,
+        householdId: session.household.id,
+        userId: session.user.id,
+        deviceNameOverride,
+        replacePrimary,
+        expectedPrimaryVaultId,
+        nowIso: new Date().toISOString(),
+      });
+    } catch (err) {
+      if (
+        err instanceof ExistingPrimaryVaultError ||
+        err instanceof CloudVaultPairingForbiddenError
+      ) {
+        return c.json({ error: err.message }, 409);
+      }
+      throw err;
+    }
 
     if (!vault) {
       return c.json({ error: "pairing code is invalid, expired, or already claimed" }, 404);

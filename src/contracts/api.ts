@@ -22,13 +22,17 @@ import type {
   CheckAiProviderInput,
   CloudVaultInfo,
   Connection,
+  ConnectionAccountLinkInfo,
+  ConnectionPurgePreview,
   ConnectionWithSyncResponse,
   ConnectorHealth,
   ConnectorKind,
   CreateTransactionInput,
   DecisionRequest,
   DecisionResponse,
+  DeleteConnectionResult,
   DraftRuleResponse,
+  DuplicateAccountSuggestion,
   HouseholdInvite,
   HouseholdInvitesResponse,
   ImportCommitResponse,
@@ -36,6 +40,7 @@ import type {
   InsightsAnswer,
   ManagedPlaidExchangeResponse,
   ManagedPlaidStatus,
+  MergeDuplicateAccountResult,
   MockConnectorMode,
   NetworkLogEntry,
   NetWorthPoint,
@@ -43,6 +48,7 @@ import type {
   PlaidLinkTokenResponse,
   PrivacyScope,
   RecurringSeries,
+  ResetVaultResult,
   Rule,
   RuleDryRunResult,
   SandboxClearSummary,
@@ -58,6 +64,7 @@ import type {
   TriggerVaultUpdateResponse,
   UpdateAiConfig,
   User,
+  VaultResetSummary,
   UserRole,
   VaultListResponse,
   VaultPlaidConfig,
@@ -74,6 +81,8 @@ const DEFAULT_SSE_EVENTS = [
   "sandbox_updated",
   "connection_health",
   "privacy_updated",
+  "vault_reset",
+  "accounts_updated",
 ] as const;
 
 let forceDemoMode =
@@ -346,7 +355,9 @@ export const api = {
 
   updateAccount: (
     id: string,
-    patch: Partial<Pick<Account, "name" | "visibility" | "is_hidden" | "current_balance_cents">>,
+    patch: Partial<Pick<Account, "name" | "visibility" | "is_hidden" | "current_balance_cents">> & {
+      reset_name?: boolean;
+    },
   ): Promise<Account> =>
     withFallback(
       () => fetchJson<Account>(`/accounts/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
@@ -492,12 +503,66 @@ export const api = {
       () => demoApi.checkConnectionHealth(id),
     ),
 
-  deleteConnection: (id: string): Promise<void> =>
+  getConnectionPurgePreview: (id: string): Promise<ConnectionPurgePreview> =>
     withFallback(
-      async () => {
-        await fetchJson(`/connections/${id}`, { method: "DELETE" });
+      () => fetchJson<ConnectionPurgePreview>(`/connections/${id}/purge-preview`),
+      () => demoApi.getConnectionPurgePreview(id),
+    ),
+
+  getConnectionLinks: (id: string): Promise<ConnectionAccountLinkInfo[]> =>
+    withFallback(
+      () => fetchJson<ConnectionAccountLinkInfo[]>(`/connections/${id}/links`),
+      () => demoApi.getConnectionLinks(id),
+    ),
+
+  separateConnectionLink: (
+    id: string,
+    external_id: string,
+  ): Promise<{ separated: boolean; connection_id: string; external_id: string }> =>
+    withFallback(
+      () =>
+        fetchJson<{ separated: boolean; connection_id: string; external_id: string }>(
+          `/connections/${id}/links/separate`,
+          { method: "POST", body: JSON.stringify({ external_id }) },
+        ),
+      () => demoApi.separateConnectionLink(id, external_id),
+    ),
+
+  deleteConnection: (
+    id: string,
+    opts?: { purge?: boolean; preview_revision?: string },
+  ): Promise<DeleteConnectionResult> =>
+    withFallback(
+      () => {
+        const params = new URLSearchParams();
+        if (opts?.purge) params.set("purge", "true");
+        if (opts?.preview_revision) params.set("preview_revision", opts.preview_revision);
+        const qs = params.toString();
+        return fetchJson<DeleteConnectionResult>(`/connections/${id}${qs ? `?${qs}` : ""}`, {
+          method: "DELETE",
+        });
       },
-      () => demoApi.deleteConnection(id),
+      () => demoApi.deleteConnection(id, opts),
+    ),
+
+  getAccountDuplicates: (): Promise<DuplicateAccountSuggestion[]> =>
+    withFallback(
+      () => fetchJson<DuplicateAccountSuggestion[]>("/accounts/duplicates"),
+      () => demoApi.getAccountDuplicates(),
+    ),
+
+  mergeDuplicateAccount: (
+    primary_account_id: string,
+    duplicate_account_id: string,
+    merge_revision: string,
+  ): Promise<MergeDuplicateAccountResult> =>
+    withFallback(
+      () =>
+        fetchJson<MergeDuplicateAccountResult>("/accounts/merge-duplicate", {
+          method: "POST",
+          body: JSON.stringify({ primary_account_id, duplicate_account_id, merge_revision }),
+        }),
+      () => demoApi.mergeDuplicateAccount(primary_account_id, duplicate_account_id, merge_revision),
     ),
 
   getSyncSettings: (): Promise<SyncSettings> =>
@@ -789,6 +854,28 @@ export const api = {
       () => demoApi.setLocalOnlyMode(enabled),
     ),
 
+  getVaultSummary: (): Promise<VaultResetSummary> =>
+    withFallback(
+      () => fetchJson<VaultResetSummary>("/privacy/vault-summary"),
+      () => demoApi.getVaultSummary(),
+    ),
+
+  resetVault: (payload: {
+    confirm_phrase: string;
+    acknowledge_permanent: boolean;
+    clear_ai_keys?: boolean;
+    expected_vault_instance_id: string;
+    expected_vault_generation: number;
+  }): Promise<ResetVaultResult> =>
+    withFallback(
+      () =>
+        fetchJson<ResetVaultResult>("/privacy/reset-vault", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }),
+      () => demoApi.resetVault(payload),
+    ),
+
   getMonarchOptions: (): Promise<MonarchOptions> =>
     withFallback(() => fetchJson<MonarchOptions>("/import/monarch"), () => demoApi.getMonarchOptions()),
 
@@ -947,7 +1034,12 @@ export const api = {
   getVaults: (opts?: { refresh?: boolean }): Promise<VaultListResponse> =>
     fetchJson<VaultListResponse>(opts?.refresh ? "/vaults?refresh=1" : "/vaults"),
 
-  confirmVaultPair: (input: { code: string; device_name?: string }) =>
+  confirmVaultPair: (input: {
+    code: string;
+    device_name?: string;
+    replace_primary?: boolean;
+    expected_primary_vault_id?: string;
+  }) =>
     fetchJson<{ ok: boolean; vault: CloudVaultInfo }>("/vaults/pair/confirm", {
       method: "POST",
       body: JSON.stringify(input),

@@ -3,7 +3,7 @@ import { createApp } from "../app";
 import { sha256Hex } from "../crypto";
 import { computeEntitlement } from "../entitlements";
 import { SESSION_COOKIE_NAME } from "../routes/auth";
-import { InMemoryControlPlaneStore } from "../store";
+import { InMemoryControlPlaneStore, PostgresControlPlaneStore } from "../store";
 import type { Env } from "../types";
 
 function makeEnv(): Env {
@@ -226,5 +226,18 @@ describe("Superadmin Console API (/api/v1/admin/*)", () => {
     expect(listRes.status).toBe(200);
     const list = (await listRes.json()) as Array<{ household: { id: string } }>;
     expect(list.length).toBe(2);
+  });
+
+  it("M46: listHouseholdsOverview bypasses Hyperdrive query caching with volatile CLOCK_TIMESTAMP()", async () => {
+    let executedSql = "";
+    const pgStore = new PostgresControlPlaneStore({
+      query: async (sql: string) => {
+        executedSql = sql;
+        return { rows: [], rowCount: 0 };
+      },
+    } as never);
+    const rows = await pgStore.listHouseholdsOverview();
+    expect(rows).toEqual([]);
+    expect(executedSql).toContain("CLOCK_TIMESTAMP() IS NOT NULL");
   });
 });

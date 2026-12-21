@@ -155,6 +155,68 @@ pub(super) fn finish(conn: &Connection, id: &str) -> ApiResult<()> {
     Ok(())
 }
 
+fn hash_row_columns(hash: &mut Sha256, row: &rusqlite::Row<'_>, columns: usize) -> ApiResult<()> {
+    for i in 0..columns {
+        match row.get_ref(i)? {
+            ValueRef::Null => hash.update([0]),
+            ValueRef::Integer(n) => {
+                hash.update([1]);
+                hash.update(n.to_le_bytes());
+            }
+            ValueRef::Real(n) => {
+                hash.update([2]);
+                hash.update(n.to_le_bytes());
+            }
+            ValueRef::Text(s) | ValueRef::Blob(s) => {
+                hash.update([3]);
+                hash.update((s.len() as u64).to_le_bytes());
+                hash.update(s);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Computes the legacy v7 17-column accounts digest for pre-migration-0008 imports
+/// when every tracked account row still carries untouched default v8 columns
+/// (`is_name_custom = 0` and `provider_name IS NULL`).
+fn legacy_v7_accounts_digest(conn: &Connection, id: &str) -> ApiResult<Option<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT c.key1, c.key2,
+                t.id, t.connection_id, t.owner_user_id, t.visibility, t.external_id, t.name,
+                t.mask, t.institution_name, t.account_type, t.account_subtype, t.currency,
+                t.current_balance_cents, t.available_balance_cents, t.is_manual, t.is_hidden,
+                t.created_at, t.updated_at,
+                t.is_name_custom, t.provider_name
+         FROM monarch_import_changes c
+         LEFT JOIN accounts t ON t.id = c.key1
+         WHERE c.import_id = ?1 AND c.entity = 'accounts'
+         ORDER BY c.key1, c.key2",
+    )?;
+    let mut rows = stmt.query([id])?;
+    let mut hash = Sha256::new();
+    let mut any = false;
+    while let Some(row) = rows.next()? {
+        any = true;
+        // If an account row exists and has been customized or synced under v8,
+        // it no longer matches an untouched pre-v8 snapshot.
+        let exists = !matches!(row.get_ref(2)?, ValueRef::Null);
+        if exists {
+            let is_custom = row.get::<_, i64>(19)?;
+            let has_provider = !matches!(row.get_ref(20)?, ValueRef::Null);
+            if is_custom != 0 || has_provider {
+                return Ok(None);
+            }
+        }
+        hash_row_columns(&mut hash, row, 19)?;
+    }
+    if any {
+        Ok(Some(hex::encode(hash.finalize())))
+    } else {
+        Ok(None)
+    }
+}
+
 // The encrypted journal only needs a fingerprint of the final state. No
 // second copy of each inserted transaction or balance is needed.
 fn digests(conn: &Connection, id: &str) -> ApiResult<BTreeMap<String, String>> {
@@ -172,24 +234,7 @@ fn digests(conn: &Connection, id: &str) -> ApiResult<BTreeMap<String, String>> {
         let mut any = false;
         while let Some(row) = rows.next()? {
             any = true;
-            for i in 0..columns {
-                match row.get_ref(i)? {
-                    ValueRef::Null => hash.update([0]),
-                    ValueRef::Integer(n) => {
-                        hash.update([1]);
-                        hash.update(n.to_le_bytes());
-                    }
-                    ValueRef::Real(n) => {
-                        hash.update([2]);
-                        hash.update(n.to_le_bytes());
-                    }
-                    ValueRef::Text(s) | ValueRef::Blob(s) => {
-                        hash.update([3]);
-                        hash.update((s.len() as u64).to_le_bytes());
-                        hash.update(s);
-                    }
-                }
-            }
+            hash_row_columns(&mut hash, row, columns)?;
         }
         if any {
             result.insert(t.name.to_string(), hex::encode(hash.finalize()));
@@ -402,9 +447,20 @@ pub(super) fn preview(
     let mut blockers = vec![];
     let expected: BTreeMap<String, String> = serde_json::from_str(digest)?;
     let current = digests(conn, id)?;
+    let legacy_accounts = if expected.get("accounts") != current.get("accounts")
+        && expected.contains_key("accounts")
+    {
+        legacy_v7_accounts_digest(conn, id)?
+    } else {
+        None
+    };
     let legacy_missing_snapshots = !expected.contains_key("manual_balance_snapshots")
         && current.contains_key("manual_balance_snapshots");
-    let expected_matches_current = expected.iter().all(|(k, v)| current.get(k) == Some(v))
+    let key_matches = |k: &str, v: &String| -> bool {
+        current.get(k) == Some(v)
+            || (k == "accounts" && legacy_accounts.as_ref() == Some(v))
+    };
+    let expected_matches_current = expected.iter().all(|(k, v)| key_matches(k, v))
         && current.keys().all(|k| {
             expected.contains_key(k)
                 || (legacy_missing_snapshots && k == "manual_balance_snapshots")
@@ -414,7 +470,7 @@ pub(super) fn preview(
     } else if !expected_matches_current || lost_access(conn, id, user)? {
         let mut changed_keys: Vec<_> = expected
             .iter()
-            .filter(|(k, v)| current.get(*k) != Some(*v))
+            .filter(|(k, v)| !key_matches(k, v))
             .map(|(k, _)| k.as_str())
             .collect();
         changed_keys.sort();

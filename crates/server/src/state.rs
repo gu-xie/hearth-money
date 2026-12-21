@@ -19,7 +19,7 @@ use hearth_insights::{InsightsProvider, MockInsightsProvider, OpenAiCompatibleIn
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::broadcast;
 use zeroize::Zeroizing;
@@ -97,6 +97,13 @@ pub struct AppStateInner {
     pub cloud_relay: Option<CloudRelayConfig>,
     /// Cached flag indicating whether shared BYO Plaid credentials are saved in SQLCipher.
     pub plaid_byo_configured: AtomicBool,
+    /// Persistent unique identifier for this physical SQLCipher vault instance (stored in `vault_state`).
+    pub vault_instance_id: String,
+    /// Monotonic generation bumped inside the DB lock on every vault reset so in-flight
+    /// async credential workflows (SimpleFIN claim / Plaid exchange) and queued background
+    /// categorization work can never commit stale data or keep calling AI after a reset.
+    pub vault_generation: AtomicU64,
+    pub vault_generation_tx: tokio::sync::watch::Sender<u64>,
     /// Shared concurrency budget across all `/import/monarch/decisions` calls.
     pub decision_semaphore: Arc<tokio::sync::Semaphore>,
     /// Small bounded cache of immutable parsed Monarch CSV sources keyed by `(user_id, source_token)`.
@@ -208,11 +215,44 @@ impl AppState {
             }
         }
 
+        let (vault_instance_id, persisted_gen): (String, u64) = {
+            use rusqlite::OptionalExtension;
+            let guard = db
+                .lock()
+                .map_err(|_| anyhow::anyhow!("database lock poisoned during startup"))?;
+            let generated_id = uuid::Uuid::new_v4().to_string();
+            guard.conn().execute(
+                "INSERT OR IGNORE INTO vault_state (key, value) VALUES ('vault_instance_id', ?1)",
+                [&generated_id],
+            )?;
+            let instance_id: String = guard.conn().query_row(
+                "SELECT value FROM vault_state WHERE key = 'vault_instance_id'",
+                [],
+                |r| r.get(0),
+            )?;
+            let gen = match guard
+                .conn()
+                .query_row(
+                    "SELECT value FROM vault_state WHERE key = 'vault_generation'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                Some(raw) => raw.parse::<u64>().map_err(|err| {
+                    anyhow::anyhow!("invalid persisted vault_generation '{raw}': {err}")
+                })?,
+                None => 0,
+            };
+            (instance_id, gen)
+        };
+
         let decision_provider =
             Self::build_decision_provider(&config, demo_mode, &db, &vault);
         let insights_provider =
             Self::build_insights_provider(&config, demo_mode, &db, &vault);
         let (events_tx, _) = broadcast::channel(256);
+        let (vault_generation_tx, _) = tokio::sync::watch::channel(persisted_gen);
         let demo_mocks = DemoMockConnectors::new(Arc::clone(&db));
 
         Ok(Self(Arc::new(AppStateInner {
@@ -229,6 +269,9 @@ impl AppState {
             tunnel_auth_secret,
             cloud_relay,
             plaid_byo_configured: AtomicBool::new(plaid_byo_configured),
+            vault_instance_id,
+            vault_generation: AtomicU64::new(persisted_gen),
+            vault_generation_tx,
             decision_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
             monarch_source_cache: Mutex::new(VecDeque::with_capacity(4)),
         })))
@@ -336,6 +379,32 @@ impl AppState {
 
     pub fn set_plaid_byo_configured(&self, configured: bool) {
         self.plaid_byo_configured.store(configured, Ordering::Relaxed);
+    }
+
+    pub fn vault_instance_id(&self) -> &str {
+        &self.vault_instance_id
+    }
+
+    pub fn vault_generation(&self) -> u64 {
+        self.vault_generation.load(Ordering::Acquire)
+    }
+
+    pub fn subscribe_vault_generation(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.vault_generation_tx.subscribe()
+    }
+
+    pub fn set_vault_generation(&self, next: u64) -> u64 {
+        self.vault_generation.store(next, Ordering::Release);
+        // Use `send_replace` so the watch channel persists the updated generation even when
+        // there are zero active subscribers (e.g. resetting an idle vault).
+        self.vault_generation_tx.send_replace(next);
+        next
+    }
+
+    pub fn bump_vault_generation(&self) -> u64 {
+        let next = self.vault_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.vault_generation_tx.send_replace(next);
+        next
     }
 
     pub fn emit_event(&self, event: impl Into<String>, data: serde_json::Value) {

@@ -22,6 +22,25 @@ import type {
   WaitlistStatus,
 } from "./types";
 
+export class ExistingPrimaryVaultError extends Error {
+  readonly existingDeviceName: string;
+  constructor(existingDeviceName: string, customMessage?: string) {
+    super(
+      customMessage ??
+        `A primary Privacy Vault (${existingDeviceName}) is already paired. Explicitly confirm replacement to revoke it.`,
+    );
+    this.name = "ExistingPrimaryVaultError";
+    this.existingDeviceName = existingDeviceName;
+  }
+}
+
+export class CloudVaultPairingForbiddenError extends Error {
+  constructor() {
+    super("Managed Cloud Vault households do not pair local Privacy Vault devices.");
+    this.name = "CloudVaultPairingForbiddenError";
+  }
+}
+
 export interface ControlPlaneStore {
   // Users & Sessions
   findUserByGoogleSub(sub: string): Promise<CloudUser | null>;
@@ -130,6 +149,8 @@ export interface ControlPlaneStore {
     householdId: string;
     userId: string;
     deviceNameOverride?: string;
+    replacePrimary?: boolean;
+    expectedPrimaryVaultId?: string;
     nowIso: string;
   }): Promise<VaultRecord | null>;
   pollAndConsumePairingCode(params: {
@@ -710,7 +731,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
          ON pv.household_id = h.id AND pv.is_primary = TRUE AND pv.revoked_at IS NULL
        LEFT JOIN ai_usage_monthly ai
          ON ai.household_id = h.id AND ai.year_month = $1
-       WHERE h.deleted_at IS NULL
+       WHERE h.deleted_at IS NULL AND CLOCK_TIMESTAMP() IS NOT NULL
        ORDER BY h.created_at DESC`,
       [yearMonth],
     );
@@ -865,10 +886,28 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     householdId: string;
     userId: string;
     deviceNameOverride?: string;
+    replacePrimary?: boolean;
+    expectedPrimaryVaultId?: string;
     nowIso: string;
   }): Promise<VaultRecord | null> {
     await this.db.query("BEGIN");
     try {
+      // H97: Lock the household row first to serialize concurrent pairing confirmations
+      // under READ COMMITTED isolation AND verify live storage_mode atomically.
+      const hhRes = await this.db.query(
+        `SELECT storage_mode FROM households WHERE id = $1 FOR UPDATE`,
+        [params.householdId],
+      );
+      const hhRow = hhRes.rows[0];
+      if (!hhRow) {
+        await this.db.query("ROLLBACK");
+        return null;
+      }
+      if (String(hhRow.storage_mode) === "cloud_vault") {
+        await this.db.query("ROLLBACK");
+        throw new CloudVaultPairingForbiddenError();
+      }
+
       const codeRes = await this.db.query(
         `SELECT * FROM vault_pairing_codes
          WHERE code_hash = $1 AND expires_at > $2 AND issued_vault_id IS NULL
@@ -879,6 +918,36 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       if (!codeRow) {
         await this.db.query("ROLLBACK");
         return null;
+      }
+
+      const existingPrimaryRes = await this.db.query(
+        `SELECT id, device_name FROM vaults
+         WHERE household_id = $1 AND is_primary = TRUE AND revoked_at IS NULL
+         FOR UPDATE`,
+        [params.householdId],
+      );
+      if (existingPrimaryRes.rows.length > 0) {
+        const existingId = String(existingPrimaryRes.rows[0].id);
+        const existingName = String(existingPrimaryRes.rows[0].device_name ?? "Primary Vault");
+        if (!params.replacePrimary) {
+          await this.db.query("ROLLBACK");
+          throw new ExistingPrimaryVaultError(existingName);
+        }
+        // H107: Replacement MUST match the exact primary vault ID reviewed by the administrator
+        // so concurrent replacement tabs can never silently revoke a newly paired vault.
+        if (!params.expectedPrimaryVaultId || params.expectedPrimaryVaultId !== existingId) {
+          await this.db.query("ROLLBACK");
+          throw new ExistingPrimaryVaultError(
+            existingName,
+            `The active primary Privacy Vault changed (${existingName}) before confirmation. Refresh and confirm replacement again.`,
+          );
+        }
+      } else if (params.expectedPrimaryVaultId) {
+        await this.db.query("ROLLBACK");
+        throw new ExistingPrimaryVaultError(
+          "",
+          "The previously paired Privacy Vault is no longer active. Refresh and confirm pairing again.",
+        );
       }
 
       // Revoke any previous active primary vault for this household.
@@ -981,7 +1050,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
          h.created_at AS h_created_at, h.updated_at AS h_updated_at, h.deleted_at AS h_deleted_at
        FROM vaults v
        JOIN households h ON h.id = v.household_id AND h.deleted_at IS NULL
-       WHERE v.token_hash = $1 AND v.revoked_at IS NULL AND v.token_hash NOT LIKE 'pending:%'`,
+       WHERE v.token_hash = $1 AND v.revoked_at IS NULL AND v.token_hash NOT LIKE 'pending:%'
+         AND CLOCK_TIMESTAMP() IS NOT NULL`,
       [tokenHash],
     );
     const r = res.rows[0];
@@ -1028,8 +1098,12 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async listHouseholdVaults(householdId: string): Promise<VaultRecord[]> {
+    // CLOCK_TIMESTAMP() is volatile in PostgreSQL, ensuring Cloudflare Hyperdrive
+    // never serves a stale cached vault list right after pairing or revoking.
     const res = await this.db.query(
-      `SELECT * FROM vaults WHERE household_id = $1 ORDER BY created_at DESC`,
+      `SELECT * FROM vaults
+       WHERE household_id = $1 AND CLOCK_TIMESTAMP() IS NOT NULL
+       ORDER BY created_at DESC`,
       [householdId],
     );
     return res.rows.map(mapVault);
@@ -1039,6 +1113,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     const res = await this.db.query(
       `SELECT * FROM vaults
        WHERE household_id = $1 AND is_primary = TRUE AND revoked_at IS NULL
+         AND CLOCK_TIMESTAMP() IS NOT NULL
        LIMIT 1`,
       [householdId],
     );
@@ -1638,8 +1713,15 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
     householdId: string;
     userId: string;
     deviceNameOverride?: string;
+    replacePrimary?: boolean;
+    expectedPrimaryVaultId?: string;
     nowIso: string;
   }): Promise<VaultRecord | null> {
+    const hh = this.households.get(params.householdId);
+    if (!hh) return null;
+    if (hh.storage_mode === "cloud_vault") {
+      throw new CloudVaultPairingForbiddenError();
+    }
     let target = null;
     for (const pc of this.pairingCodes.values()) {
       if (pc.code_hash === params.codeHash && pc.expires_at > params.nowIso && !pc.issued_vault_id) {
@@ -1648,6 +1730,29 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
       }
     }
     if (!target) return null;
+    let activePrimary: (VaultRecord & { token_hash: string }) | null = null;
+    for (const v of this.vaults.values()) {
+      if (v.household_id === params.householdId && v.is_primary && !v.revoked_at) {
+        activePrimary = v;
+        break;
+      }
+    }
+    if (activePrimary) {
+      if (!params.replacePrimary) {
+        throw new ExistingPrimaryVaultError(activePrimary.device_name);
+      }
+      if (!params.expectedPrimaryVaultId || params.expectedPrimaryVaultId !== activePrimary.id) {
+        throw new ExistingPrimaryVaultError(
+          activePrimary.device_name,
+          `The active primary Privacy Vault changed (${activePrimary.device_name}) before confirmation. Refresh and confirm replacement again.`,
+        );
+      }
+    } else if (params.expectedPrimaryVaultId) {
+      throw new ExistingPrimaryVaultError(
+        "",
+        "The previously paired Privacy Vault is no longer active. Refresh and confirm pairing again.",
+      );
+    }
     const now = new Date().toISOString();
     for (const v of this.vaults.values()) {
       if (v.household_id === params.householdId && v.is_primary && !v.revoked_at) {

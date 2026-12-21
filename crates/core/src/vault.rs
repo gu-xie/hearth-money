@@ -95,6 +95,45 @@ impl EncryptedSqlVault {
     fn legacy_cipher(&self) -> XChaCha20Poly1305 {
         XChaCha20Poly1305::new((&self.legacy_subkey.0).into())
     }
+
+    /// Encrypts and upserts a secret inside an existing SQLite transaction so callers can
+    /// atomically pair credential writes with connection/entity mutations.
+    pub fn set_in_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        key: &str,
+        value: &str,
+    ) -> Result<(), VaultError> {
+        if key.is_empty() {
+            return Err(VaultError::EmptyKey);
+        }
+        let mut nonce_bytes = [0u8; XCHACHA_NONCE_LEN];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce = XNonce::from_slice(&nonce_bytes);
+
+        let ciphertext = self
+            .cipher()
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: value.as_bytes(),
+                    aad: key.as_bytes(),
+                },
+            )
+            .map_err(|_| VaultError::Encrypt)?;
+
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO secrets (key, nonce, ciphertext, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(key) DO UPDATE SET
+               nonce = excluded.nonce,
+               ciphertext = excluded.ciphertext,
+               updated_at = excluded.updated_at",
+            rusqlite::params![key, nonce_bytes.as_slice(), ciphertext, now],
+        )?;
+        Ok(())
+    }
 }
 
 impl SecretStore for EncryptedSqlVault {

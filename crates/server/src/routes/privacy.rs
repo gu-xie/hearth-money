@@ -3,8 +3,9 @@
 
 use crate::auth::AuthUser;
 use crate::db_helpers::{
-    load_all_categories, load_all_rules, load_visible_transactions, require_admin,
-    row_to_account, row_to_recurring, row_to_tag,
+    load_all_categories, load_all_rules,
+    load_visible_transactions_including_hidden_accounts, require_admin, row_to_account,
+    row_to_recurring, row_to_tag, seed_default_categories_if_empty,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -13,7 +14,7 @@ use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
-use axum::routing::{get, patch};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use hearth_core::privacy::{NetworkLogFilter, NetworkLogger};
@@ -27,6 +28,8 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/privacy/network-log", get(list_network_log))
         .route("/privacy/local-only", patch(set_local_only_mode))
+        .route("/privacy/vault-summary", get(get_vault_summary))
+        .route("/privacy/reset-vault", post(reset_vault))
         .route("/export/json", get(export_json))
         .route("/export/csv", get(export_csv))
         .route("/events", get(sse_events))
@@ -90,6 +93,205 @@ async fn set_local_only_mode(
     }))
 }
 
+#[derive(Debug, Serialize)]
+struct VaultSummaryResponse {
+    vault_instance_id: String,
+    vault_generation: u64,
+    accounts: i64,
+    transactions: i64,
+    connections: i64,
+    rules: i64,
+    monarch_imports: i64,
+    saved_reports: i64,
+}
+
+async fn get_vault_summary(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> ApiResult<Json<VaultSummaryResponse>> {
+    require_admin(&user)?;
+    let db = state.lock_db()?;
+    let conn = db.conn();
+    let count = |table: &str| -> ApiResult<i64> {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        Ok(conn.query_row(&sql, [], |r| r.get(0))?)
+    };
+    Ok(Json(VaultSummaryResponse {
+        vault_instance_id: state.vault_instance_id().to_string(),
+        vault_generation: state.vault_generation(),
+        accounts: count("accounts")?,
+        transactions: count("transactions")?,
+        connections: count("connections")?,
+        rules: count("rules")?,
+        monarch_imports: count("monarch_imports")?,
+        saved_reports: count("saved_reports")?,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct ResetVaultRequest {
+    confirm_phrase: String,
+    acknowledge_permanent: bool,
+    #[serde(default)]
+    clear_ai_keys: bool,
+    #[serde(default)]
+    expected_vault_instance_id: Option<String>,
+    #[serde(default)]
+    expected_vault_generation: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ResetVaultResponse {
+    reset: bool,
+    wiped_accounts: i64,
+    wiped_transactions: i64,
+    wiped_connections: i64,
+    wiped_imports: i64,
+    cleared_ai_keys: bool,
+}
+
+async fn reset_vault(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(req): Json<ResetVaultRequest>,
+) -> ApiResult<Json<ResetVaultResponse>> {
+    require_admin(&user)?;
+    if !req.acknowledge_permanent || req.confirm_phrase != "RESET VAULT" {
+        return Err(ApiError::bad_request(
+            "Explicit confirmation required: set acknowledge_permanent=true and exact confirm_phrase=\"RESET VAULT\".",
+        ));
+    }
+    let expected_instance_id = req
+        .expected_vault_instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "Reset confirmation must include expected_vault_instance_id and expected_vault_generation from vault-summary.",
+            )
+        })?;
+    let expected_generation = req.expected_vault_generation.ok_or_else(|| {
+        ApiError::bad_request(
+            "Reset confirmation must include expected_vault_instance_id and expected_vault_generation from vault-summary.",
+        )
+    })?;
+
+    let (wiped_accounts, wiped_transactions, wiped_connections, wiped_imports) = {
+        let mut db = state.lock_db()?;
+        let tx = db.conn_mut().transaction()?;
+        use rusqlite::OptionalExtension;
+        let live_instance_id: String = tx.query_row(
+            "SELECT value FROM vault_state WHERE key = 'vault_instance_id'",
+            [],
+            |r| r.get(0),
+        )?;
+        let live_generation: u64 = tx
+            .query_row(
+                "SELECT value FROM vault_state WHERE key = 'vault_generation'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        if live_instance_id != expected_instance_id || live_generation != expected_generation {
+            return Err(ApiError::conflict(
+                "The target vault changed or was already reset since confirmation opened. Reload vault summary and confirm again.",
+            ));
+        }
+        let count_in = |table: &str| -> ApiResult<i64> {
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            Ok(tx.query_row(&sql, [], |r| r.get(0))?)
+        };
+        let accts = count_in("accounts")?;
+        let txs = count_in("transactions")?;
+        let conns = count_in("connections")?;
+        let imports = count_in("monarch_imports")?;
+
+        tx.execute_batch(
+            "DELETE FROM monarch_statement_merchants;
+             DELETE FROM monarch_import_changes;
+             DELETE FROM monarch_import_files;
+             DELETE FROM monarch_imports;
+             DELETE FROM monarch_pending_history;
+             DELETE FROM monarch_manual_accounts;
+             DELETE FROM monarch_transaction_links;
+             DELETE FROM monarch_account_links;
+             DELETE FROM asset_links;
+             DELETE FROM privacy_marker_aliases;
+             DELETE FROM connection_account_links;
+             DELETE FROM account_provider_aliases;
+             DELETE FROM statement_promoted_pending;
+             DELETE FROM transaction_tags;
+             UPDATE transactions SET transfer_pair_id = NULL, parent_transaction_id = NULL;
+             DELETE FROM transactions;
+             DELETE FROM account_balances;
+             DELETE FROM accounts;
+             DELETE FROM connections;
+             DELETE FROM recurring_series;
+             DELETE FROM rules;
+             DELETE FROM category_baselines;
+             DELETE FROM saved_reports;
+             DELETE FROM tags;
+             DELETE FROM op_log;
+             DELETE FROM network_log;
+             DELETE FROM categories;
+             DELETE FROM secrets WHERE key LIKE 'connector.%' OR key LIKE 'plaid.byo.%' OR key LIKE 'assets.%';
+             INSERT INTO transactions_fts(transactions_fts) VALUES('rebuild');",
+        )?;
+        if req.clear_ai_keys {
+            tx.execute("DELETE FROM secrets WHERE key LIKE 'ai.%'", [])?;
+        }
+        seed_default_categories_if_empty(&tx)?;
+        // Persist the incremented vault generation inside the reset transaction so stale
+        // pre-reset Managed Plaid exchanges stay rejected even across a vault restart.
+        tx.execute(
+            "INSERT INTO vault_state (key, value) VALUES ('vault_generation', '1')
+             ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+            [],
+        )?;
+        let next_gen: u64 = tx
+            .query_row(
+                "SELECT value FROM vault_state WHERE key = 'vault_generation'",
+                [],
+                |r| r.get::<_, String>(0),
+            )?
+            .parse::<u64>()
+            .unwrap_or_else(|_| state.vault_generation() + 1);
+        tx.commit()?;
+        // Clear cached Plaid BYO flag and update in-memory vault generation while still holding
+        // the DB lock so concurrent update_plaid_config / claim_simplefin / exchange_plaid_token /
+        // categorization workflows stay strictly ordered with this reset.
+        state.set_plaid_byo_configured(false);
+        if let Ok(mut cache) = state.monarch_source_cache.lock() {
+            cache.clear();
+        }
+        state.set_vault_generation(next_gen);
+        (accts, txs, conns, imports)
+    };
+
+    if req.clear_ai_keys {
+        if let Ok(mut cfg) = state.config.write() {
+            cfg.ai = hearth_core::config::AiConfig::default();
+        }
+        state.rebuild_ai_providers()?;
+    }
+
+    // Emit a minimal household refresh event without private totals; detailed counts
+    // stay strictly in the admin-only HTTP response below.
+    state.emit_event("vault_reset", serde_json::json!({ "reset": true }));
+
+    Ok(Json(ResetVaultResponse {
+        reset: true,
+        wiped_accounts,
+        wiped_transactions,
+        wiped_connections,
+        wiped_imports,
+        cleared_ai_keys: req.clear_ai_keys,
+    }))
+}
+
 async fn export_json(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
@@ -102,7 +304,7 @@ async fn export_json(
             "SELECT id, connection_id, owner_user_id, visibility, external_id, name, mask,
                     institution_name, account_type, account_subtype, currency,
                     current_balance_cents, available_balance_cents, is_manual, is_hidden,
-                    created_at, updated_at
+                    created_at, updated_at, is_name_custom, provider_name
              FROM accounts
              WHERE visibility = 'shared' OR owner_user_id = ?1",
         )?;
@@ -115,7 +317,7 @@ async fn export_json(
         let tags = tag_stmt
             .query_map([], row_to_tag)?
             .collect::<Result<Vec<_>, _>>()?;
-        let transactions = load_visible_transactions(conn, &user.id)?;
+        let transactions = load_visible_transactions_including_hidden_accounts(conn, &user.id)?;
         let rules = load_all_rules(conn)?;
         let mut rec_stmt = conn.prepare(
             "SELECT r.id, r.merchant_name, r.category_id, r.account_id, r.cadence,
@@ -186,7 +388,7 @@ async fn export_csv(
             })?
             .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
 
-        let txs = load_visible_transactions(conn, &user.id)?;
+        let txs = load_visible_transactions_including_hidden_accounts(conn, &user.id)?;
 
         let mut wtr = csv::Writer::from_writer(Vec::new());
         wtr.write_record([

@@ -18,6 +18,7 @@ import { useApp } from "../../state/AppContext";
 import { Icon, type IconName } from "../shared/Icon";
 import { PrivacyBadge } from "../shared/PrivacyBadge";
 import { VaultPage } from "../vault/VaultPairPage";
+import { ResetVaultCard } from "./ResetVaultCard";
 
 const DECISION_MODES: Array<{ value: DecisionRouterMode; label: string }> = [
   { value: "off", label: "Off (Rules & Triage only)" },
@@ -286,6 +287,7 @@ export const SettingsPage: React.FC = () => {
     refreshTick,
     triggerRefresh,
     pushToast,
+    vaultOverview,
   } = useApp();
   const isAdmin = currentUser?.role === "admin";
   const showVaultSection = edition === "saas";
@@ -2292,6 +2294,19 @@ export const SettingsPage: React.FC = () => {
           </div>
         </div>
       </div>
+      )}
+
+      {/* Danger Zone: Reset Vault (Admin only, SaaS Privacy Vault, Cloud Vault & Self-Hosted) */}
+      {effectiveTab === "data" && isAdmin && (
+        <ResetVaultCard
+          disabled={
+            edition === "saas" &&
+            !demoMode &&
+            cloudHousehold?.storage_mode !== "cloud_vault" &&
+            !vaultOverview?.connected
+          }
+          disabledReason="Connect your Privacy Vault before resetting its data."
+        />
       )}
 
       {/* Danger Zone: Delete Cloud Household (SaaS Admin only) */}

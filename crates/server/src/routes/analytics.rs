@@ -206,7 +206,8 @@ async fn list_recurring(
                 r.status, r.price_change_pct, r.created_at, r.updated_at
          FROM recurring_series r
          LEFT JOIN accounts a ON a.id = r.account_id
-         WHERE r.account_id IS NULL OR a.visibility = 'shared' OR a.owner_user_id = ?1
+         WHERE r.account_id IS NULL
+            OR (a.is_hidden = 0 AND (a.visibility = 'shared' OR a.owner_user_id = ?1))
          ORDER BY r.next_expected_date ASC",
     )?;
     let rows = stmt

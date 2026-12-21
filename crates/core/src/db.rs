@@ -15,6 +15,7 @@ const MIGRATION_0004_SQL: &str = include_str!("../migrations/0004_monarch.sql");
 const MIGRATION_0005_SQL: &str = include_str!("../migrations/0005_asset_links.sql");
 const MIGRATION_0006_SQL: &str = include_str!("../migrations/0006_monarch_imports.sql");
 const MIGRATION_0007_SQL: &str = include_str!("../migrations/0007_monarch_provenance.sql");
+const MIGRATION_0008_SQL: &str = include_str!("../migrations/0008_account_dedup_and_naming.sql");
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -216,6 +217,144 @@ impl Database {
             )?;
         }
 
+        if current_version < 8 {
+            let has_col = |col: &str| -> Result<bool, DbError> {
+                let mut stmt = self.conn.prepare("PRAGMA table_info(accounts)")?;
+                let names = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(names.iter().any(|n| n == col))
+            };
+            if !has_col("is_name_custom")? {
+                self.conn.execute_batch(
+                    "ALTER TABLE accounts ADD COLUMN is_name_custom INTEGER NOT NULL DEFAULT 0 CHECK (is_name_custom IN (0, 1));",
+                )?;
+            }
+            if !has_col("provider_name")? {
+                self.conn
+                    .execute_batch("ALTER TABLE accounts ADD COLUMN provider_name TEXT;")?;
+            }
+            self.conn.execute_batch(MIGRATION_0008_SQL)?;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (8, ?1);",
+                [Utc::now().to_rfc3339()],
+            )?;
+        }
+
+        // Ensure `vault_state`, `account_provider_aliases` (with provenance columns),
+        // `privacy_marker_aliases`, triggers, and `statement_promoted_pending` exist
+        // unconditionally (including on pre-existing v8 dev DBs).
+        let alias_table_has_provenance: bool = {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(account_provider_aliases)")?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            cols.is_empty() || cols.iter().any(|c| c == "source_connection_id")
+        };
+        if !alias_table_has_provenance {
+            self.conn.execute_batch(
+                "DROP TRIGGER IF EXISTS trg_accounts_record_provider_alias_ins;
+                 DROP TRIGGER IF EXISTS trg_accounts_record_legacy_provider_alias_upd;
+                 DROP TRIGGER IF EXISTS trg_accounts_record_provider_alias_upd;
+                 ALTER TABLE account_provider_aliases RENAME TO _account_provider_aliases_old;
+                 CREATE TABLE account_provider_aliases (
+                     account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                     alias_name TEXT NOT NULL,
+                     source_connection_id TEXT NOT NULL DEFAULT '',
+                     source_external_id TEXT NOT NULL DEFAULT '',
+                     PRIMARY KEY (account_id, alias_name, source_connection_id, source_external_id)
+                 );
+                 INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name, source_connection_id, source_external_id)
+                 SELECT old.account_id, old.alias_name, '', ''
+                 FROM _account_provider_aliases_old old
+                 WHERE NOT EXISTS (
+                     SELECT 1
+                     FROM connection_account_links l
+                     JOIN accounts a ON a.id = old.account_id
+                     WHERE l.account_id = old.account_id
+                       AND l.action = 'linked'
+                       AND LOWER(TRIM(COALESCE(l.source_name, ''))) = LOWER(TRIM(old.alias_name))
+                       AND LOWER(TRIM(COALESCE(a.provider_name, ''))) != LOWER(TRIM(old.alias_name))
+                       AND LOWER(TRIM(a.name)) != LOWER(TRIM(old.alias_name))
+                 );
+                 DROP TABLE _account_provider_aliases_old;",
+            )?;
+        }
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vault_state (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS account_provider_aliases (
+                 account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                 alias_name TEXT NOT NULL,
+                 source_connection_id TEXT NOT NULL DEFAULT '',
+                 source_external_id TEXT NOT NULL DEFAULT '',
+                 PRIMARY KEY (account_id, alias_name, source_connection_id, source_external_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_acct_provider_aliases_name
+                 ON account_provider_aliases(alias_name);
+             CREATE INDEX IF NOT EXISTS idx_acct_provider_aliases_source
+                 ON account_provider_aliases(source_connection_id, source_external_id);
+             CREATE TABLE IF NOT EXISTS privacy_marker_aliases (
+                 connection_id TEXT NOT NULL,
+                 external_id TEXT NOT NULL,
+                 alias_name TEXT NOT NULL,
+                 PRIMARY KEY (connection_id, external_id, alias_name),
+                 FOREIGN KEY (connection_id, external_id)
+                     REFERENCES connection_account_links(connection_id, external_id)
+                     ON DELETE CASCADE
+             );
+             CREATE TRIGGER IF NOT EXISTS trg_accounts_record_provider_alias_ins
+             AFTER INSERT ON accounts
+             WHEN NEW.provider_name IS NOT NULL AND TRIM(NEW.provider_name) != ''
+             BEGIN
+                 INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name, source_connection_id, source_external_id)
+                 VALUES (NEW.id, LOWER(TRIM(NEW.provider_name)), '', '');
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_accounts_record_legacy_provider_alias_upd
+             BEFORE UPDATE OF provider_name ON accounts
+             WHEN OLD.provider_name IS NULL
+               AND OLD.is_name_custom = 0
+               AND (OLD.connection_id IS NOT NULL OR OLD.is_manual = 0)
+               AND TRIM(OLD.name) != ''
+             BEGIN
+                 INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name, source_connection_id, source_external_id)
+                 VALUES (OLD.id, LOWER(TRIM(OLD.name)), '', '');
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_accounts_record_provider_alias_upd
+             AFTER UPDATE OF provider_name ON accounts
+             WHEN NEW.provider_name IS NOT NULL AND TRIM(NEW.provider_name) != ''
+             BEGIN
+                 INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name, source_connection_id, source_external_id)
+                 VALUES (NEW.id, LOWER(TRIM(NEW.provider_name)), '', '');
+             END;
+             INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name, source_connection_id, source_external_id)
+             SELECT id, LOWER(TRIM(provider_name)), '', ''
+             FROM accounts
+             WHERE provider_name IS NOT NULL AND TRIM(provider_name) != '';
+             INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name, source_connection_id, source_external_id)
+             SELECT id, LOWER(TRIM(name)), '', ''
+             FROM accounts
+             WHERE provider_name IS NULL
+               AND is_name_custom = 0
+               AND (connection_id IS NOT NULL OR is_manual = 0)
+               AND TRIM(name) != '';
+             INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name, source_connection_id, source_external_id)
+             SELECT l.account_id, LOWER(TRIM(l.source_name)), l.connection_id, l.external_id
+             FROM connection_account_links l
+             JOIN accounts a ON a.id = l.account_id
+             JOIN connections c ON c.id = l.connection_id
+             WHERE l.action = 'linked'
+               AND l.account_id IS NOT NULL
+               AND TRIM(COALESCE(l.source_name, '')) != ''
+               AND (a.visibility = 'shared' OR a.owner_user_id = c.owner_user_id);
+             CREATE TABLE IF NOT EXISTS statement_promoted_pending (
+                 transaction_id TEXT PRIMARY KEY REFERENCES transactions(id) ON DELETE CASCADE,
+                 retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1))
+             );",
+        )?;
+
         Ok(())
     }
 
@@ -412,7 +551,20 @@ mod tests {
         let version: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
+        let (is_custom, prov_name): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT is_name_custom, provider_name FROM accounts WHERE id = 'a1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(is_custom, 0);
+        assert!(prov_name.is_none());
+        let link_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM connection_account_links", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(link_count, 0);
 
         // Existing transaction is preserved with NULL AI score & provider enrichment columns.
         struct LegacyRow {

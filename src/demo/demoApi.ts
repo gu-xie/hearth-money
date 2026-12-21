@@ -14,17 +14,22 @@ import type {
   Category,
   CheckAiProviderInput,
   Connection,
+  ConnectionAccountLinkInfo,
+  ConnectionPurgePreview,
   ConnectionWithSyncResponse,
   ConnectorHealth,
   ConnectorKind,
   CreateTransactionInput,
   DecisionRequest,
   DecisionResponse,
+  DeleteConnectionResult,
   DraftRuleResponse,
+  DuplicateAccountSuggestion,
   ImportCommitResponse,
   ImportPreviewResponse,
   ImportPreviewRow,
   InsightsAnswer,
+  MergeDuplicateAccountResult,
   MockConnectorMode,
   NetworkLogEntry,
   NetWorthPoint,
@@ -32,6 +37,7 @@ import type {
   PlaidLinkTokenResponse,
   PrivacyScope,
   RecurringSeries,
+  ResetVaultResult,
   Rule,
   RuleDryRunResult,
   RuleMatchPreview,
@@ -48,6 +54,7 @@ import type {
   TransactionSplitInput,
   UpdateAiConfig,
   User,
+  VaultResetSummary,
   UserRole,
   VarianceDriver,
   VaultPlaidConfig,
@@ -69,6 +76,7 @@ interface OpUndoEntry {
 interface DemoState {
   migration: ReturnType<typeof emptyMigration>;
   currentUserId: string;
+  demoVaultGeneration?: number;
   localOnlyMode: boolean;
   syncSettings: SyncSettings;
   plaidByoConfigured: boolean;
@@ -1337,16 +1345,20 @@ function buildInitialState(): DemoState {
 
 let state: DemoState = buildInitialState();
 
-function visibleAccountIds(): Set<string> {
+function visibleAccountIds(includeHidden = false): Set<string> {
   return new Set(
     state.accounts
-      .filter((a) => a.visibility === "shared" || a.owner_user_id === state.currentUserId)
+      .filter(
+        (a) =>
+          (includeHidden || !a.is_hidden) &&
+          (a.visibility === "shared" || a.owner_user_id === state.currentUserId),
+      )
       .map((a) => a.id),
   );
 }
 
-function visibleTransactions(): Transaction[] {
-  const acctIds = visibleAccountIds();
+function visibleTransactions(includeHiddenAccounts = false): Transaction[] {
+  const acctIds = visibleAccountIds(includeHiddenAccounts);
   return state.transactions
     .filter((t) => acctIds.has(t.account_id) && !t.is_hidden)
     .sort((a, b) => b.posted_date.localeCompare(a.posted_date) || b.id.localeCompare(a.id));
@@ -1782,7 +1794,8 @@ export const demoApi = {
   },
 
   async getAccounts(): Promise<Account[]> {
-    const ids = visibleAccountIds();
+    // Include hidden accounts so AccountsPage can list and unhide them (matching Rust GET /accounts).
+    const ids = visibleAccountIds(true);
     return state.accounts.filter((a) => ids.has(a.id));
   },
 
@@ -1849,15 +1862,47 @@ export const demoApi = {
     return account;
   },
 
-  async updateAccount(id: string, patch: Partial<Pick<Account, "name" | "visibility" | "is_hidden" | "current_balance_cents">>): Promise<Account> {
+  async updateAccount(
+    id: string,
+    patch: Partial<Pick<Account, "name" | "visibility" | "is_hidden" | "current_balance_cents">> & {
+      reset_name?: boolean;
+    },
+  ): Promise<Account> {
     const idx = state.accounts.findIndex((a) => a.id === id);
     if (idx === -1) throw new Error("Account not found");
+    const existing = state.accounts[idx];
     if (patch.visibility !== undefined || patch.is_hidden !== undefined) {
       for (const [accountId, link] of state.migration.assetLinks) {
         if (accountId === id || link.loan_id === id) link.loan_id = null;
       }
     }
-    state.accounts[idx] = { ...state.accounts[idx], ...patch, updated_at: NOW_ISO };
+    const { reset_name, name: rawName, ...rest } = patch;
+    let nextName = existing.name;
+    let isNameCustom = existing.is_name_custom ?? false;
+    let providerName = existing.provider_name ?? null;
+    if (reset_name) {
+      if (providerName) nextName = providerName;
+      isNameCustom = false;
+    } else if (rawName !== undefined) {
+      const cleaned = rawName.replace(/[\x00-\x1f\x7f]/g, "").trim();
+      if (!cleaned) throw new Error("account name cannot be empty");
+      if (cleaned.length > 120) throw new Error("account name must be 120 characters or fewer");
+      if (cleaned !== existing.name) {
+        if (!providerName && existing.connection_id && !isNameCustom) {
+          providerName = existing.name;
+        }
+        nextName = cleaned;
+        isNameCustom = providerName ? providerName !== cleaned : true;
+      }
+    }
+    state.accounts[idx] = {
+      ...existing,
+      ...rest,
+      name: nextName,
+      is_name_custom: isNameCustom,
+      ...(providerName ? { provider_name: providerName } : {}),
+      updated_at: NOW_ISO,
+    };
     return state.accounts[idx];
   },
 
@@ -1970,12 +2015,15 @@ export const demoApi = {
 
   async getTransactions(params?: { q?: string; unreviewed_only?: boolean; account_id?: string }): Promise<Transaction[]> {
     const wantsHidden = Boolean(params?.q && /\bis:hidden\b/i.test(params.q));
-    const acctIds = visibleAccountIds();
+    const explicitAccountScope = Boolean(
+      params?.account_id || (params?.q && /\baccount:/i.test(params.q)),
+    );
+    const acctIds = visibleAccountIds(wantsHidden || explicitAccountScope);
     let txs = wantsHidden
       ? state.transactions
           .filter((t) => acctIds.has(t.account_id))
           .sort((a, b) => b.posted_date.localeCompare(a.posted_date) || b.id.localeCompare(a.id))
-      : visibleTransactions();
+      : visibleTransactions(explicitAccountScope);
     if (params?.unreviewed_only) {
       txs = txs.filter((t) => !t.is_reviewed);
     }
@@ -2379,8 +2427,163 @@ export const demoApi = {
     };
   },
 
-  async deleteConnection(id: string): Promise<void> {
+  async getConnectionPurgePreview(id: string): Promise<ConnectionPurgePreview> {
+    const conn = state.connections.find((c) => c.id === id);
+    if (!conn) throw new Error(`connection '${id}' not found`);
+    const caller = state.users.find((u) => u.id === state.currentUserId);
+    const allAccts = state.accounts.filter((a) => a.connection_id === id);
+    const hasOtherPrivate = allAccts.some(
+      (a) => a.visibility === "private" && a.owner_user_id !== state.currentUserId,
+    );
+    const hasOtherOwner = allAccts.some((a) => a.owner_user_id !== state.currentUserId);
+    const purge_blocked_reason = hasOtherPrivate
+      ? "This connection includes another household member's private accounts. Disconnect without purging instead."
+      : caller?.role !== "admin" && hasOtherOwner
+        ? "This connection includes accounts owned by another household member. Disconnect without purging instead."
+        : null;
+    const visibleAccts = allAccts.filter(
+      (a) => a.visibility === "shared" || a.owner_user_id === state.currentUserId,
+    );
+    const accounts = visibleAccts.map((a) => ({
+      id: a.id,
+      name: a.name,
+      transaction_count: state.transactions.filter((t) => t.account_id === a.id).length,
+    }));
+    const transaction_count = accounts.reduce((sum, a) => sum + a.transaction_count, 0);
+    const revisionRaw = [...allAccts]
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((a) => {
+        const acctTxs = state.transactions
+          .filter((t) => t.account_id === a.id)
+          .sort((x, y) => x.id.localeCompare(y.id))
+          .map(
+            (t) =>
+              `${t.id}:${t.posted_date}:${t.amount_cents}:${t.merchant_name}:${t.category_id ?? ""}:${t.notes}:${t.is_reviewed ? 1 : 0}:${t.updated_at}`,
+          )
+          .join(",");
+        const acctRecs = state.recurring
+          .filter((r) => r.account_id === a.id)
+          .sort((x, y) => x.id.localeCompare(y.id))
+          .map((r) => `${r.id}:${r.updated_at}`)
+          .join(",");
+        return `${a.id}:${a.name}:${a.owner_user_id}:${a.visibility}:${a.updated_at}:[${acctTxs}]:[${acctRecs}]`;
+      })
+      .join("|");
+    // M54: Hash into an opaque digest so private account names, merchants, amounts, and notes
+    // are never exposed in plaintext inside preview_revision.
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b1;
+    for (let i = 0; i < revisionRaw.length; i++) {
+      const ch = revisionRaw.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 0x01000193);
+      h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b);
+    }
+    const opaqueDigest = `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+    return {
+      connection_id: conn.id,
+      display_name: conn.display_name,
+      preview_revision: `demo-rev-${conn.id}-${opaqueDigest}`,
+      account_count: accounts.length,
+      transaction_count,
+      balance_count: accounts.length,
+      recurring_series_count: 0,
+      linked_joint_account_count: 0,
+      incoming_linked_feed_count: 0,
+      purge_blocked_reason,
+      accounts,
+    };
+  },
+
+  async getConnectionLinks(_id: string): Promise<ConnectionAccountLinkInfo[]> {
+    return [];
+  },
+
+  async separateConnectionLink(
+    id: string,
+    external_id: string,
+  ): Promise<{ separated: boolean; connection_id: string; external_id: string }> {
+    return { separated: true, connection_id: id, external_id };
+  },
+
+  async deleteConnection(
+    id: string,
+    opts?: { purge?: boolean; preview_revision?: string },
+  ): Promise<DeleteConnectionResult> {
+    let purged_accounts = 0;
+    let purged_transactions = 0;
+    let purged_balances = 0;
+    if (opts?.purge) {
+      const preview = await this.getConnectionPurgePreview(id);
+      if (preview.purge_blocked_reason) {
+        throw new Error(preview.purge_blocked_reason);
+      }
+      if (!opts.preview_revision) {
+        throw new Error("preview_revision is required when purge=true; fetch /purge-preview first");
+      }
+      if (opts.preview_revision !== preview.preview_revision) {
+        throw new Error(
+          "Connection accounts changed since the purge preview was generated. Refresh the preview before confirming.",
+        );
+      }
+      const acctIds = new Set(state.accounts.filter((a) => a.connection_id === id).map((a) => a.id));
+      purged_accounts = acctIds.size;
+      purged_balances = acctIds.size;
+      const beforeTx = state.transactions.length;
+      state.transactions = state.transactions.filter((t) => !acctIds.has(t.account_id));
+      purged_transactions = beforeTx - state.transactions.length;
+      state.recurring = state.recurring.filter((r) => !r.account_id || !acctIds.has(r.account_id));
+      state.accounts = state.accounts.filter((a) => !acctIds.has(a.id));
+    } else {
+      state.accounts = state.accounts.map((a) =>
+        a.connection_id === id ? { ...a, connection_id: null } : a,
+      );
+    }
     state.connections = state.connections.filter((c) => c.id !== id);
+    return {
+      deleted: true,
+      purged: Boolean(opts?.purge),
+      id,
+      purged_accounts,
+      purged_transactions,
+      purged_balances,
+    };
+  },
+
+  async getAccountDuplicates(): Promise<DuplicateAccountSuggestion[]> {
+    return [];
+  },
+
+  async mergeDuplicateAccount(
+    primary_account_id: string,
+    duplicate_account_id: string,
+    _merge_revision?: string,
+  ): Promise<MergeDuplicateAccountResult> {
+    const primary = state.accounts.find((a) => a.id === primary_account_id);
+    const dup = state.accounts.find((a) => a.id === duplicate_account_id);
+    if (!primary || !dup || primary.id === dup.id) {
+      throw new Error("Invalid accounts for duplicate merge");
+    }
+    let moved_transactions = 0;
+    state.transactions = state.transactions.map((t) => {
+      if (t.account_id === dup.id) {
+        moved_transactions += 1;
+        return { ...t, account_id: primary.id };
+      }
+      return t;
+    });
+    state.recurring = state.recurring.map((r) =>
+      r.account_id === dup.id ? { ...r, account_id: primary.id } : r,
+    );
+    state.accounts = state.accounts.filter((a) => a.id !== dup.id);
+    return {
+      merged: true,
+      primary_account_id: primary.id,
+      removed_account_id: dup.id,
+      moved_transactions,
+      deduplicated_transactions: 0,
+      moved_balances: 0,
+      linked_connection_id: dup.connection_id,
+    };
   },
 
   async getSyncSettings(): Promise<SyncSettings> {
@@ -2852,11 +3055,17 @@ export const demoApi = {
   },
 
   async getRecurring(): Promise<RecurringSeries[]> {
-    return [...state.recurring].sort((a, b) => a.next_expected_date.localeCompare(b.next_expected_date));
+    const visibleActiveIds = visibleAccountIds(false);
+    return state.recurring
+      .filter((r) => !r.account_id || visibleActiveIds.has(r.account_id))
+      .sort((a, b) => a.next_expected_date.localeCompare(b.next_expected_date));
   },
 
   async detectRecurring(): Promise<RecurringSeries[]> {
-    return [...state.recurring].sort((a, b) => a.next_expected_date.localeCompare(b.next_expected_date));
+    const visibleActiveIds = visibleAccountIds(false);
+    return state.recurring
+      .filter((r) => !r.account_id || visibleActiveIds.has(r.account_id))
+      .sort((a, b) => a.next_expected_date.localeCompare(b.next_expected_date));
   },
 
   async getSavedReports(): Promise<SavedReport[]> {
@@ -3244,6 +3453,79 @@ export const demoApi = {
       });
     }
     return { local_only_mode: state.localOnlyMode };
+  },
+
+  async getVaultSummary(): Promise<VaultResetSummary> {
+    return {
+      vault_instance_id: "demo-vault-instance",
+      vault_generation: state.demoVaultGeneration ?? 0,
+      accounts: state.accounts.length,
+      transactions: state.transactions.length,
+      connections: state.connections.length,
+      rules: state.rules.length,
+      monarch_imports: 0,
+      saved_reports: state.savedReports.length,
+    };
+  },
+
+  async resetVault(payload: {
+    confirm_phrase: string;
+    acknowledge_permanent: boolean;
+    clear_ai_keys?: boolean;
+    expected_vault_instance_id: string;
+    expected_vault_generation: number;
+  }): Promise<ResetVaultResult> {
+    const caller = state.users.find((u) => u.id === state.currentUserId);
+    if (!caller || caller.role !== "admin") {
+      throw new Error("admin privileges required");
+    }
+    const currentGen = state.demoVaultGeneration ?? 0;
+    if (
+      payload.expected_vault_instance_id !== "demo-vault-instance" ||
+      payload.expected_vault_generation !== currentGen
+    ) {
+      throw new Error(
+        "The target vault changed or was already reset since confirmation opened. Reload vault summary and confirm again.",
+      );
+    }
+    if (!payload.acknowledge_permanent || payload.confirm_phrase !== "RESET VAULT") {
+      throw new Error('Explicit confirmation required: set acknowledge_permanent=true and exact confirm_phrase="RESET VAULT".');
+    }
+    state.demoVaultGeneration = currentGen + 1;
+    const wiped_accounts = state.accounts.length;
+    const wiped_transactions = state.transactions.length;
+    const wiped_connections = state.connections.length;
+    const defaults = buildInitialState();
+    state.accounts = [];
+    state.transactions = [];
+    state.connections = [];
+    state.rules = [];
+    state.recurring = [];
+    state.savedReports = [];
+    state.tags = [];
+    state.networkLog = [];
+    state.undoStack = [];
+    state.categories = defaults.categories;
+    state.plaidByoConfigured = false;
+    state.migration = emptyMigration();
+    if (payload.clear_ai_keys) {
+      state.aiStatus = {
+        ...state.aiStatus,
+        decision_profile: { ...state.aiStatus.decision_profile, enabled: false },
+        insights_profile: { ...state.aiStatus.insights_profile, enabled: false },
+        shadow_profile: state.aiStatus.shadow_profile
+          ? { ...state.aiStatus.shadow_profile, enabled: false }
+          : null,
+      };
+    }
+    return {
+      reset: true,
+      wiped_accounts,
+      wiped_transactions,
+      wiped_connections,
+      wiped_imports: 0,
+      cleared_ai_keys: Boolean(payload.clear_ai_keys),
+    };
   },
 
   async getMonarchOptions() {

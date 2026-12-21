@@ -3,9 +3,20 @@ import { api, ApiError } from "../../contracts/api";
 import type { CloudVaultInfo, LatestVaultRelease } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
 import { clearDataCache } from "../../state/dataCache";
-import { clearPendingPairCode, readPendingPairCode } from "../../utils/pairing";
+import {
+  canonicalizePairCode,
+  clearPendingPairCode,
+  clearUrlPairCode,
+  isPairCodeManualOnly,
+  isValidPairCode,
+  markPairCodeManualOnly,
+  readPendingPairCode,
+  readUrlPairCode,
+  savePendingPairCode,
+} from "../../utils/pairing";
 import { Icon } from "../shared/Icon";
 import { ReleaseNotesMarkdown } from "../shared/ReleaseNotesMarkdown";
+import { ResetVaultCard } from "../settings/ResetVaultCard";
 
 const RELEASES_URL = "https://github.com/gu-xie/hearth-money/releases/latest";
 
@@ -27,13 +38,16 @@ function formatPairCode(raw: string): string {
 export const VaultPage: React.FC = () => {
   const {
     currentUser,
+    cloudHousehold,
     pushToast,
     setRoute,
     triggerRefresh,
     vaultConnectionPhase,
     connectingVaultName,
     beginVaultConnectionWatch,
+    stopVaultConnectionWatch,
     vaultOverview,
+    refreshVaultOverview,
     vaultUpdateProgress,
     triggerVaultUpdate,
     dismissVaultUpdateProgress,
@@ -42,6 +56,9 @@ export const VaultPage: React.FC = () => {
 
   const [incomingCode, setIncomingCode] = useState<string>(() => readPendingPairCode());
   const autoPairedCodeRef = useRef<string | null>(null);
+  // H106: Any pairing code observed while a primary vault is already paired requires explicit
+  // confirmation and must NEVER auto-pair even if that primary is subsequently revoked.
+  const manualConfirmOnlyCodesRef = useRef<Set<string>>(new Set());
   const [platform, setPlatform] = useState<VaultPlatform>(() => detectPlatform());
   const [code, setCode] = useState(() => incomingCode);
   const [deviceName, setDeviceName] = useState("");
@@ -54,39 +71,146 @@ export const VaultPage: React.FC = () => {
     () => vaultOverview?.latest_release ?? null,
   );
   const [loading, setLoading] = useState(!vaultOverview);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [hasAuthoritativeLoad, setHasAuthoritativeLoad] = useState<boolean>(() =>
+    Boolean(vaultOverview),
+  );
   const [checking, setChecking] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [revokingVaultId, setRevokingVaultId] = useState<string | null>(null);
   const hadInitialOverviewRef = useRef(Boolean(vaultOverview));
+  const hadActivePrimaryRef = useRef(
+    Boolean(vaultOverview?.vaults.some((v) => v.is_primary && !v.revoked_at)),
+  );
+  const confirmedPrimaryRef = useRef<{ vault: CloudVaultInfo; confirmedAt: number } | null>(null);
+  const optimisticTimerRef = useRef<number | null>(null);
+  const lastAuthoritativeRef = useRef<{ vaults: CloudVaultInfo[]; connected: boolean }>({
+    vaults: vaultOverview?.vaults ?? [],
+    connected: vaultOverview?.connected ?? false,
+  });
+  const [hasPendingOptimisticPrimary, setHasPendingOptimisticPrimary] = useState(false);
 
+  const OPTIMISTIC_PRIMARY_TTL_MS = 15_000;
+
+  const clearOptimisticPrimary = useCallback(() => {
+    if (optimisticTimerRef.current !== null) {
+      window.clearTimeout(optimisticTimerRef.current);
+      optimisticTimerRef.current = null;
+    }
+    confirmedPrimaryRef.current = null;
+    setHasPendingOptimisticPrimary(false);
+  }, []);
+
+  const applyVaultList = useCallback(
+    (nextVaults: CloudVaultInfo[], nextConnected: boolean) => {
+      lastAuthoritativeRef.current = { vaults: nextVaults, connected: nextConnected };
+      const hasPrimary = nextVaults.some((v) => v.is_primary && !v.revoked_at);
+      const pending = confirmedPrimaryRef.current;
+      if (hasPrimary) {
+        clearOptimisticPrimary();
+        setVaults(nextVaults);
+      } else if (pending) {
+        // M28: Honor authoritative revocation immediately if the server explicitly returns the
+        // confirmed vault as revoked or non-primary, and bound optimistic retention so stale
+        // client state can never mask a deleted/revoked device indefinitely.
+        const authoritativeRow = nextVaults.find((v) => v.id === pending.vault.id);
+        const explicitlyRevoked = Boolean(
+          authoritativeRow && (authoritativeRow.revoked_at || !authoritativeRow.is_primary),
+        );
+        const expired = Date.now() - pending.confirmedAt >= OPTIMISTIC_PRIMARY_TTL_MS;
+        if (explicitlyRevoked || expired) {
+          clearOptimisticPrimary();
+          setVaults(nextVaults);
+        } else {
+          // Preserve the just-confirmed primary vault briefly if an edge read temporarily returns empty.
+          setVaults([
+            { ...pending.vault, connected: nextConnected },
+            ...nextVaults.filter((v) => v.id !== pending.vault.id),
+          ]);
+        }
+      } else {
+        setVaults(nextVaults);
+      }
+      setConnected(nextConnected);
+    },
+    [clearOptimisticPrimary],
+  );
+
+  // Clean up any pending optimistic expiration timer on unmount (M33).
+  useEffect(() => {
+    return () => {
+      if (optimisticTimerRef.current !== null) {
+        window.clearTimeout(optimisticTimerRef.current);
+        optimisticTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // M34: Route all vault list fetches through the shared serialized `refreshVaultOverview`
+  // sequence so local polling, focus refresh, and global overview updates can never race
+  // or overwrite newer state with stale out-of-order responses.
   const loadVaults = useCallback(
-    async (silent = false, forceRefresh = false) => {
-      if (!silent) setLoading(true);
+    async (silent = false, forceRefresh = false, forceNew = false) => {
+      if (!silent) {
+        setLoading(true);
+        setLoadError(null);
+      }
       try {
-        const res = await api.getVaults(forceRefresh ? { refresh: true } : undefined);
-        setVaults(Array.isArray(res?.vaults) ? res.vaults : []);
-        setConnected(Boolean(res?.connected));
-        setLatestRelease(res?.latest_release ?? null);
+        const res = await refreshVaultOverview({
+          refresh: forceRefresh,
+          force: forceNew || forceRefresh,
+          throwOnError: !silent,
+        });
+        if (!res) return;
+        setLoadError(null);
+        setHasAuthoritativeLoad(true);
+        const list = Array.isArray(res.vaults) ? res.vaults : [];
+        const foundPrimary = list.find((v) => v.is_primary && !v.revoked_at);
+        const nextConnected = Boolean(res.connected);
+        applyVaultList(list, nextConnected);
+        setLatestRelease(res.latest_release ?? null);
+        // M27: If another tab confirmed pairing before the tunnel came online, start the
+        // connection watcher on this tab too so it transitions online immediately.
+        if (foundPrimary && !hadActivePrimaryRef.current && !nextConnected) {
+          beginVaultConnectionWatch(foundPrimary.device_name);
+        }
+        if (foundPrimary) {
+          hadActivePrimaryRef.current = true;
+        } else if (!confirmedPrimaryRef.current) {
+          hadActivePrimaryRef.current = false;
+        }
       } catch (err) {
+        const msg = err instanceof Error ? err.message : "Failed to load Privacy Vault status.";
         if (!silent) {
-          pushToast(err instanceof Error ? err.message : "Failed to load vaults");
+          setLoadError(msg);
+          pushToast(msg);
         }
       } finally {
         if (!silent) setLoading(false);
       }
     },
-    [pushToast],
+    [applyVaultList, beginVaultConnectionWatch, pushToast, refreshVaultOverview],
   );
 
   // Keep local state in sync when background monitoring or remote update polling refreshes vaultOverview.
   useEffect(() => {
     if (!vaultOverview) return;
-    setVaults(vaultOverview.vaults);
-    setConnected(vaultOverview.connected);
+    const overviewPrimary = vaultOverview.vaults.find((v) => v.is_primary && !v.revoked_at);
+    setLoadError(null);
+    setHasAuthoritativeLoad(true);
+    applyVaultList(vaultOverview.vaults, vaultOverview.connected);
     setLatestRelease(vaultOverview.latest_release ?? null);
     setLoading(false);
-  }, [vaultOverview]);
+    if (overviewPrimary && !hadActivePrimaryRef.current && !vaultOverview.connected) {
+      beginVaultConnectionWatch(overviewPrimary.device_name);
+    }
+    if (overviewPrimary) {
+      hadActivePrimaryRef.current = true;
+    } else if (!confirmedPrimaryRef.current) {
+      hadActivePrimaryRef.current = false;
+    }
+  }, [vaultOverview, applyVaultList, beginVaultConnectionWatch]);
 
   useEffect(() => {
     void loadVaults(hadInitialOverviewRef.current);
@@ -100,6 +224,59 @@ export const VaultPage: React.FC = () => {
   }, [vaultConnectionPhase, loadVaults]);
 
   const activePrimary = vaults.find((v) => v.is_primary && !v.revoked_at);
+  const isManagedCloudVault = cloudHousehold?.storage_mode === "cloud_vault";
+
+  // Auto-refresh while unpaired (Privacy Vault mode only, M52), while relay reports online
+  // before vault metadata catches up, or while an optimistic confirmation is still awaiting
+  // authoritative metadata (M28/M29/M34). Uses serialized post-completion scheduling and cached
+  // release metadata (no `refresh=1`).
+  useEffect(() => {
+    const needsPoll = !isManagedCloudVault && (!activePrimary || hasPendingOptimisticPrimary);
+    if (!needsPoll || loading || pairing) return;
+    let cancelled = false;
+    let timer: number | null = null;
+    const pollMs = connected || hasPendingOptimisticPrimary ? 1500 : 3000;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      timer = window.setTimeout(() => {
+        void runPoll();
+      }, pollMs);
+    };
+
+    const runPoll = async () => {
+      if (cancelled) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        scheduleNext();
+        return;
+      }
+      await loadVaults(true, false);
+      scheduleNext();
+    };
+
+    scheduleNext();
+
+    const onFocusOrVisible = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void loadVaults(true, false, true);
+    };
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+      window.removeEventListener("focus", onFocusOrVisible);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+    };
+  }, [
+    isManagedCloudVault,
+    activePrimary,
+    hasPendingOptimisticPrimary,
+    connected,
+    loading,
+    pairing,
+    loadVaults,
+  ]);
   const isConnecting = vaultConnectionPhase === "connecting" && !connected;
   const isUpdatingVault =
     vaultUpdateProgress.phase === "requesting" || vaultUpdateProgress.phase === "updating";
@@ -129,7 +306,13 @@ export const VaultPage: React.FC = () => {
   };
 
   const confirmPairCode = useCallback(
-    async (rawCode: string, optionalDeviceName?: string, isAuto = false) => {
+    async (
+      rawCode: string,
+      optionalDeviceName?: string,
+      isAuto = false,
+      replacePrimary = false,
+      expectedPrimaryVaultId?: string,
+    ) => {
       const trimmedCode = rawCode.trim();
       setPairError(null);
       if (!trimmedCode) {
@@ -142,15 +325,47 @@ export const VaultPage: React.FC = () => {
         const res = await api.confirmVaultPair({
           code: trimmedCode,
           device_name: optionalDeviceName?.trim() || undefined,
+          replace_primary: isAuto ? false : replacePrimary,
+          expected_primary_vault_id:
+            !isAuto && replacePrimary && expectedPrimaryVaultId
+              ? expectedPrimaryVaultId
+              : undefined,
         });
         clearPendingPairCode();
         setIncomingCode("");
-        if (typeof window !== "undefined" && window.location.hash.includes("code=")) {
-          window.location.hash = "#/vault";
-        }
+        clearUrlPairCode();
         setCode("");
         setDeviceName("");
-        await loadVaults(true);
+        // Immediately reflect the newly paired primary vault in UI state so the manual
+        // pairing wizard disappears right away without waiting on a follow-up GET.
+        if (res?.vault) {
+          clearOptimisticPrimary();
+          confirmedPrimaryRef.current = { vault: res.vault, confirmedAt: Date.now() };
+          hadActivePrimaryRef.current = true;
+          setHasPendingOptimisticPrimary(true);
+          // M33: Schedule independent expiration so optimistic pairing cannot outlive its
+          // 15-second budget even if all follow-up /vaults requests fail.
+          optimisticTimerRef.current = window.setTimeout(() => {
+            optimisticTimerRef.current = null;
+            if (!confirmedPrimaryRef.current) return;
+            confirmedPrimaryRef.current = null;
+            setHasPendingOptimisticPrimary(false);
+            const auth = lastAuthoritativeRef.current;
+            setVaults(auth.vaults);
+            setConnected(auth.connected);
+            hadActivePrimaryRef.current = auth.vaults.some((v) => v.is_primary && !v.revoked_at);
+          }, OPTIMISTIC_PRIMARY_TTL_MS);
+          setVaults((prev) => [
+            res.vault,
+            ...prev
+              .filter((v) => v.id !== res.vault.id)
+              .map((v) => (v.is_primary ? { ...v, is_primary: false } : v)),
+          ]);
+          setLoadError(null);
+          setHasAuthoritativeLoad(true);
+          setLoading(false);
+        }
+        await refreshVaultOverview({ refresh: false, force: true });
         // Hand off to AppContext's global background poller so connecting finishes
         // even if the user clicks out to Dashboard or another view.
         beginVaultConnectionWatch(res.vault.device_name);
@@ -161,39 +376,124 @@ export const VaultPage: React.FC = () => {
         if (isAuto) setAutoPairing(false);
       }
     },
-    [beginVaultConnectionWatch, loadVaults],
+    [beginVaultConnectionWatch, clearOptimisticPrimary, refreshVaultOverview],
   );
 
-  // Streamlined one-click pairing: when launched from Hearth Vault with a code in the URL,
-  // automatically confirm and establish the connection without requiring an extra click.
+  // H59/H93: Pick up pairing codes delivered via same-tab navigation (e.g. `#/vault` ->
+  // `#/vault/pair?code=XXXX-YYYY`) in Privacy Vault mode without requiring a page reload,
+  // while ignoring pairing URLs in Managed Cloud Vault mode.
   useEffect(() => {
-    if (!isAdmin || !incomingCode || autoPairedCodeRef.current === incomingCode) return;
-    autoPairedCodeRef.current = incomingCode;
-    void confirmPairCode(incomingCode, undefined, true);
-  }, [isAdmin, incomingCode, confirmPairCode]);
+    if (typeof window === "undefined") return;
+    if (isManagedCloudVault) {
+      clearPendingPairCode();
+      setIncomingCode("");
+      return;
+    }
+    const syncUrlPairCode = () => {
+      const nextCode = readUrlPairCode();
+      if (!nextCode) return;
+      savePendingPairCode(nextCode);
+      setIncomingCode((prev) => (prev === nextCode ? prev : nextCode));
+      setCode((prev) => (prev === nextCode ? prev : nextCode));
+    };
+    window.addEventListener("hashchange", syncUrlPairCode);
+    window.addEventListener("popstate", syncUrlPairCode);
+    return () => {
+      window.removeEventListener("hashchange", syncUrlPairCode);
+      window.removeEventListener("popstate", syncUrlPairCode);
+    };
+  }, [isManagedCloudVault]);
+
+  // H106/H113/H135: Once a valid incoming pairing code is observed while an active primary
+  // exists, persist its expiry-aware manual-confirm-only status across tabs and reloads so
+  // revoking the primary never auto-pairs it (while ignoring malformed URL values).
+  useEffect(() => {
+    if (incomingCode && activePrimary) {
+      const canonical = canonicalizePairCode(incomingCode);
+      if (isValidPairCode(canonical)) {
+        manualConfirmOnlyCodesRef.current.add(canonical);
+        markPairCodeManualOnly(canonical);
+      }
+    }
+  }, [incomingCode, activePrimary]);
+
+  // H93/H106/H113/H120/H135: Streamlined one-click automatic pairing ONLY for unpaired
+  // Privacy Vault households with a structurally valid pairing code after authoritative
+  // vault status has loaded. Replacing an existing primary vault (or any Managed Cloud Vault
+  // household, or a code previously seen alongside an active primary under any equivalent
+  // formatting) must never auto-confirm without explicit admin approval.
+  useEffect(() => {
+    const canonical = canonicalizePairCode(incomingCode);
+    if (
+      !isAdmin ||
+      !isValidPairCode(canonical) ||
+      isManagedCloudVault ||
+      !hasAuthoritativeLoad ||
+      loading ||
+      Boolean(activePrimary) ||
+      manualConfirmOnlyCodesRef.current.has(canonical) ||
+      isPairCodeManualOnly(canonical) ||
+      autoPairedCodeRef.current === canonical
+    ) {
+      return;
+    }
+    autoPairedCodeRef.current = canonical;
+    void confirmPairCode(canonical, undefined, true, false);
+  }, [
+    isAdmin,
+    incomingCode,
+    isManagedCloudVault,
+    hasAuthoritativeLoad,
+    loading,
+    activePrimary,
+    confirmPairCode,
+  ]);
 
   const handleDismissIncomingCode = () => {
     clearPendingPairCode();
     setIncomingCode("");
     setPairError(null);
-    if (typeof window !== "undefined" && window.location.hash.includes("code=")) {
-      window.location.hash = "#/vault";
-    }
+    clearUrlPairCode();
   };
 
   const handleConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
-    await confirmPairCode(code, deviceName, false);
+    await confirmPairCode(code, deviceName, false, Boolean(activePrimary), activePrimary?.id);
   };
 
   const handleRevoke = async (vaultId: string) => {
     setRevokingVaultId(vaultId);
     try {
       await api.revokeVault(vaultId);
+      // H106/H113: Revoking the current primary must NEVER authorize a pending replacement code;
+      // persist its manual-only guard, clear storage, and scrub both `?code=` and hash `code=`.
+      if (incomingCode) {
+        const canonical = canonicalizePairCode(incomingCode);
+        if (canonical) {
+          manualConfirmOnlyCodesRef.current.add(canonical);
+          markPairCodeManualOnly(canonical);
+        }
+      }
+      clearPendingPairCode();
+      setIncomingCode("");
+      setCode("");
+      setPairError(null);
+      clearUrlPairCode();
+      // M38: Immediately stop any active watchers, clear local active primary, and force a
+      // fresh overview fetch (never reusing a stale pre-revocation in-flight request).
+      stopVaultConnectionWatch();
+      clearOptimisticPrimary();
+      hadActivePrimaryRef.current = false;
+      setVaults((prev) =>
+        prev.map((v) =>
+          v.id === vaultId ? { ...v, is_primary: false, revoked_at: new Date().toISOString() } : v,
+        ),
+      );
+      setConnected(false);
       setConfirmRevokeId(null);
       clearDataCache();
       pushToast("Vault revoked and disconnected");
-      await loadVaults(false);
+      await loadVaults(false, false, true);
       triggerRefresh();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to revoke vault");
@@ -248,7 +548,11 @@ export const VaultPage: React.FC = () => {
           />
         </label>
         <button type="submit" className="btn btn-primary" disabled={pairing}>
-          {pairing ? "Confirming..." : "Confirm & Pair Vault"}
+          {pairing
+            ? "Confirming..."
+            : activePrimary
+              ? "Confirm & Replace Vault"
+              : "Confirm & Pair Vault"}
         </button>
       </form>
     </>
@@ -371,8 +675,8 @@ export const VaultPage: React.FC = () => {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Instant Pairing Card when launched directly from Hearth Vault */}
-      {isAdmin && hasIncomingCode && (
+      {/* Instant Pairing Card when launched directly from Hearth Vault (Privacy Vault mode only) */}
+      {isAdmin && hasIncomingCode && !isManagedCloudVault && (
         <div className="card onboarding-hero" data-testid="instant-pair-card">
           {autoPairing ? (
             <>
@@ -404,6 +708,37 @@ export const VaultPage: React.FC = () => {
                 Confirming pairing code <span className="mono">{code}</span> and establishing your
                 encrypted tunnel automatically.
               </p>
+            </>
+          ) : activePrimary ? (
+            <>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                <span className="badge" style={{ borderColor: "var(--amber)", color: "var(--amber)" }}>
+                  <Icon name="alert" size={11} /> Replace primary vault?
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={handleDismissIncomingCode}
+                >
+                  Cancel
+                </button>
+              </div>
+              <h2 className="card-title" style={{ fontSize: 18, marginTop: 4, marginBottom: 6 }}>
+                Replace {activePrimary.device_name} with a new Privacy Vault?
+              </h2>
+              <p
+                style={{
+                  margin: "0 0 14px",
+                  fontSize: 13,
+                  color: "var(--text-secondary)",
+                  lineHeight: 1.55,
+                }}
+              >
+                A primary Privacy Vault (<strong>{activePrimary.device_name}</strong>) is already
+                paired. Confirming code <span className="mono">{code}</span> will revoke and
+                disconnect the existing vault. Review the code and confirm explicitly below.
+              </p>
+              {pairForm}
             </>
           ) : (
             <>
@@ -450,9 +785,11 @@ export const VaultPage: React.FC = () => {
             marginBottom: 10,
           }}
         >
-          <h2 className="card-title">Primary Privacy Vault</h2>
+          <h2 className="card-title">
+            {isManagedCloudVault ? "Managed Cloud Vault" : "Primary Privacy Vault"}
+          </h2>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <span className={`badge ${connected ? "badge-local" : ""}`}>
+            <span className={`badge ${connected || isManagedCloudVault ? "badge-local" : ""}`}>
               <Icon name="shield" size={11} />
               {connected
                 ? "Online"
@@ -460,7 +797,13 @@ export const VaultPage: React.FC = () => {
                   ? "Connecting…"
                   : activePrimary
                     ? "Offline"
-                    : "Not Paired"}
+                    : isManagedCloudVault
+                      ? "Managed Cloud"
+                      : !hasAuthoritativeLoad
+                        ? loading
+                          ? "Checking…"
+                          : "Status Unavailable"
+                        : "Not Paired"}
             </span>
             {activePrimary && !isConnecting && (
               <button
@@ -792,6 +1135,37 @@ export const VaultPage: React.FC = () => {
               </span>
             </div>
           </div>
+        ) : !hasAuthoritativeLoad && loadError ? (
+          <div
+            className="vault-error-banner"
+            role="alert"
+            data-testid="vault-load-error"
+            style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}
+          >
+            <span>Could not verify Privacy Vault status: {loadError}</span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void loadVaults(false, false, true)}
+            >
+              Retry
+            </button>
+          </div>
+        ) : connected ? (
+          <div className="vault-connecting-box" role="status" data-testid="vault-syncing-state">
+            <div style={{ display: "flex", alignItems: "center", gap: 10, fontWeight: 600, fontSize: 13 }}>
+              <span className="vault-pulse-dot" aria-hidden="true" />
+              <span>Privacy Vault is online — syncing paired device details…</span>
+            </div>
+            <p style={{ margin: "6px 0 0", fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+              Your vault tunnel is already connected. Refreshing device metadata automatically.
+            </p>
+          </div>
+        ) : isManagedCloudVault ? (
+          <div style={{ fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+            Your household uses Managed Cloud Vault — your ledger runs directly in the cloud with no
+            local Privacy Vault device required.
+          </div>
         ) : (
           <div style={{ fontSize: 13, color: "var(--text-muted)", lineHeight: 1.6 }}>
             {isAdmin
@@ -802,7 +1176,10 @@ export const VaultPage: React.FC = () => {
       </div>
 
       {isAdmin &&
+        hasAuthoritativeLoad &&
+        !isManagedCloudVault &&
         !hasIncomingCode &&
+        !(!activePrimary && connected) &&
         (!activePrimary ? (
           <div className="card" style={{ padding: 20 }}>
             {provisioningWizard}
@@ -813,6 +1190,13 @@ export const VaultPage: React.FC = () => {
             <div style={{ marginTop: 16 }}>{provisioningWizard}</div>
           </details>
         ))}
+
+      {isAdmin && (activePrimary || cloudHousehold?.storage_mode === "cloud_vault") && (
+        <ResetVaultCard
+          disabled={!connected && cloudHousehold?.storage_mode !== "cloud_vault"}
+          disabledReason="Connect your Privacy Vault before resetting its data."
+        />
+      )}
     </div>
   );
 };
