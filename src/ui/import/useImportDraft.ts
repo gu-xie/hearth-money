@@ -22,6 +22,7 @@ function substantiveKey(cp: Checkpoint): string {
   const clearedFields = cp.progress.cleared_fields;
   const autoMappedCategories = cp.progress.auto_mapped_categories;
   const clearedCategories = cp.progress.cleared_categories;
+  const clearedAutoTxRows = cp.progress.cleared_auto_tx_rows;
   const categoryFallbacks = cp.input.category_fallbacks;
   return JSON.stringify([
     cp.input.mappings,
@@ -46,6 +47,7 @@ function substantiveKey(cp: Checkpoint): string {
       ? [{ auto_mapped_categories: autoMappedCategories }]
       : []),
     ...(clearedCategories && clearedCategories.length ? [{ cleared_categories: clearedCategories }] : []),
+    ...(clearedAutoTxRows && clearedAutoTxRows.length ? [{ cleared_auto_tx_rows: clearedAutoTxRows }] : []),
   ]);
 }
 

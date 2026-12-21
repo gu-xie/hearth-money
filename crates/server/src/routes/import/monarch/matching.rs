@@ -927,8 +927,10 @@ impl Plan {
                             && inc.amount_cents == t.amount_cents;
                         row.bulk_eligible = base_eligible && !protected(t, ledger);
                         // Reviewed, category-locked, or transfer-paired bank entries preserve
-                        // all existing ledger fields on match (`categories.rs:preserve`), so
-                        // 1-to-1 settled visible non-split pairs are safe for Decision API review.
+                        // existing category, review status, non-empty notes, existing tags, and
+                        // transfer links on match (`categories.rs:preserve`, though blank notes
+                        // and import/session tags may still attach). Statement-only privacy
+                        // exclusion is enforced separately via `merchant_from_statement`.
                         row.decision_eligible = base_eligible
                             && !t.is_hidden
                             && !ledger.split_totals.contains_key(&t.id);

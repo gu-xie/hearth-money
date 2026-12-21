@@ -210,7 +210,8 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
     let successes = 0;
     let consecutiveFailureBatches = 0;
     let status: DecisionRunResult["status"] = "completed";
-    const batchSize = Math.max(1, Math.min(24, provider.max_batch_size ?? 8));
+    const rawBatch = Number(provider.max_batch_size);
+    const batchSize = Number.isFinite(rawBatch) ? Math.max(1, Math.min(24, Math.floor(rawBatch))) : 8;
     setRunning({ total: questions.length, completed: 0 });
     try {
       for (let at = 0; at < questions.length; at += batchSize) {
@@ -284,7 +285,17 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
       answers: completed ? staged : new Map(),
     };
   };
-  return { provider, answer, run, running, error, conflict, isCurrent, stop: () => active.current?.controller.abort() };
+  return {
+    provider,
+    answer,
+    answerCount: answersState.revision === currentRevision ? answersState.map.size : 0,
+    run,
+    running,
+    error,
+    conflict,
+    isCurrent,
+    stop: () => active.current?.controller.abort(),
+  };
 }
 
 export type Advisor = ReturnType<typeof useDecisionAssist>;
@@ -322,6 +333,14 @@ export function DecisionAssist({ advisor, questions, accounts = false, categorie
   onRunCompleteRef.current = onRunComplete;
   const attemptedSignatureRef = useRef("");
   const userStoppedRef = useRef(false);
+  const assistMountedRef = useRef(true);
+
+  useEffect(() => {
+    assistMountedRef.current = true;
+    return () => {
+      assistMountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     attemptedSignatureRef.current = "";
@@ -338,7 +357,11 @@ export function DecisionAssist({ advisor, questions, accounts = false, categorie
     setConfirm(false);
     onRunStartRef.current?.();
     void currentAdvisor.run(currentAsk).then((result) => {
-      if (result.status === "completed" && currentAdvisor.isCurrent(startRevision)) {
+      if (
+        assistMountedRef.current &&
+        result.status === "completed" &&
+        currentAdvisor.isCurrent(startRevision)
+      ) {
         onRunCompleteRef.current?.(result.answers);
       }
     });
@@ -411,7 +434,7 @@ export function DecisionAssist({ advisor, questions, accounts = false, categorie
         ? "Uses account labels, institution, type, subtype, balance sign and activity clues to classify types, flip debt balance signs, and suggest closing dates on new manual accounts. You can undo auto-fill in one click."
         : categories
           ? "Maps imported category labels and flow direction against your existing Hearth categories, or suggests creating a new category when none fits. Local Hearth rules and reviewed merchant history still run first in Hearth mode."
-          : "Compares merchant names and days apart for eligible 1-to-1 pairs with equal signed amounts. High-confidence matches are applied automatically and can be undone in one click."}</p>
+          : "Compares merchant names and days apart for eligible 1-to-1 pairs with equal signed amounts. High-confidence same-transaction and separate decisions are applied automatically and can be undone in one click."}</p>
       {skippedStatementCount > 0 && <p>{countLabel(skippedStatementCount, "row")} using Original Statement text {skippedStatementCount === 1 ? "is" : "are"} excluded from this batch and kept for manual review.</p>}
       {samples.length > 0 && <p>Sample preview (digits redacted): {samples.join(" · ")}{ask.length > samples.length ? " · +" + (ask.length - samples.length) + " more" : ""}</p>}
       <p>Numeric identifiers are stripped. No amounts, dates, notes or files are sent to the provider. {provider.demo ? "The demo stays on this device." : "The provider may charge for requests."} {accounts ? "Existing accounts are never modified." : "Suggestions never change your ledger."}</p>

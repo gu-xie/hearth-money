@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { MonarchPreview, MonarchRow, ReviewAnswer, ReviewQueue, RowFilter } from "../../contracts/monarch";
+import type { MonarchPreview, MonarchRow, ReviewQueue, RowFilter } from "../../contracts/monarch";
 import { Icon } from "../shared/Icon";
 import { MoneyCell } from "../shared/MoneyCell";
 import { BulkDecisions } from "./BulkDecisions";
-import { confidence, DecisionAssist, pairQuestion, questionKey, useDecisionAssist, type Advisor } from "./DecisionAssist";
+import { confidence, DecisionAssist, pairQuestion, useDecisionAssist, type Advisor } from "./DecisionAssist";
 import { countLabel } from "./shared";
 import { bulkPairs, categoryReasons, changeRows, hasDecision, matchesFilter, mergeActions, reasons, rowLabel } from "./transactionReview";
 import type { RowChange, RowChoices } from "./transactionReview";
@@ -80,6 +80,10 @@ export function TransactionStep({ w, plan }: { w: Wizard; plan: MonarchPreview }
     const liveInput = w.getLatestState?.().input ?? w.input;
     const before = { resolutions: liveInput.resolutions, omitted_rows: liveInput.omitted_rows };
     const rowIndices = changes.map((c) => c.row.row_index);
+    const resetIndices = changes.filter((c) => c.action === "reset").map((c) => c.row.row_index);
+    if (resetIndices.length > 0) {
+      w.setClearedAutoTxRows?.((prev) => Array.from(new Set([...prev, ...resetIndices])));
+    }
     setUndo((stack) => [
       ...stack.slice(-19),
       { before, queue: { ...queue, row: active?.row_index ?? null }, count: changes.length, rowIndices, auto: opts?.auto },
@@ -97,40 +101,71 @@ export function TransactionStep({ w, plan }: { w: Wizard; plan: MonarchPreview }
     w.editRows(changeRows(before, changes));
   }, [active?.row_index, busy, index, queue, rows, selected, w]);
 
-  const applyDecisionMatches = useCallback(
-    (collected: Map<string, ReviewAnswer>) => {
-      if (!collected.size || busy || linking || w.example || !w.isWritable) return;
-      const min = advisor.provider?.minimum ?? 0.9;
-      const liveInput = w.getLatestState?.().input ?? w.input;
-      const autoChanges: RowChange[] = [];
-      let matched = 0;
-      let separated = 0;
-      for (const { row } of pairs) {
-        if (
-          clearedAutoSet.has(row.row_index) ||
-          Object.hasOwn(liveInput.resolutions, row.row_index) ||
-          liveInput.omitted_rows.includes(row.row_index)
-        ) {
-          continue;
-        }
-        const q = pairQuestion(row);
-        if (!q) continue;
-        const ans = collected.get(questionKey(q));
-        if (!ans || ans.confidence < min) continue;
-        if (ans.label === "same") {
-          autoChanges.push({ row, action: "match" });
-          matched += 1;
-        } else if (ans.label === "separate") {
-          autoChanges.push({ row, action: "separate" });
-          separated += 1;
-        }
+  // Reactively apply cached high-confidence Decision API answers whenever the review view
+  // is active and idle. Avoids stale unmounted-callback races on filter switches, recovers
+  // seamlessly after concurrent manual decisions finish checking, and picks up cached answers
+  // revealed when filters are cleared.
+  const applyRef = useRef(apply);
+  applyRef.current = apply;
+  const advisorRef = useRef(advisor);
+  advisorRef.current = advisor;
+  const pairsRef = useRef(pairs);
+  pairsRef.current = pairs;
+  const appliedAutoSigRef = useRef("");
+
+  useEffect(() => {
+    if (busy || advisor.running || !selected || linking || w.example || !w.isWritable) return;
+    const currentAdvisor = advisorRef.current;
+    const min = currentAdvisor.provider?.minimum ?? 0.9;
+    if (!currentAdvisor.provider || currentAdvisor.answerCount === 0) return;
+    const liveInput = w.getLatestState?.().input ?? w.input;
+    const autoChanges: RowChange[] = [];
+    let matched = 0;
+    let separated = 0;
+    for (const { row } of pairsRef.current) {
+      if (
+        clearedAutoSet.has(row.row_index) ||
+        Object.hasOwn(liveInput.resolutions, row.row_index) ||
+        liveInput.omitted_rows.includes(row.row_index)
+      ) {
+        continue;
       }
-      if (!autoChanges.length) return;
-      setAutoDecidedBanner({ total: autoChanges.length, matched, separated });
-      apply(autoChanges, { auto: true });
-    },
-    [advisor.provider?.minimum, apply, busy, clearedAutoSet, linking, pairs, w],
-  );
+      const q = pairQuestion(row);
+      if (!q) continue;
+      const ans = currentAdvisor.answer(q);
+      if (!ans || ans.confidence < min) continue;
+      if (ans.label === "same") {
+        autoChanges.push({ row, action: "match" });
+        matched += 1;
+      } else if (ans.label === "separate") {
+        autoChanges.push({ row, action: "separate" });
+        separated += 1;
+      }
+    }
+    if (!autoChanges.length) return;
+    const sig =
+      (plan.revision ?? "") +
+      "|" +
+      (currentAdvisor.provider.revision ?? "") +
+      ":" +
+      autoChanges.map((c) => `${c.row.row_index}=${c.action}`).join(",");
+    if (appliedAutoSigRef.current === sig) return;
+    appliedAutoSigRef.current = sig;
+    setAutoDecidedBanner({ total: autoChanges.length, matched, separated });
+    applyRef.current(autoChanges, { auto: true });
+  }, [
+    advisor.answerCount,
+    advisor.running,
+    busy,
+    clearedAutoSet,
+    linking,
+    pairs.length,
+    plan.revision,
+    queue.account,
+    queue.search,
+    selected,
+    w,
+  ]);
 
   const revert = () => {
     if (busy || !previous) return;
@@ -266,8 +301,7 @@ export function TransactionStep({ w, plan }: { w: Wizard; plan: MonarchPreview }
       </div>
       {selected && <div className="migration-inline">
         <DecisionAssist advisor={advisor} questions={questions} disabled={busy}
-          skippedStatementCount={skippedStatementCount} onRefresh={() => void w.refreshOptions()}
-          onRunComplete={applyDecisionMatches} />
+          skippedStatementCount={skippedStatementCount} onRefresh={() => void w.refreshOptions()} />
         {pairs.length > 1 && <button className="btn btn-sm" disabled={busy || !!advisor.running} onClick={() => setBulk(true)}>
           <Icon name="list" size={14} /> Review in bulk ({pairs.length}){suggested ? " · " + suggested + " suggested" : ""}
         </button>}

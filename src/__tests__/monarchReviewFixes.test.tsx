@@ -127,6 +127,7 @@ describe("Monarch audit fixes — High severity", () => {
     const advisor = {
       provider: undefined,
       answer: () => undefined,
+      answerCount: 0,
       run: async () => ({ status: "aborted" as const, revision: "", answers: new Map() }),
       running: undefined,
       error: "",

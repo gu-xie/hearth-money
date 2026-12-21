@@ -132,6 +132,8 @@ struct Progress {
     auto_mapped_categories: BTreeMap<String, AutoMappedCategoryEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cleared_categories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cleared_auto_tx_rows: Vec<usize>,
     #[serde(default)]
     revision: String,
     account: Option<String>,

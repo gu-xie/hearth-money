@@ -3986,30 +3986,38 @@ async fn closure_decision_evaluates_extended_inactivity_and_residual_balance() {
 #[tokio::test]
 async fn decision_eligible_allows_reviewed_locked_pairs_blocks_hidden_split_contended_and_enforces_batch_24() {
     let (state, app) = fixture();
-    // Seed a split parent and a hidden transaction on acct-checking alongside the locked `original` row.
+    // Seed a split parent, hidden row, pending row, and transfer-paired row on acct-checking
+    // alongside the locked `original` row.
     {
         let db = state.lock_db().unwrap();
         db.conn()
             .execute_batch(
-                "INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, raw_name, merchant_name, is_pending, is_reviewed, is_hidden, created_at, updated_at)
+                "INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, raw_name, merchant_name, category_id, is_pending, is_reviewed, is_hidden, created_at, updated_at)
                  VALUES
-                 ('tx-hidden', 'acct-checking', 'fp-hid', '2025-03-10', -500, 'HIDDEN SHOP', 'Hidden Shop', 0, 0, 1, '2025-03-10', '2025-03-10'),
-                 ('tx-split-parent', 'acct-checking', 'fp-sp', '2025-03-12', -2000, 'TARGET', 'Target', 0, 0, 0, '2025-03-12', '2025-03-12'),
-                 ('tx-split-child', 'acct-checking', 'fp-sc', '2025-03-12', -2000, 'TARGET', 'Target', 0, 0, 0, '2025-03-12', '2025-03-12');
-                 UPDATE transactions SET parent_transaction_id = 'tx-split-parent' WHERE id = 'tx-split-child';",
+                 ('tx-hidden', 'acct-checking', 'fp-hid', '2025-03-10', -500, 'HIDDEN SHOP', 'Hidden Shop', NULL, 0, 0, 1, '2025-03-10', '2025-03-10'),
+                 ('tx-split-parent', 'acct-checking', 'fp-sp', '2025-03-12', -2000, 'TARGET', 'Target', NULL, 0, 0, 0, '2025-03-12', '2025-03-12'),
+                 ('tx-split-child', 'acct-checking', 'fp-sc', '2025-03-12', -2000, 'TARGET', 'Target', NULL, 0, 0, 0, '2025-03-12', '2025-03-12'),
+                 ('tx-pending', 'acct-checking', 'fp-pend', '2025-03-14', -850, 'PENDING CAFE', 'Pending Cafe', NULL, 1, 0, 0, '2025-03-14', '2025-03-14'),
+                 ('tx-xfer-out', 'acct-checking', 'fp-xo', '2025-03-18', -15000, 'TRANSFER TO CARD', 'Transfer to Card', 'cat-coffee', 0, 0, 0, '2025-03-18', '2025-03-18'),
+                 ('tx-xfer-in', 'acct-sapphire', 'fp-xi', '2025-03-18', 15000, 'TRANSFER FROM CHECKING', 'Transfer from Checking', 'cat-coffee', 0, 0, 0, '2025-03-18', '2025-03-18');
+                 UPDATE transactions SET parent_transaction_id = 'tx-split-parent' WHERE id = 'tx-split-child';
+                 UPDATE transactions SET transfer_pair_id = 'tx-xfer-in' WHERE id = 'tx-xfer-out';
+                 UPDATE transactions SET transfer_pair_id = 'tx-xfer-out' WHERE id = 'tx-xfer-in';",
             )
             .unwrap();
     }
 
     // 1. Reviewed/locked 1-to-1 settled visible non-split row -> decision_eligible=true, bulk_eligible=false.
-    //    Split parent -> decision_eligible=false, bulk_eligible=false.
-    //    Hidden row -> decision_eligible=false, bulk_eligible=false.
+    //    Transfer-paired 1-to-1 settled visible non-split row -> decision_eligible=true, bulk_eligible=false.
+    //    Split parent, hidden row, pending row -> decision_eligible=false, bulk_eligible=false.
     let input = json!({
         "files": [csv(
-            "Date,Merchant,Account,Amount\n\
-             2025-03-02,Beans,Spending,-2.25\n\
-             2025-03-11,Hidden Shop,Spending,-5.00\n\
-             2025-03-13,Target,Spending,-20.00"
+            "Date,Merchant,Category,Account,Amount\n\
+             2025-03-02,Beans,Dining,Spending,-2.25\n\
+             2025-03-11,Hidden Shop,Shopping,Spending,-5.00\n\
+             2025-03-13,Target,Shopping,Spending,-20.00\n\
+             2025-03-15,Pending Cafe,Dining,Spending,-8.50\n\
+             2025-03-19,Transfer to Card,Shopping,Spending,-150.00"
         )],
         "mappings": { "Spending": { "target": "acct-checking" } }
     });
@@ -4019,6 +4027,48 @@ async fn decision_eligible_allows_reviewed_locked_pairs_blocks_hidden_split_cont
     assert_ne!(rows[0]["bulk_eligible"], true, "locked row keeps bulk_eligible false: {}", rows[0]);
     assert_ne!(rows[1]["decision_eligible"], true, "hidden row must not be decision_eligible: {}", rows[1]);
     assert_ne!(rows[2]["decision_eligible"], true, "split parent must not be decision_eligible: {}", rows[2]);
+    assert_ne!(rows[3]["decision_eligible"], true, "pending row must not be decision_eligible: {}", rows[3]);
+    assert_eq!(rows[4]["decision_eligible"], true, "transfer-paired 1-to-1 row: {}", rows[4]);
+    assert_ne!(rows[4]["bulk_eligible"], true, "transfer-paired row keeps bulk_eligible false: {}", rows[4]);
+
+    // 1b. Committing a match onto the transfer-paired row preserves transfer_pair_id & category_id
+    //     even when recategorize_matches is enabled and the row is neither reviewed nor locked.
+    let mut xfer_input = json!({
+        "files": [csv(
+            "Date,Merchant,Category,Account,Amount\n\
+             2025-03-19,Transfer to Card,Shopping,Spending,-150.00"
+        )],
+        "mappings": { "Spending": { "target": "acct-checking" } },
+        "category_mappings": { "Shopping": "cat-groceries" },
+        "recategorize_matches": true
+    });
+    let xfer_plan = preview(&app, &xfer_input).await;
+    let xfer_matched = &xfer_plan["rows"][0]["matched"];
+    assert_eq!(xfer_matched["id"], "tx-xfer-out");
+    xfer_input["resolutions"] = json!({
+        "0": {
+            "action": "match",
+            "match_id": xfer_matched["id"],
+            "match_revision": xfer_matched["revision"]
+        }
+    });
+    let xfer_ready = preview(&app, &xfer_input).await;
+    assert_eq!(xfer_ready["summary"]["needs_review"], 0, "{xfer_ready}");
+    commit(&app, &xfer_input, &xfer_ready, StatusCode::OK).await;
+    {
+        let db = state.lock_db().unwrap();
+        let (pair_id, cat_id, reviewed): (Option<String>, Option<String>, i64) = db
+            .conn()
+            .query_row(
+                "SELECT transfer_pair_id, category_id, is_reviewed FROM transactions WHERE id = 'tx-xfer-out'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(pair_id.as_deref(), Some("tx-xfer-in"));
+        assert_eq!(cat_id.as_deref(), Some("cat-coffee"));
+        assert_eq!(reviewed, 0);
+    }
 
     // 2. Contended pair (2 incoming rows matching same bank entry) -> decision_eligible=false.
     let contended = preview(
@@ -4040,6 +4090,50 @@ async fn decision_eligible_allows_reviewed_locked_pairs_blocks_hidden_split_cont
             .iter()
             .all(|r| r["decision_eligible"] != true),
         "contended rows must never be decision_eligible: {contended}"
+    );
+
+    // 2b. Manual-account attach (`input.attach`) rows must never be decision_eligible.
+    let seed_manual = json!({
+        "files": [csv("Date,Merchant,Account,Amount\n2025-03-02,Beans,Manual Checking,-2.25")],
+        "mappings": { "Manual Checking": { "target": "new" } }
+    });
+    let p_seed = preview(&app, &seed_manual).await;
+    commit(&app, &seed_manual, &p_seed, StatusCode::OK).await;
+    let opts_attach = call(&app, "import/monarch", None, StatusCode::OK).await;
+    let attach_plan = preview(
+        &app,
+        &json!({ "attach": { "manual_id": opts_attach["manual_ids"][0], "bank_id": "acct-checking" } }),
+    )
+    .await;
+    assert_ne!(
+        attach_plan["rows"][0]["decision_eligible"],
+        true,
+        "attach merge row must not be decision_eligible: {}",
+        attach_plan["rows"][0]
+    );
+
+    // 2c. Draft checkpoint preserves cleared_auto_tx_rows across save & reload.
+    let draft_saved = call(
+        &app,
+        HISTORY,
+        Some(json!({
+            "input": input,
+            "progress": {
+                "step": "transactions",
+                "reviewed": {},
+                "remaining": 1,
+                "cleared_auto_tx_rows": [0, 4]
+            }
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    let draft_path = format!("{HISTORY}/{}", draft_saved["id"].as_str().unwrap());
+    let draft_resumed = call(&app, &draft_path, None, StatusCode::OK).await;
+    assert_eq!(
+        draft_resumed["progress"]["cleared_auto_tx_rows"],
+        json!([0, 4]),
+        "cleared_auto_tx_rows must round-trip in draft checkpoints: {draft_resumed}"
     );
 
     // 3. Decision endpoint advertises max_batch_size=24, accepts 24 questions, rejects 25.

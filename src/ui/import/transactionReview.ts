@@ -93,13 +93,13 @@ export function bulkPairs(rows: MonarchRow[], advisor: Advisor): BulkPair[] {
     if (!bank || row.status !== "review" || row.reason !== "possible" || row.amount_cents !== bank.amount_cents) return [];
     if (row.bulk_eligible !== true && row.decision_eligible !== true) return [];
     const preservesExisting = row.bulk_eligible !== true && row.decision_eligible === true;
-    const suffix = preservesExisting ? " · preserves existing Hearth entry" : "";
+    const suffix = preservesExisting ? " · keeps existing category & review" : "";
     const same = row.merchant_name.trim().toLowerCase() === bank.merchant.trim().toLowerCase() && row.posted_date !== bank.date;
     const answer = advisor.answer(pairQuestion(row));
     if (answer && answer.confidence >= (advisor.provider?.minimum ?? 1) && ["same", "separate"].includes(answer.label)) {
       return [{ row, suggested: answer.label === "same" ? "match" : "separate", source: "Decision API · " + Math.round(answer.confidence * 100) + "%" + suffix }];
     }
     if (same && (!answer || answer.label === "same")) return [{ row, suggested: "match", source: "Same merchant and amount" + suffix }];
-    return [{ row, ...(preservesExisting ? { source: "Preserves existing Hearth entry on match" } : {}) }];
+    return [{ row, ...(preservesExisting ? { source: "Keeps existing category & review on match" } : {}) }];
   });
 }

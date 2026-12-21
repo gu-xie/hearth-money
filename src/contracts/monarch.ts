@@ -227,6 +227,7 @@ export interface ImportProgress {
   cleared_fields?: Record<string, ClearedField[]>;
   auto_mapped_categories?: Record<string, AutoMappedCategoryEntry>;
   cleared_categories?: string[];
+  cleared_auto_tx_rows?: number[];
 }
 export interface DraftStamp { id: string; version: number; source_token?: string }
 export interface ImportHistoryItem extends DraftStamp {
