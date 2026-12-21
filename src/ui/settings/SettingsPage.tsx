@@ -13,6 +13,7 @@ import { Icon, type IconName } from "../shared/Icon";
 import { PrivacyBadge } from "../shared/PrivacyBadge";
 import { VaultPage } from "../vault/VaultPairPage";
 import { AiInferenceConfigSection } from "./AiInferenceConfigSection";
+import { CategoriesManagerSection } from "./CategoriesManagerSection";
 import { ResetVaultCard } from "./ResetVaultCard";
 
 function formatBytes(bytes: number): string {
@@ -62,7 +63,7 @@ export const SettingsPage: React.FC = () => {
   const usesGoogleIdentity = !demoMode && (authMode === "google_oauth" || edition === "saas");
   const isWritable = entitlement?.is_writable ?? true;
 
-  type SettingsTab = "vault" | "ai" | "household" | "privacy" | "data";
+  type SettingsTab = "vault" | "ai" | "categories" | "household" | "privacy" | "data";
   const [activeTab, setActiveTab] = useState<SettingsTab>(() =>
     route === "vault" && edition === "saas" ? "vault" : "ai",
   );
@@ -394,6 +395,7 @@ export const SettingsPage: React.FC = () => {
   const settingsTabs: Array<{ id: SettingsTab; label: string; icon: IconName }> = [
     ...(showVaultSection ? [{ id: "vault" as const, label: "Vault", icon: "shield" as IconName }] : []),
     { id: "ai", label: "AI & Automation", icon: "sparkles" },
+    { id: "categories", label: "Categories", icon: "tag" },
     { id: "household", label: "Household", icon: "users" },
     { id: "privacy", label: "Privacy & Audit", icon: "lock" },
     { id: "data", label: "Data & Export", icon: "database" },
@@ -449,6 +451,8 @@ export const SettingsPage: React.FC = () => {
       {effectiveTab === "vault" && showVaultSection && (
         <VaultPage onOpenAiTab={() => setActiveTab("ai")} />
       )}
+
+      {effectiveTab === "categories" && <CategoriesManagerSection />}
 
       {/* Local-Only Mode & Privacy Hard Rules (True Pill Switch) */}
       {effectiveTab === "privacy" && (

@@ -2614,7 +2614,12 @@ async fn run_connection_sync(
                                      provider_name = ?1,
                                      mask = ?2,
                                      institution_name = ?3,
-                                     account_type = CASE WHEN is_manual = 0 THEN ?4 ELSE account_type END,
+                                     account_type = CASE
+                                         WHEN is_manual = 0
+                                              AND NOT EXISTS (SELECT 1 FROM account_type_locks WHERE account_id = accounts.id)
+                                         THEN ?4
+                                         ELSE account_type
+                                     END,
                                      current_balance_cents = ?5, available_balance_cents = ?6, updated_at = ?7
                                  WHERE id = ?8",
                                 rusqlite::params![
@@ -3282,11 +3287,13 @@ struct DuplicateAccountSuggestion {
     primary_connection_id: String,
     primary_institution_name: String,
     primary_balance_cents: i64,
+    primary_transaction_count: usize,
     duplicate_account_id: String,
     duplicate_account_name: String,
     duplicate_connection_id: String,
     duplicate_institution_name: String,
     duplicate_balance_cents: i64,
+    duplicate_transaction_count: usize,
     institution_name: String,
     account_type: String,
     mask: Option<String>,
@@ -3294,8 +3301,10 @@ struct DuplicateAccountSuggestion {
     overlapping_transactions: usize,
     merge_revision: String,
     blockers: Vec<String>,
+    keep_primary_blockers: Vec<String>,
     swap_merge_revision: String,
     swap_blockers: Vec<String>,
+    swap_keep_primary_blockers: Vec<String>,
 }
 
 fn count_account_tx_overlap(
@@ -3391,6 +3400,9 @@ struct MergeTxPair {
 
 struct DuplicateMergePlan {
     blockers: Vec<String>,
+    keep_primary_blockers: Vec<String>,
+    primary_tx_count: usize,
+    dup_tx_count: usize,
     move_root_ids: Vec<String>,
     merge_pairs: Vec<MergeTxPair>,
 }
@@ -3590,8 +3602,11 @@ fn plan_duplicate_merge(
     dup_external_id: Option<&str>,
 ) -> ApiResult<DuplicateMergePlan> {
     let mut blockers: Vec<String> = Vec::new();
+    let mut keep_primary_blockers: Vec<String> = Vec::new();
     let prim_txs = load_merge_tx_rows(conn, primary_id)?;
     let dup_txs = load_merge_tx_rows(conn, dup_id)?;
+    let primary_tx_count = prim_txs.len();
+    let dup_tx_count = dup_txs.len();
 
     let mut split_parents: HashSet<String> = HashSet::new();
     for t in prim_txs.iter().chain(dup_txs.iter()) {
@@ -3842,10 +3857,10 @@ fn plan_duplicate_merge(
         |r| r.get(0),
     )?;
     if has_asset_link_collision {
-        blockers.push(
-            "Both loan accounts are linked to tracked assets; unlink one asset before merging."
-                .to_string(),
-        );
+        let msg = "Both loan accounts are linked to tracked assets; unlink one asset before merging."
+            .to_string();
+        blockers.push(msg.clone());
+        keep_primary_blockers.push(msg);
     }
 
     let has_balance_conflict: bool = conn.query_row(
@@ -3892,9 +3907,41 @@ fn plan_duplicate_merge(
         [dup_id],
         |r| r.get(0),
     )?;
+    let has_dup_monarch_data_journal: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM monarch_import_changes
+            WHERE entity IN ('monarch_manual_accounts', 'monarch_transaction_links') AND key1 = ?1
+        ) OR EXISTS(
+            SELECT 1 FROM monarch_import_changes c
+            JOIN transactions t ON t.id = c.key1
+            WHERE c.entity IN ('transactions', 'transaction_tags', 'monarch_pending_history', 'monarch_statement_merchants')
+              AND t.account_id = ?1
+        ) OR EXISTS(
+            SELECT 1 FROM monarch_import_changes c
+            JOIN account_balances b ON b.id = c.key1
+            WHERE c.entity = 'account_balances'
+              AND b.account_id = ?1
+        ) OR EXISTS(
+            SELECT 1 FROM monarch_import_changes c
+            JOIN monarch_account_links l ON l.user_id = c.key1 AND l.source_name = c.key2
+            WHERE c.entity = 'monarch_account_links'
+              AND l.account_id = ?1
+        ) OR EXISTS(
+            SELECT 1 FROM monarch_import_changes
+            WHERE entity = 'monarch_account_links'
+              AND before_json IS NOT NULL
+              AND json_extract(before_json, '$.account_id') = ?1
+        )",
+        [dup_id],
+        |r| r.get(0),
+    )?;
+    let monarch_blocker_msg = "Monarch import provenance conflicts with merging this account; resolve or forget the conflicting import first.";
     if has_monarch_acct_collision || has_monarch_tx_collision || has_monarch_journal {
-        blockers.push(
-            "Monarch import provenance conflicts with merging this account; resolve or forget the conflicting import first."
+        blockers.push(monarch_blocker_msg.to_string());
+        keep_primary_blockers.push(monarch_blocker_msg.to_string());
+    } else if has_dup_monarch_data_journal {
+        keep_primary_blockers.push(
+            "This duplicate account contains Monarch-imported history; swap the winner to keep it, or forget the Monarch import first."
                 .to_string(),
         );
     }
@@ -3926,14 +3973,17 @@ fn plan_duplicate_merge(
         |r| r.get(0),
     )?;
     if has_link_collision || has_dup_conn_link_collision {
-        blockers.push(
-            "Another bank connection already links to both accounts; separate the conflicting link first."
-                .to_string(),
-        );
+        let msg = "Another bank connection already links to both accounts; separate the conflicting link first."
+            .to_string();
+        blockers.push(msg.clone());
+        keep_primary_blockers.push(msg);
     }
 
     Ok(DuplicateMergePlan {
         blockers,
+        keep_primary_blockers,
+        primary_tx_count,
+        dup_tx_count,
         move_root_ids,
         merge_pairs,
     })
@@ -4101,11 +4151,13 @@ async fn list_duplicate_accounts(
                 primary_connection_id: prim_conn.clone(),
                 primary_institution_name: primary.institution_name.clone(),
                 primary_balance_cents: primary.current_balance_cents,
+                primary_transaction_count: plan.primary_tx_count,
                 duplicate_account_id: dup.id.clone(),
                 duplicate_account_name: dup.name.clone(),
                 duplicate_connection_id: dup.connection_id.clone().unwrap_or_default(),
                 duplicate_institution_name: dup.institution_name.clone(),
                 duplicate_balance_cents: dup.current_balance_cents,
+                duplicate_transaction_count: plan.dup_tx_count,
                 institution_name: primary.institution_name.clone(),
                 account_type: primary.account_type.clone(),
                 mask,
@@ -4113,8 +4165,10 @@ async fn list_duplicate_accounts(
                 overlapping_transactions: tx_overlap,
                 merge_revision,
                 blockers: plan.blockers,
+                keep_primary_blockers: plan.keep_primary_blockers,
                 swap_merge_revision,
                 swap_blockers: swap_plan.blockers,
+                swap_keep_primary_blockers: swap_plan.keep_primary_blockers,
             });
         }
     }
@@ -4122,11 +4176,21 @@ async fn list_duplicate_accounts(
     Ok(Json(suggestions))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+enum MergeDuplicateStrategy {
+    #[default]
+    Merge,
+    KeepPrimary,
+}
+
 #[derive(Debug, Deserialize)]
 struct MergeDuplicateAccountRequest {
     primary_account_id: String,
     duplicate_account_id: String,
     merge_revision: Option<String>,
+    #[serde(default)]
+    strategy: MergeDuplicateStrategy,
 }
 
 #[derive(Debug, Serialize)]
@@ -4136,6 +4200,7 @@ struct MergeDuplicateAccountResponse {
     removed_account_id: String,
     moved_transactions: usize,
     deduplicated_transactions: usize,
+    discarded_transactions: usize,
     moved_balances: usize,
     linked_connection_id: Option<String>,
 }
@@ -4164,7 +4229,14 @@ async fn merge_duplicate_account(
     };
 
     let now = Utc::now().to_rfc3339();
-    let (moved_transactions, deduplicated_transactions, moved_balances, linked_connection_id) = {
+    let strategy = req.strategy;
+    let (
+        moved_transactions,
+        deduplicated_transactions,
+        discarded_transactions,
+        moved_balances,
+        linked_connection_id,
+    ) = {
         let mut db = state.lock_db()?;
         let tx = db.conn_mut().transaction()?;
 
@@ -4260,8 +4332,12 @@ async fn merge_duplicate_account(
             ));
         }
 
-        // Run conflict-aware merge planning: block rather than silently discard splits, edits,
-        // conflicting balance snapshots, Monarch provenance collisions, or link collisions.
+        // Run conflict-aware merge planning:
+        // - `Merge` (default): lossless merge; blocks on transaction/balance conflicts as well as
+        //   structural collisions.
+        // - `KeepPrimary`: keeps the winner's transactions and balance history untouched while
+        //   cleanly discarding the duplicate copy; still blocks on structural collisions (asset
+        //   links, Monarch rollback provenance, or multi-connection link collisions).
         let plan = plan_duplicate_merge(
             &tx,
             &primary_id,
@@ -4270,113 +4346,158 @@ async fn merge_duplicate_account(
             dup_conn,
             dup.external_id.as_deref(),
         )?;
-        if !plan.blockers.is_empty() {
-            return Err(ApiError::conflict(plan.blockers.join(" ")));
+        match strategy {
+            MergeDuplicateStrategy::Merge => {
+                if !plan.blockers.is_empty() {
+                    return Err(ApiError::conflict(plan.blockers.join(" ")));
+                }
+            }
+            MergeDuplicateStrategy::KeepPrimary => {
+                if !plan.keep_primary_blockers.is_empty() {
+                    return Err(ApiError::conflict(plan.keep_primary_blockers.join(" ")));
+                }
+            }
         }
 
-        // 1. Move unmatched transactions AND all arbitrarily nested split descendants recursively.
         let mut moved_txs = 0usize;
-        for root_id in &plan.move_root_ids {
-            let n = tx.execute(
-                "WITH RECURSIVE tree(id) AS (
-                     SELECT ?3
-                     UNION ALL
-                     SELECT t.id FROM transactions t JOIN tree ON t.parent_transaction_id = tree.id
-                 )
-                 UPDATE transactions SET account_id = ?1, external_id = NULL, updated_at = ?2
-                 WHERE id IN (SELECT id FROM tree)",
-                rusqlite::params![&primary_id, &now, root_id],
-            )?;
-            moved_txs += n;
-        }
-
-        // 2. Merge compatible overlapping transactions into primary, preserving all edits & provenance.
         let mut deduped_txs = 0usize;
+        let mut discarded_txs = 0usize;
         let mut removed_tx_ids: Vec<String> = Vec::new();
         let mut merged_surviving_tx_ids: HashSet<String> = HashSet::new();
-        for pair in &plan.merge_pairs {
-            tx.execute(
-                "INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id)
-                 SELECT ?1, tag_id FROM transaction_tags WHERE transaction_id = ?2",
-                rusqlite::params![&pair.prim_tx_id, &pair.dup_tx_id],
-            )?;
-            if let Some(ref note) = pair.copy_notes {
+
+        match strategy {
+            MergeDuplicateStrategy::Merge => {
+                // 1. Move unmatched transactions AND all arbitrarily nested split descendants recursively.
+                for root_id in &plan.move_root_ids {
+                    let n = tx.execute(
+                        "WITH RECURSIVE tree(id) AS (
+                             SELECT ?3
+                             UNION ALL
+                             SELECT t.id FROM transactions t JOIN tree ON t.parent_transaction_id = tree.id
+                         )
+                         UPDATE transactions SET account_id = ?1, external_id = NULL, updated_at = ?2
+                         WHERE id IN (SELECT id FROM tree)",
+                        rusqlite::params![&primary_id, &now, root_id],
+                    )?;
+                    moved_txs += n;
+                }
+
+                // 2. Merge compatible overlapping transactions into primary, preserving all edits & provenance.
+                for pair in &plan.merge_pairs {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id)
+                         SELECT ?1, tag_id FROM transaction_tags WHERE transaction_id = ?2",
+                        rusqlite::params![&pair.prim_tx_id, &pair.dup_tx_id],
+                    )?;
+                    if let Some(ref note) = pair.copy_notes {
+                        tx.execute(
+                            "UPDATE transactions SET notes = ?1, updated_at = ?2 WHERE id = ?3",
+                            rusqlite::params![note, &now, &pair.prim_tx_id],
+                        )?;
+                    }
+                    if let Some(ref cat) = pair.copy_category {
+                        tx.execute(
+                            "UPDATE transactions SET category_id = ?1, updated_at = ?2 WHERE id = ?3",
+                            rusqlite::params![cat, &now, &pair.prim_tx_id],
+                        )?;
+                    }
+                    if pair.copy_lock {
+                        tx.execute(
+                            "UPDATE transactions SET user_locked_category = 1, updated_at = ?1 WHERE id = ?2",
+                            rusqlite::params![&now, &pair.prim_tx_id],
+                        )?;
+                    }
+                    if pair.copy_reviewed {
+                        tx.execute(
+                            "UPDATE transactions SET is_reviewed = 1, updated_at = ?1 WHERE id = ?2",
+                            rusqlite::params![&now, &pair.prim_tx_id],
+                        )?;
+                    }
+                    if let Some(ref partner_id) = pair.copy_transfer_pair {
+                        tx.execute(
+                            "UPDATE transactions SET transfer_pair_id = ?1, is_transfer = 1, updated_at = ?2 WHERE id = ?3",
+                            rusqlite::params![partner_id, &now, &pair.prim_tx_id],
+                        )?;
+                        tx.execute(
+                            "UPDATE transactions SET transfer_pair_id = ?1, updated_at = ?2 WHERE id = ?3",
+                            rusqlite::params![&pair.prim_tx_id, &now, partner_id],
+                        )?;
+                    } else if pair.copy_is_transfer {
+                        tx.execute(
+                            "UPDATE transactions SET is_transfer = 1, updated_at = ?1 WHERE id = ?2",
+                            rusqlite::params![&now, &pair.prim_tx_id],
+                        )?;
+                    }
+                    // H68/H71: Every surviving transaction that absorbed a duplicate during merge must
+                    // invalidate pre-merge Undo snapshots (including identical shared tags or manual
+                    // `create` ops) so Undo can never erase shared annotations or delete the survivor.
+                    merged_surviving_tx_ids.insert(pair.prim_tx_id.clone());
+                    // Migrate Monarch provenance rows attached to the deduplicated transaction onto the surviving row.
+                    tx.execute(
+                        "UPDATE monarch_transaction_links
+                         SET account_id = ?1, transaction_id = ?2
+                         WHERE account_id = ?3 AND transaction_id = ?4",
+                        rusqlite::params![&primary_id, &pair.prim_tx_id, &dup_id, &pair.dup_tx_id],
+                    )?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO monarch_pending_history (transaction_id, posted_date, amount_cents)
+                         SELECT ?1, posted_date, amount_cents
+                         FROM monarch_pending_history WHERE transaction_id = ?2",
+                        rusqlite::params![&pair.prim_tx_id, &pair.dup_tx_id],
+                    )?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO monarch_statement_merchants (transaction_id)
+                         SELECT ?1
+                         FROM monarch_statement_merchants WHERE transaction_id = ?2",
+                        rusqlite::params![&pair.prim_tx_id, &pair.dup_tx_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE transactions SET transfer_pair_id = NULL WHERE transfer_pair_id = ?1",
+                        [&pair.dup_tx_id],
+                    )?;
+                    tx.execute("DELETE FROM transactions WHERE id = ?1", [&pair.dup_tx_id])?;
+                    removed_tx_ids.push(pair.dup_tx_id.clone());
+                    deduped_txs += 1;
+                }
+
+                // 3. Migrate remaining Monarch provenance (moved transactions + account aliases).
                 tx.execute(
-                    "UPDATE transactions SET notes = ?1, updated_at = ?2 WHERE id = ?3",
-                    rusqlite::params![note, &now, &pair.prim_tx_id],
+                    "UPDATE monarch_transaction_links SET account_id = ?1 WHERE account_id = ?2",
+                    rusqlite::params![&primary_id, &dup_id],
                 )?;
             }
-            if let Some(ref cat) = pair.copy_category {
+            MergeDuplicateStrategy::KeepPrimary => {
+                // Keep winner untouched; collect and cleanly discard all transactions on the duplicate copy.
+                let dup_tx_ids: Vec<String> = {
+                    let mut stmt =
+                        tx.prepare("SELECT id FROM transactions WHERE account_id = ?1")?;
+                    let rows = stmt
+                        .query_map([&dup_id], |r| r.get(0))?
+                        .collect::<Result<Vec<String>, _>>()?;
+                    rows
+                };
+                discarded_txs = dup_tx_ids.len();
+                removed_tx_ids = dup_tx_ids;
+
+                // Clear cross-account and self-referencing transfer/split links before deleting.
                 tx.execute(
-                    "UPDATE transactions SET category_id = ?1, updated_at = ?2 WHERE id = ?3",
-                    rusqlite::params![cat, &now, &pair.prim_tx_id],
+                    "UPDATE transactions
+                     SET transfer_pair_id = NULL
+                     WHERE transfer_pair_id IN (SELECT id FROM transactions WHERE account_id = ?1)",
+                    [&dup_id],
                 )?;
+                tx.execute(
+                    "UPDATE transactions
+                     SET transfer_pair_id = NULL, parent_transaction_id = NULL
+                     WHERE account_id = ?1",
+                    [&dup_id],
+                )?;
+                tx.execute("DELETE FROM transactions WHERE account_id = ?1", [&dup_id])?;
             }
-            if pair.copy_lock {
-                tx.execute(
-                    "UPDATE transactions SET user_locked_category = 1, updated_at = ?1 WHERE id = ?2",
-                    rusqlite::params![&now, &pair.prim_tx_id],
-                )?;
-            }
-            if pair.copy_reviewed {
-                tx.execute(
-                    "UPDATE transactions SET is_reviewed = 1, updated_at = ?1 WHERE id = ?2",
-                    rusqlite::params![&now, &pair.prim_tx_id],
-                )?;
-            }
-            if let Some(ref partner_id) = pair.copy_transfer_pair {
-                tx.execute(
-                    "UPDATE transactions SET transfer_pair_id = ?1, is_transfer = 1, updated_at = ?2 WHERE id = ?3",
-                    rusqlite::params![partner_id, &now, &pair.prim_tx_id],
-                )?;
-                tx.execute(
-                    "UPDATE transactions SET transfer_pair_id = ?1, updated_at = ?2 WHERE id = ?3",
-                    rusqlite::params![&pair.prim_tx_id, &now, partner_id],
-                )?;
-            } else if pair.copy_is_transfer {
-                tx.execute(
-                    "UPDATE transactions SET is_transfer = 1, updated_at = ?1 WHERE id = ?2",
-                    rusqlite::params![&now, &pair.prim_tx_id],
-                )?;
-            }
-            // H68/H71: Every surviving transaction that absorbed a duplicate during merge must
-            // invalidate pre-merge Undo snapshots (including identical shared tags or manual
-            // `create` ops) so Undo can never erase shared annotations or delete the survivor.
-            merged_surviving_tx_ids.insert(pair.prim_tx_id.clone());
-            // Migrate Monarch provenance rows attached to the deduplicated transaction onto the surviving row.
-            tx.execute(
-                "UPDATE monarch_transaction_links
-                 SET account_id = ?1, transaction_id = ?2
-                 WHERE account_id = ?3 AND transaction_id = ?4",
-                rusqlite::params![&primary_id, &pair.prim_tx_id, &dup_id, &pair.dup_tx_id],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO monarch_pending_history (transaction_id, posted_date, amount_cents)
-                 SELECT ?1, posted_date, amount_cents
-                 FROM monarch_pending_history WHERE transaction_id = ?2",
-                rusqlite::params![&pair.prim_tx_id, &pair.dup_tx_id],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO monarch_statement_merchants (transaction_id)
-                 SELECT ?1
-                 FROM monarch_statement_merchants WHERE transaction_id = ?2",
-                rusqlite::params![&pair.prim_tx_id, &pair.dup_tx_id],
-            )?;
-            tx.execute(
-                "UPDATE transactions SET transfer_pair_id = NULL WHERE transfer_pair_id = ?1",
-                [&pair.dup_tx_id],
-            )?;
-            tx.execute("DELETE FROM transactions WHERE id = ?1", [&pair.dup_tx_id])?;
-            removed_tx_ids.push(pair.dup_tx_id.clone());
-            deduped_txs += 1;
         }
 
-        // 3. Migrate remaining Monarch provenance (moved transactions + account aliases) and
-        //    account-scoped rules using the typed `RuleConditions.account_ids` representation.
-        tx.execute(
-            "UPDATE monarch_transaction_links SET account_id = ?1 WHERE account_id = ?2",
-            rusqlite::params![&primary_id, &dup_id],
-        )?;
+        // Migrate non-colliding Monarch account aliases and account-scoped rules using the typed
+        // `RuleConditions.account_ids` representation.
         tx.execute(
             "UPDATE monarch_account_links SET account_id = ?1 WHERE account_id = ?2",
             rusqlite::params![&primary_id, &dup_id],
@@ -4451,14 +4572,20 @@ async fn merge_duplicate_account(
             }
         }
 
-        // 5. Move disjoint balance snapshots (conflict-free because plan checked same-date agreement).
-        let moved_bals = tx.execute(
-            "INSERT OR IGNORE INTO account_balances (id, account_id, as_of_date, balance_cents, source)
-             SELECT 'bal-m-' || id, ?1, as_of_date, balance_cents, source
-             FROM account_balances
-             WHERE account_id = ?2",
-            rusqlite::params![&primary_id, &dup_id],
-        )?;
+        // 5. Move disjoint balance snapshots in lossless `Merge` mode (conflict-free because
+        //    plan checked same-date agreement). In `KeepPrimary` mode, keep winner's balances
+        //    untouched and let duplicate's balance snapshots cascade-delete with the account.
+        let moved_bals = if strategy == MergeDuplicateStrategy::Merge {
+            tx.execute(
+                "INSERT OR IGNORE INTO account_balances (id, account_id, as_of_date, balance_cents, source)
+                 SELECT 'bal-m-' || id, ?1, as_of_date, balance_cents, source
+                 FROM account_balances
+                 WHERE account_id = ?2",
+                rusqlite::params![&primary_id, &dup_id],
+            )?
+        } else {
+            0
+        };
 
         tx.execute(
             "UPDATE recurring_series SET account_id = ?1, updated_at = ?2 WHERE account_id = ?3",
@@ -4559,7 +4686,7 @@ async fn merge_duplicate_account(
 
         tx.execute("DELETE FROM accounts WHERE id = ?1", [&dup_id])?;
         tx.commit()?;
-        (moved_txs, deduped_txs, moved_bals, linked_conn)
+        (moved_txs, deduped_txs, discarded_txs, moved_bals, linked_conn)
     };
 
     // Emit a generic household refresh event with NO account IDs so private merges
@@ -4572,6 +4699,7 @@ async fn merge_duplicate_account(
         removed_account_id: dup_id,
         moved_transactions,
         deduplicated_transactions,
+        discarded_transactions,
         moved_balances,
         linked_connection_id,
     }))

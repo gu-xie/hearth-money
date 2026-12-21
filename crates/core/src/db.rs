@@ -352,6 +352,9 @@ impl Database {
              CREATE TABLE IF NOT EXISTS statement_promoted_pending (
                  transaction_id TEXT PRIMARY KEY REFERENCES transactions(id) ON DELETE CASCADE,
                  retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1))
+             );
+             CREATE TABLE IF NOT EXISTS account_type_locks (
+                 account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE
              );",
         )?;
 

@@ -13929,3 +13929,904 @@ async fn simplefin_same_connection_in_batch_and_incremental_dedup_and_swap_merge
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn keep_primary_duplicate_merge_resolves_conflicts_and_enforces_structural_blockers() {
+    let state = AppState::new_in_memory_fresh().unwrap();
+    let app = build_router(state.clone());
+    let (st, headers, admin_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({
+            "email": "admin@hearthmoney.app",
+            "display_name": "Admin",
+            "password": "password123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{admin_body}");
+    let admin_id = admin_body["id"].as_str().unwrap().to_string();
+    let cookie_admin = extract_cookie(&headers);
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/privacy/local-only",
+        Some(&cookie_admin),
+        Some(json!({ "local_only_mode": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let feeds: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_fake_simplefin(Arc::clone(&feeds)).await;
+    feeds.lock().unwrap().insert(
+        "bridge_kp".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [
+                {
+                    "id": "ACT-kp-a",
+                    "name": "Joint Checking (1364)",
+                    "currency": "USD",
+                    "balance": "2500.00",
+                    "balance-date": 1765929600,
+                    "org": { "name": "Betterment - MemberA", "domain": "betterment.com" },
+                    "transactions": []
+                },
+                {
+                    "id": "ACT-kp-b",
+                    "name": "Joint Checking (1364)",
+                    "currency": "USD",
+                    "balance": "2500.00",
+                    "balance-date": 1765929600,
+                    "org": { "name": "Betterment - MemberB", "domain": "betterment.com" },
+                    "transactions": []
+                }
+            ]
+        }),
+    );
+
+    let (st, _, conn_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "SimpleFIN Bridge",
+            "credentials": { "access_url": format!("{base_url}/feed/bridge_kp") }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{conn_res}");
+    let conn_id = conn_res["id"].as_str().unwrap().to_string();
+
+    // Seed two existing duplicate accounts (same connection) with conflicting edits, repeated
+    // same-day purchases (ambiguous_tx_conflict), conflicting balance snapshot, a split child,
+    // an external transfer_pair_id partner, and pending op_log undo records.
+    {
+        let db = state.lock_db().unwrap();
+        let now = "2026-12-20T00:00:00Z";
+        db.conn()
+            .execute(
+                "INSERT INTO accounts (id, connection_id, external_id, owner_user_id, visibility, name, provider_name, is_name_custom, institution_name, account_type, currency, mask, current_balance_cents, is_manual, is_hidden, created_at, updated_at)
+                 VALUES
+                 ('kp-acct-a', ?1, 'ACT-kp-a', ?3, 'shared', 'Joint Checking (1364)', 'Joint Checking (1364)', 0, 'Betterment - MemberA', 'checking', 'USD', '1364', 250000, 0, 0, ?2, ?2),
+                 ('kp-acct-b', ?1, 'ACT-kp-b', ?3, 'shared', 'Joint Checking (1364)', 'Joint Checking (1364)', 0, 'Betterment - MemberB', 'checking', 'USD', '1364', 250000, 0, 0, ?2, ?2),
+                 ('kp-ext-acct', NULL, NULL, ?3, 'shared', 'External Partner', NULL, 0, 'Manual', 'checking', 'USD', NULL, 100000, 1, 0, ?2, ?2)",
+                rusqlite::params![&conn_id, now, &admin_id],
+            )
+            .unwrap();
+
+        // Conflicting notes + repeated same-day purchases on kp-acct-a (3 txs incl. 1 split child)
+        // vs kp-acct-b (2 txs).
+        db.conn()
+            .execute(
+                "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, merchant_name, raw_name, is_pending, is_reviewed, is_hidden, is_transfer, notes, created_at, updated_at)
+                 VALUES
+                 ('kp-a-1', 'kp-acct-a', 'ext-a-1', 'fp-a-1', '2026-12-10', -5000, 'USD', 'Betterment Transfer', 'BETTERMENT TRANSFER', 0, 0, 0, 1, 'dup note', ?1, ?1),
+                 ('kp-a-2', 'kp-acct-a', 'ext-a-2', 'fp-a-2', '2026-12-10', -5000, 'USD', 'Betterment Transfer', 'BETTERMENT TRANSFER', 0, 0, 0, 0, '', ?1, ?1),
+                 ('kp-b-1', 'kp-acct-b', 'ext-b-1', 'fp-b-1', '2026-12-10', -5000, 'USD', 'Betterment Transfer', 'BETTERMENT TRANSFER', 0, 1, 0, 0, 'winner note', ?1, ?1),
+                 ('kp-b-2', 'kp-acct-b', 'ext-b-2', 'fp-b-2', '2026-12-10', -5000, 'USD', 'Betterment Transfer', 'BETTERMENT TRANSFER', 0, 0, 0, 0, '', ?1, ?1),
+                 ('kp-ext-1', 'kp-ext-acct', NULL, 'fp-ext-1', '2026-12-10', 5000, 'USD', 'Betterment Transfer', 'BETTERMENT TRANSFER', 0, 0, 0, 1, '', ?1, ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+        // Add a split child on kp-a-2 and pair kp-ext-1 <-> kp-a-1.
+        db.conn()
+            .execute(
+                "INSERT INTO transactions (id, account_id, parent_transaction_id, external_id, fingerprint, posted_date, amount_cents, currency, merchant_name, raw_name, is_pending, is_reviewed, is_hidden, is_transfer, notes, created_at, updated_at)
+                 VALUES ('kp-a-split', 'kp-acct-a', 'kp-a-2', NULL, 'fp-a-split', '2026-12-10', -2500, 'USD', 'Split Part', 'SPLIT PART', 0, 0, 0, 0, '', ?1, ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+        db.conn()
+            .execute("UPDATE transactions SET transfer_pair_id = 'kp-ext-1' WHERE id = 'kp-a-1'", [])
+            .unwrap();
+        db.conn()
+            .execute("UPDATE transactions SET transfer_pair_id = 'kp-a-1' WHERE id = 'kp-ext-1'", [])
+            .unwrap();
+        // Conflicting balance snapshot on the same date
+        db.conn()
+            .execute(
+                "INSERT INTO account_balances (id, account_id, as_of_date, balance_cents, source)
+                 VALUES
+                 ('bal-kp-a', 'kp-acct-a', '2026-12-10', 250000, 'sync'),
+                 ('bal-kp-b', 'kp-acct-b', '2026-12-10', 250500, 'sync')",
+                [],
+            )
+            .unwrap();
+        // Pending op_log entries for kp-acct-a and its transactions
+        db.conn()
+            .execute(
+                "INSERT INTO op_log (id, user_id, entity_type, entity_id, op_kind, before_json, after_json, created_at)
+                 VALUES
+                 ('op-kp-acct', ?1, 'account', 'kp-acct-a', 'update', '{}', '{}', ?2),
+                 ('op-kp-tx', ?1, 'transaction', 'kp-a-1', 'update', '{}', '{}', ?2)",
+                rusqlite::params![&admin_id, now],
+            )
+            .unwrap();
+    }
+
+    // 1. Duplicate suggestion reports lossless blockers, empty keep_primary_blockers, and exact tx counts.
+    let (st, _, dups) = send_json(&app, Method::GET, "/api/v1/accounts/duplicates", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK, "{dups}");
+    let dup_arr = dups.as_array().unwrap();
+    assert_eq!(dup_arr.len(), 1, "{dups}");
+    let sug = &dup_arr[0];
+    assert!(!sug["blockers"].as_array().unwrap().is_empty(), "expected lossless merge blockers: {sug}");
+    assert!(sug["keep_primary_blockers"].as_array().unwrap().is_empty(), "keep_primary should be unblocked: {sug}");
+    assert!(sug["swap_keep_primary_blockers"].as_array().unwrap().is_empty(), "swapped keep_primary should be unblocked: {sug}");
+    assert_eq!(sug["primary_transaction_count"], 3);
+    assert_eq!(sug["duplicate_transaction_count"], 2);
+
+    // 2. Default lossless strategy still returns 409 Conflict.
+    let (st, _, err_merge) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts/merge-duplicate",
+        Some(&cookie_admin),
+        Some(json!({
+            "primary_account_id": "kp-acct-b",
+            "duplicate_account_id": "kp-acct-a",
+            "merge_revision": sug["swap_merge_revision"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{err_merge}");
+
+    // 3. Stale revision with keep_primary also returns 409 Conflict.
+    let (st, _, err_stale) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts/merge-duplicate",
+        Some(&cookie_admin),
+        Some(json!({
+            "primary_account_id": "kp-acct-b",
+            "duplicate_account_id": "kp-acct-a",
+            "merge_revision": "stale-rev",
+            "strategy": "keep_primary"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{err_stale}");
+
+    // 4. Execute keep_primary keeping kp-acct-b (swapped winner) and discarding kp-acct-a.
+    let (st, _, res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts/merge-duplicate",
+        Some(&cookie_admin),
+        Some(json!({
+            "primary_account_id": "kp-acct-b",
+            "duplicate_account_id": "kp-acct-a",
+            "merge_revision": sug["swap_merge_revision"],
+            "strategy": "keep_primary"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{res}");
+    assert_eq!(res["merged"], true);
+    assert_eq!(res["primary_account_id"], "kp-acct-b");
+    assert_eq!(res["removed_account_id"], "kp-acct-a");
+    assert_eq!(res["moved_transactions"], 0);
+    assert_eq!(res["deduplicated_transactions"], 0);
+    assert_eq!(res["discarded_transactions"], 3);
+    assert_eq!(res["moved_balances"], 0);
+    assert_eq!(res["linked_connection_id"], conn_id);
+
+    // Verify DB invariants: winner untouched, duplicate deleted, partner transfer_pair_id cleared,
+    // op_log entries invalidated, permanent connection_account_links row recorded.
+    {
+        let db = state.lock_db().unwrap();
+        let dup_exists: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM accounts WHERE id = 'kp-acct-a'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(dup_exists, 0);
+
+        let winner_note: String = db
+            .conn()
+            .query_row("SELECT notes FROM transactions WHERE id = 'kp-b-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(winner_note, "winner note");
+
+        let winner_bal: i64 = db
+            .conn()
+            .query_row("SELECT balance_cents FROM account_balances WHERE account_id = 'kp-acct-b' AND as_of_date = '2026-12-10'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(winner_bal, 250500);
+
+        let partner_pair: Option<String> = db
+            .conn()
+            .query_row("SELECT transfer_pair_id FROM transactions WHERE id = 'kp-ext-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(partner_pair, None, "partner transfer_pair_id must be cleared cleanly");
+
+        let active_ops: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM op_log WHERE id IN ('op-kp-acct', 'op-kp-tx') AND undone_at IS NULL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(active_ops, 0, "op_log entries for discarded account/txs must be invalidated");
+
+        let (link_action, link_acct): (String, Option<String>) = db
+            .conn()
+            .query_row(
+                "SELECT action, account_id FROM connection_account_links WHERE connection_id = ?1 AND external_id = 'ACT-kp-a'",
+                [&conn_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(link_action, "linked");
+        assert_eq!(link_acct.as_deref(), Some("kp-acct-b"));
+    }
+
+    // 5. Re-syncing SimpleFIN keeps ACT-kp-a deduplicated and never recreates it.
+    let (st, _, sync_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{conn_id}/sync"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sync_res}");
+    assert_eq!(sync_res["deduplicated_accounts"], 1, "{sync_res}");
+    assert_eq!(sync_res["updated_accounts"], 1, "{sync_res}");
+
+    // 6. Structural blocker check: Monarch import journal on duplicate account still blocks keep_primary
+    //    in that direction, while swapping to keep the Monarch-backed account is allowed.
+    {
+        let db = state.lock_db().unwrap();
+        let now = "2026-12-20T00:00:00Z";
+        db.conn()
+            .execute(
+                "INSERT INTO accounts (id, connection_id, external_id, owner_user_id, visibility, name, provider_name, is_name_custom, institution_name, account_type, currency, mask, current_balance_cents, is_manual, is_hidden, created_at, updated_at)
+                 VALUES
+                 ('kp-m-1', ?1, 'ACT-m-1', ?3, 'shared', 'Joint Savings (8888)', 'Joint Savings (8888)', 0, 'Ally Bank - MemberA', 'savings', 'USD', '8888', 100000, 0, 0, ?2, ?2),
+                 ('kp-m-2', ?1, 'ACT-m-2', ?3, 'shared', 'Joint Savings (8888)', 'Joint Savings (8888)', 0, 'Ally Bank - MemberB', 'savings', 'USD', '8888', 100000, 0, 0, ?2, ?2)",
+                rusqlite::params![&conn_id, now, &admin_id],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, merchant_name, raw_name, is_pending, is_reviewed, is_hidden, is_transfer, notes, created_at, updated_at)
+                 VALUES
+                 ('kp-m-tx-1', 'kp-m-1', 'ext-m-1', 'fp-m-1', '2026-12-10', -1000, 'USD', 'Interest', 'INTEREST', 0, 0, 0, 0, 'a', ?1, ?1),
+                 ('kp-m-tx-2', 'kp-m-2', 'ext-m-2', 'fp-m-2', '2026-12-10', -1000, 'USD', 'Interest', 'INTEREST', 0, 0, 0, 0, 'b', ?1, ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO monarch_imports (id, user_id, version, updated_at, name, file_count, summary_json)
+                 VALUES ('imp-kp-1', ?1, 1, ?2, 'Monarch Export', 1, '{}')",
+                rusqlite::params![&admin_id, now],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO monarch_import_changes (import_id, entity, key1, key2, before_json)
+                 VALUES ('imp-kp-1', 'transactions', 'kp-m-tx-2', '', NULL)",
+                [],
+            )
+            .unwrap();
+    }
+
+    let (st, _, dups2) = send_json(&app, Method::GET, "/api/v1/accounts/duplicates", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK, "{dups2}");
+    let sug2 = dups2
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["primary_account_id"] == "kp-m-1" && s["duplicate_account_id"] == "kp-m-2")
+        .expect("must detect kp-m-1/kp-m-2 pair");
+    assert!(
+        !sug2["keep_primary_blockers"].as_array().unwrap().is_empty(),
+        "discarding Monarch-backed duplicate must be blocked: {sug2}"
+    );
+    assert!(
+        sug2["swap_keep_primary_blockers"].as_array().unwrap().is_empty(),
+        "swapping winner to keep Monarch-backed account must be allowed: {sug2}"
+    );
+
+    let (st, _, err_monarch) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts/merge-duplicate",
+        Some(&cookie_admin),
+        Some(json!({
+            "primary_account_id": "kp-m-1",
+            "duplicate_account_id": "kp-m-2",
+            "merge_revision": sug2["merge_revision"],
+            "strategy": "keep_primary"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{err_monarch}");
+
+    // Swapped direction succeeds!
+    let (st, _, ok_swap) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts/merge-duplicate",
+        Some(&cookie_admin),
+        Some(json!({
+            "primary_account_id": "kp-m-2",
+            "duplicate_account_id": "kp-m-1",
+            "merge_revision": sug2["swap_merge_revision"],
+            "strategy": "keep_primary"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_swap}");
+    assert_eq!(ok_swap["primary_account_id"], "kp-m-2");
+    assert_eq!(ok_swap["removed_account_id"], "kp-m-1");
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn account_type_edit_locks_against_sync_and_decision_api_suggests_differences() {
+    let state = AppState::new_in_memory_fresh().unwrap();
+    let app = build_router(state.clone());
+    let (st, headers, admin_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({
+            "email": "admin@hearthmoney.app",
+            "display_name": "Admin",
+            "password": "password123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{admin_body}");
+    let admin_id = admin_body["id"].as_str().unwrap().to_string();
+    let cookie_admin = extract_cookie(&headers);
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/privacy/local-only",
+        Some(&cookie_admin),
+        Some(json!({ "local_only_mode": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 0. When Decision API is off on a non-demo vault, type-suggestions reports available=false cleanly.
+    let (st, _, off_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts/type-suggestions",
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{off_res}");
+    assert_eq!(off_res["available"], false);
+    assert!(off_res["suggestions"].as_array().unwrap().is_empty());
+
+    // Start a local mock JevCompatible Decision server to verify wire redaction
+    // (zero digits, zero masks, zero household member suffixes).
+    let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_for_srv = Arc::clone(&seen_bodies);
+    let decision_router = axum::Router::new().route(
+        "/decide",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let seen_for_srv = Arc::clone(&seen_for_srv);
+            async move {
+                let product = body["context"]["product"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_lowercase();
+                seen_for_srv.lock().unwrap().push(body);
+                let label = if product.contains("bonvoy") || product.contains("explorer") {
+                    "credit"
+                } else if product.contains("checking") {
+                    "checking"
+                } else {
+                    "unsure"
+                };
+                axum::Json(json!({
+                    "label": label,
+                    "confidence": 0.96
+                }))
+            }
+        }),
+    );
+    let d_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let d_addr = d_listener.local_addr().unwrap();
+    let decision_handle = tokio::spawn(async move {
+        axum::serve(d_listener, decision_router).await.unwrap();
+    });
+
+    // Configure the Decision provider pointing at our local mock server.
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.ai.decision.mode = hearth_core::config::DecisionRouterMode::JevCompatible;
+        cfg.ai.decision.primary = Some(hearth_core::config::DecisionEndpointConfig {
+            provider_id: "local-test".to_string(),
+            kind: hearth_core::config::DecisionRouterMode::JevCompatible,
+            endpoint: format!("http://{d_addr}/decide"),
+            model: "mock-model".to_string(),
+            secret_key_name: None,
+        });
+    }
+
+    let feeds: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_fake_simplefin(Arc::clone(&feeds)).await;
+    feeds.lock().unwrap().insert(
+        "bridge_types".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [
+                {
+                    "id": "ACT-bonvoy",
+                    "name": "Marriott BonvoyTM Premier (5308)",
+                    "currency": "USD",
+                    "balance": "0.00",
+                    "balance-date": 1765929600,
+                    "org": { "name": "Chase Bank - MemberA", "domain": "chase.com" },
+                    "transactions": []
+                },
+                {
+                    "id": "ACT-explorer",
+                    "name": "United Explorer (4493)",
+                    "currency": "USD",
+                    "balance": "0.00",
+                    "balance-date": 1765929600,
+                    "org": { "name": "Chase Bank - MemberB", "domain": "chase.com" },
+                    "transactions": []
+                },
+                {
+                    "id": "ACT-checking",
+                    "name": "Free Checking (0527)",
+                    "currency": "USD",
+                    "balance": "988.00",
+                    "balance-date": 1765929600,
+                    "org": { "name": "First Community Credit Union", "domain": "" },
+                    "transactions": []
+                }
+            ]
+        }),
+    );
+
+    let (st, _, conn_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "SimpleFIN Bridge",
+            "credentials": { "access_url": format!("{base_url}/feed/bridge_types") }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{conn_res}");
+    let conn_id = conn_res["id"].as_str().unwrap().to_string();
+
+    let (st, _, sync1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{conn_id}/sync"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sync1}");
+
+    // 1. Decision API suggests ONLY the misclassified accounts (Marriott Bonvoy + United Explorer -> credit),
+    //    and leaves Free Checking (already checking) out of suggestions.
+    let (st, _, sug_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts/type-suggestions",
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sug_res}");
+    assert_eq!(sug_res["available"], true);
+    let suggestions = sug_res["suggestions"].as_array().unwrap();
+    assert_eq!(suggestions.len(), 2, "expected 2 misclassified credit cards: {sug_res}");
+    let bonvoy_sug = suggestions
+        .iter()
+        .find(|s| s["account_name"].as_str().unwrap_or("").contains("Bonvoy"))
+        .expect("Marriott Bonvoy suggestion");
+    assert_eq!(bonvoy_sug["current_type"], "checking");
+    assert_eq!(bonvoy_sug["suggested_type"], "credit");
+    let bonvoy_id = bonvoy_sug["account_id"].as_str().unwrap().to_string();
+
+    // Verify strict privacy redaction on every outbound Decision payload:
+    // ZERO digits (no masks/balances) and ZERO household member suffixes ("MemberA"/"MemberB").
+    {
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3, "expected 3 unique Decision calls: {bodies:?}");
+        for body in bodies.iter() {
+            let ctx_str = body["context"].to_string();
+            assert!(
+                !ctx_str.chars().any(|c| c.is_ascii_digit()),
+                "outbound Decision context must contain zero digits: {ctx_str}"
+            );
+            assert!(
+                !ctx_str.to_lowercase().contains("membera")
+                    && !ctx_str.to_lowercase().contains("memberb"),
+                "outbound Decision context must strip household member suffixes: {ctx_str}"
+            );
+        }
+    }
+
+    // Verify Decision API review is strictly read-only until user accepts.
+    let (st, _, accts_before) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let bonvoy_before = accts_before
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == bonvoy_id)
+        .unwrap();
+    assert_eq!(bonvoy_before["account_type"], "checking");
+
+    // 2. Accept the correction via PATCH /api/v1/accounts/{id}.
+    let (st, _, patched) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{bonvoy_id}"),
+        Some(&cookie_admin),
+        Some(json!({ "account_type": "credit" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    assert_eq!(patched["account_type"], "credit");
+
+    // 3. Re-syncing SimpleFIN must NEVER overwrite the user-corrected account_type!
+    let (st, _, sync2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{conn_id}/sync"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sync2}");
+    let (st, _, accts_after) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let bonvoy_after = accts_after
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == bonvoy_id)
+        .unwrap();
+    assert_eq!(
+        bonvoy_after["account_type"], "credit",
+        "subsequent SimpleFIN sync must preserve user-corrected account_type"
+    );
+
+    // 4. Retyping a loan linked to a tracked asset unlinks asset_links cleanly,
+    //    and retyping a tracked physical asset itself is rejected (400).
+    {
+        let db = state.lock_db().unwrap();
+        let now = "2026-12-20T00:00:00Z";
+        db.conn()
+            .execute(
+                "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, account_subtype, currency, current_balance_cents, is_manual, is_hidden, created_at, updated_at)
+                 VALUES
+                 ('asset-home-1', ?1, 'shared', 'Primary Home', 'Manual', 'other', 'real_estate', 'USD', 50000000, 1, 0, ?2, ?2),
+                 ('loan-mort-1',  ?1, 'shared', 'Home Loan',    'Manual', 'mortgage', NULL, 'USD', -30000000, 1, 0, ?2, ?2)",
+                rusqlite::params![&admin_id, now],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO asset_links (account_id, loan_id) VALUES ('asset-home-1', 'loan-mort-1')",
+                [],
+            )
+            .unwrap();
+    }
+    let (st, _, asset_err) = send_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/accounts/asset-home-1",
+        Some(&cookie_admin),
+        Some(json!({ "account_type": "investment" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{asset_err}");
+
+    let (st, _, loan_retyped) = send_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/accounts/loan-mort-1",
+        Some(&cookie_admin),
+        Some(json!({ "account_type": "checking" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{loan_retyped}");
+    {
+        let db = state.lock_db().unwrap();
+        let linked_loan: Option<String> = db
+            .conn()
+            .query_row("SELECT loan_id FROM asset_links WHERE account_id = 'asset-home-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(linked_loan, None, "retyping a linked loan away from loan/mortgage must unlink asset_links");
+    }
+
+    decision_handle.abort();
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn category_crud_reassignment_privacy_and_monarch_category_decisions() {
+    let state = AppState::new_in_memory_fresh().unwrap();
+    let app = build_router(state.clone());
+    let (st, headers, admin_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({
+            "email": "admin@hearthmoney.app",
+            "display_name": "Admin",
+            "password": "password123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{admin_body}");
+    let admin_id = admin_body["id"].as_str().unwrap().to_string();
+    let cookie_admin = extract_cookie(&headers);
+
+    // 1. Create a custom category and verify duplicate/invalid rejection.
+    let (st, _, created) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/categories",
+        Some(&cookie_admin),
+        Some(json!({
+            "name": "Pet Boarding",
+            "group_name": "Pets",
+            "color": "#46c392",
+            "is_income": false,
+            "is_transfer": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{created}");
+    let pet_cat_id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["name"], "Pet Boarding");
+    assert_eq!(created["group_name"], "Pets");
+
+    // Duplicate name rejected with 409 Conflict.
+    let (st, _, dup_err) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/categories",
+        Some(&cookie_admin),
+        Some(json!({ "name": "pet boarding", "group_name": "Other" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{dup_err}");
+
+    // Both income and transfer rejected with 400.
+    let (st, _, flag_err) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/categories",
+        Some(&cookie_admin),
+        Some(json!({ "name": "Bad Cat", "group_name": "Other", "is_income": true, "is_transfer": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{flag_err}");
+
+    // 2. Update custom category name & group.
+    let (st, _, updated) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/categories/{pet_cat_id}"),
+        Some(&cookie_admin),
+        Some(json!({ "name": "Pet Care & Boarding", "group_name": "Household Pets", "color": "#5ea2ef" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{updated}");
+    assert_eq!(updated["name"], "Pet Care & Boarding");
+    assert_eq!(updated["group_name"], "Household Pets");
+    assert_eq!(updated["color"], "#5ea2ef");
+
+    // Create a replacement category, a transaction, a rule, and an op_log referencing pet_cat_id.
+    let (st, _, rep_cat) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/categories",
+        Some(&cookie_admin),
+        Some(json!({ "name": "Dining & Drinks", "group_name": "Food" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rep_cat}");
+    let rep_cat_id = rep_cat["id"].as_str().unwrap().to_string();
+
+    {
+        let db = state.lock_db().unwrap();
+        let now = "2026-12-20T00:00:00Z";
+        db.conn()
+            .execute(
+                "INSERT INTO categories (id, group_name, name, icon, color, is_income, is_transfer, is_system, sort_order)
+                 VALUES ('cat-sys-lock', 'System', 'System Test', 'tag', '#7b889e', 0, 0, 1, 1)",
+                [],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, created_at, updated_at)
+                 VALUES ('acct-cat-1', ?1, 'shared', 'Checking', 'Bank', 'checking', 'USD', 100000, 1, 0, ?2, ?2)",
+                rusqlite::params![&admin_id, now],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, currency, merchant_name, raw_name, category_id, is_pending, is_reviewed, is_hidden, is_transfer, notes, created_at, updated_at)
+                 VALUES ('tx-cat-1', 'acct-cat-1', 'fp-cat-1', '2026-12-10', -4500, 'USD', 'Rover', 'ROVER', ?1, 0, 0, 0, 0, '', ?2, ?2)",
+                rusqlite::params![&pet_cat_id, now],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO rules (id, name, priority, is_enabled, conditions_json, actions_json, stop_processing, created_at, updated_at)
+                 VALUES ('rule-cat-1', 'Rover Rule', 10, 1, '{\"merchant_contains\":\"rover\"}', ?1, 1, ?2, ?2)",
+                rusqlite::params![json!({ "set_category_id": pet_cat_id }).to_string(), now],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO op_log (id, user_id, entity_type, entity_id, op_kind, before_json, after_json, created_at)
+                 VALUES ('op-cat-1', ?1, 'transaction', 'tx-cat-1', 'update', ?2, '{}', ?3)",
+                rusqlite::params![&admin_id, json!({ "category_id": pet_cat_id }).to_string(), now],
+            )
+            .unwrap();
+    }
+
+    // System category cannot be deleted (400).
+    let (st, _, sys_err) = send_json(
+        &app,
+        Method::DELETE,
+        "/api/v1/categories/cat-sys-lock",
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{sys_err}");
+
+    // 3. Delete custom category with replacement_category_id -> reassigns tx + rule + invalidates op_log.
+    let (st, _, del_res) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/categories/{pet_cat_id}?replacement_category_id={rep_cat_id}"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_res}");
+    assert_eq!(del_res["deleted"], true);
+    assert_eq!(del_res["reassigned_transactions"], 1);
+    assert_eq!(del_res["updated_rules"], 1);
+
+    {
+        let db = state.lock_db().unwrap();
+        let tx_cat: Option<String> = db
+            .conn()
+            .query_row("SELECT category_id FROM transactions WHERE id = 'tx-cat-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tx_cat.as_deref(), Some(rep_cat_id.as_str()));
+
+        let actions_json: String = db
+            .conn()
+            .query_row("SELECT actions_json FROM rules WHERE id = 'rule-cat-1'", [], |r| r.get(0))
+            .unwrap();
+        let actions: Value = serde_json::from_str(&actions_json).unwrap();
+        assert_eq!(actions["set_category_id"], rep_cat_id);
+
+        let undone: Option<String> = db
+            .conn()
+            .query_row("SELECT undone_at FROM op_log WHERE id = 'op-cat-1'", [], |r| r.get(0))
+            .unwrap();
+        assert!(undone.is_some(), "op_log referencing deleted category must be invalidated");
+    }
+
+    // 4. Monarch Decision API category mapping (`kind: "category"`):
+    //    maps "Coffee Shops" -> existing "Dining & Drinks" ("cat:<id>") and "Childcare" -> "source" ("create_new").
+    let seen_cat_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_cat_bodies);
+    let decision_router = axum::Router::new().route(
+        "/decide",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let seen_clone = Arc::clone(&seen_clone);
+            async move {
+                let src = body["context"]["source_category"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_lowercase();
+                seen_clone.lock().unwrap().push(body);
+                let label = if src.contains("coffee") {
+                    "dining drinks"
+                } else {
+                    "create_new"
+                };
+                axum::Json(json!({ "label": label, "confidence": 0.95 }))
+            }
+        }),
+    );
+    let d_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let d_addr = d_listener.local_addr().unwrap();
+    let decision_handle = tokio::spawn(async move {
+        axum::serve(d_listener, decision_router).await.unwrap();
+    });
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.ai.decision.mode = hearth_core::config::DecisionRouterMode::JevCompatible;
+        cfg.ai.decision.primary = Some(hearth_core::config::DecisionEndpointConfig {
+            provider_id: "local-cat-test".to_string(),
+            kind: hearth_core::config::DecisionRouterMode::JevCompatible,
+            endpoint: format!("http://{d_addr}/decide"),
+            model: "mock-model".to_string(),
+            secret_key_name: None,
+        });
+    }
+
+    let (st, _, opts) = send_json(&app, Method::GET, "/api/v1/import/monarch", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK, "{opts}");
+    assert_eq!(opts["decision_review"]["category_mapping"], true);
+    let consent = opts["decision_review"]["revision"].as_str().unwrap().to_string();
+
+    let (st, _, answers) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/import/monarch/decisions",
+        Some(&cookie_admin),
+        Some(json!({
+            "consent": consent,
+            "questions": [
+                { "kind": "category", "source": "Coffee Shops 1234", "direction": "outflow" },
+                { "kind": "category", "source": "Childcare", "direction": "outflow" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{answers}");
+    let arr = answers.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["label"], format!("cat:{rep_cat_id}"));
+    assert_eq!(arr[1]["label"], "source");
+
+    for b in seen_cat_bodies.lock().unwrap().iter() {
+        let ctx_str = b["context"].to_string();
+        assert!(
+            !ctx_str.chars().any(|c| c.is_ascii_digit()),
+            "category decision context must contain zero digits: {ctx_str}"
+        );
+    }
+
+    decision_handle.abort();
+}

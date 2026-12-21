@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { api, ApiError, getDecisionFailures } from "../../contracts/api";
-import type { DecisionReview, MonarchAccount, MonarchRow, ReviewAnswer, ReviewQuestion } from "../../contracts/monarch";
+import type { Category } from "../../contracts/types";
+import type { DecisionReview, MonarchAccount, MonarchPreview, MonarchRow, ReviewAnswer, ReviewQuestion } from "../../contracts/monarch";
 import { Icon } from "../shared/Icon";
 import { countLabel } from "./shared";
 
@@ -89,6 +90,35 @@ export function pairQuestion(row: MonarchRow): ReviewQuestion | undefined {
   if (days_apart <= 3) return { kind: "pair", monarch: row.merchant_name, hearth: row.matched.merchant, days_apart };
 }
 
+export function categoryQuestions(
+  plan: MonarchPreview,
+  existingCategories: Category[],
+): Array<{ source: string; question: ReviewQuestion }> {
+  const existingNames = new Set(existingCategories.map((c) => c.name.trim().toLowerCase()));
+  const dirs = new Map<string, { inflow: boolean; outflow: boolean }>();
+  for (const row of plan.rows) {
+    if (["excluded", "repeated"].includes(row.status) || !row.source_category) continue;
+    const entry = dirs.get(row.source_category) ?? { inflow: false, outflow: false };
+    if (row.amount_cents > 0) entry.inflow = true;
+    else if (row.amount_cents < 0) entry.outflow = true;
+    dirs.set(row.source_category, entry);
+  }
+  const out: Array<{ source: string; question: ReviewQuestion }> = [];
+  for (const source of Object.keys(plan.categories)) {
+    const trimmed = source.trim();
+    if (!trimmed) continue;
+    if (existingNames.has(trimmed.toLowerCase())) continue;
+    const d = dirs.get(source);
+    const direction: "outflow" | "inflow" | "mixed" =
+      d?.inflow && d?.outflow ? "mixed" : d?.inflow ? "inflow" : "outflow";
+    out.push({
+      source,
+      question: { kind: "category", source: trimmed, direction },
+    });
+  }
+  return out;
+}
+
 export const confidence = (answer: ReviewAnswer) => Math.round(answer.confidence * 100) + "%";
 export const questionKey = (q: ReviewQuestion) => JSON.stringify(q);
 const key = questionKey;
@@ -100,6 +130,7 @@ function redactText(value: string): string {
 function sampleQuestionPreview(q: ReviewQuestion): string {
   if (q.kind === "pair") return redactText(q.monarch) + " ↔ " + redactText(q.hearth);
   if (q.kind === "closure") return redactText(q.name) + " (closure check)";
+  if (q.kind === "category") return redactText(q.source) + " (category mapping)";
   return [redactText(q.name), redactText(q.institution), q.declared_type].filter(Boolean).join(" · ");
 }
 

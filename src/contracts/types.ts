@@ -653,17 +653,21 @@ export interface ConnectionPurgePreview {
   accounts: { id: string; name: string; transaction_count: number }[];
 }
 
+export type MergeDuplicateStrategy = "merge" | "keep_primary";
+
 export interface DuplicateAccountSuggestion {
   primary_account_id: string;
   primary_account_name: string;
   primary_connection_id: string;
   primary_institution_name?: string;
   primary_balance_cents?: number;
+  primary_transaction_count?: number;
   duplicate_account_id: string;
   duplicate_account_name: string;
   duplicate_connection_id: string;
   duplicate_institution_name?: string;
   duplicate_balance_cents?: number;
+  duplicate_transaction_count?: number;
   institution_name: string;
   account_type: string;
   mask: string | null;
@@ -671,8 +675,10 @@ export interface DuplicateAccountSuggestion {
   overlapping_transactions: number;
   merge_revision: string;
   blockers: string[];
+  keep_primary_blockers?: string[];
   swap_merge_revision?: string;
   swap_blockers?: string[];
+  swap_keep_primary_blockers?: string[];
 }
 
 export interface MergeDuplicateAccountResult {
@@ -681,8 +687,54 @@ export interface MergeDuplicateAccountResult {
   removed_account_id: string;
   moved_transactions: number;
   deduplicated_transactions: number;
+  discarded_transactions?: number;
   moved_balances: number;
   linked_connection_id: string | null;
+}
+
+export interface AccountTypeSuggestion {
+  account_id: string;
+  account_name: string;
+  institution_name: string;
+  current_type: AccountType;
+  suggested_type: AccountType;
+  confidence: number;
+}
+
+export interface AccountTypeSuggestionsResponse {
+  available: boolean;
+  reason?: string | null;
+  provider?: string | null;
+  checked_count: number;
+  failed_count: number;
+  suggestions: AccountTypeSuggestion[];
+}
+
+export interface CreateCategoryInput {
+  group_name: string;
+  name: string;
+  icon?: string;
+  color?: string;
+  is_income?: boolean;
+  is_transfer?: boolean;
+  sort_order?: number;
+}
+
+export interface UpdateCategoryInput {
+  group_name?: string;
+  name?: string;
+  icon?: string;
+  color?: string;
+  is_income?: boolean;
+  is_transfer?: boolean;
+  sort_order?: number;
+}
+
+export interface DeleteCategoryResult {
+  deleted: boolean;
+  id: string;
+  reassigned_transactions: number;
+  updated_rules: number;
 }
 
 export interface DeleteConnectionResult {

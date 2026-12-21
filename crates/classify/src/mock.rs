@@ -260,6 +260,181 @@ impl MockDecisionProvider {
                     "unsure"
                 })
             }
+            "account_type_review" => {
+                let product = req.context["product"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let institution = req.context["institution"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let subtype = req.context["subtype"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let combined = format!("{product} {subtype}");
+                let words: Vec<&str> = combined
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                let inst_words: Vec<&str> = institution
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                let has = |list: &[&str]| list.iter().any(|kw| words.contains(kw));
+                let inst_has = |list: &[&str]| list.iter().any(|kw| inst_words.contains(kw));
+                const COBRAND_CARDS: &[&str] = &[
+                    "card",
+                    "bonvoy",
+                    "marriott",
+                    "explorer",
+                    "quest",
+                    "sapphire",
+                    "freedom",
+                    "venture",
+                    "quicksilver",
+                    "savor",
+                    "strata",
+                    "platinum",
+                    "amex",
+                    "visa",
+                    "mastercard",
+                    "discover",
+                    "skymiles",
+                    "aadvantage",
+                    "hilton",
+                    "hyatt",
+                    "ihg",
+                    "ink",
+                    "spark",
+                    "altitude",
+                    "cashback",
+                    "rewards",
+                ];
+                let is_cash_reserve =
+                    combined.contains("cash reserve") || combined.contains("money market");
+                let is_credit_card = (has(COBRAND_CARDS)
+                    || (has(&["credit"]) && !combined.contains("credit union"))
+                    || (has(&["reserve", "preferred", "unlimited", "premier", "signature"])
+                        && !is_cash_reserve
+                        && !has(&["checking", "savings", "saving"])))
+                    && !has(&["checking", "debit", "mortgage", "loan", "heloc"]);
+                Some(if has(&["mortgage"]) {
+                    "mortgage"
+                } else if has(&["loan", "heloc"])
+                    || combined.contains("line of credit")
+                    || (has(&["auto"]) && !has(&["invest", "investing", "automated"]))
+                {
+                    "loan"
+                } else if is_credit_card {
+                    "credit"
+                } else if has(&["checking", "debit"]) {
+                    "checking"
+                } else if is_cash_reserve || has(&["savings", "saving", "hysa"]) {
+                    "savings"
+                } else if has(&[
+                    "brokerage",
+                    "invest",
+                    "investing",
+                    "investment",
+                    "ira",
+                    "roth",
+                    "retirement",
+                    "pension",
+                    "pcra",
+                    "crypto",
+                    "hsa",
+                    "espp",
+                    "rsu",
+                    "utma",
+                    "ugma",
+                    "education",
+                    "trust",
+                    "annuity",
+                ]) || (words.is_empty()
+                    && inst_has(&["schwab", "fidelity", "vanguard", "robinhood", "betterment"]))
+                {
+                    "investment"
+                } else if has(&["cash", "wallet"]) {
+                    "cash"
+                } else {
+                    "unsure"
+                })
+            }
+            "monarch_category_map" => {
+                let src = req.context["source_category"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let src_words: Vec<&str> = src
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                let candidates: Vec<&str> = req
+                    .labels
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|l| *l != "create_new" && *l != "unsure")
+                    .collect();
+                if src_words.is_empty() {
+                    Some("unsure")
+                } else {
+                    // 1. Direct token overlap against existing Hearth category labels.
+                    let mut best: Option<(&str, usize)> = None;
+                    for &cand in &candidates {
+                        let cand_words: Vec<&str> = cand
+                            .split(|c: char| !c.is_alphanumeric())
+                            .filter(|w| !w.is_empty())
+                            .collect();
+                        let overlap = src_words
+                            .iter()
+                            .filter(|w| cand_words.contains(w))
+                            .count();
+                        if overlap > 0 && best.is_none_or(|(_, b)| overlap > b) {
+                            best = Some((cand, overlap));
+                        }
+                    }
+                    // 2. Semantic synonym buckets when no literal word overlaps.
+                    if best.is_none() {
+                        const GROUPS: &[&[&str]] = &[
+                            &["coffee", "cafe", "restaurant", "restaurants", "dining", "bars", "bar", "takeout", "drinks", "fast"],
+                            &["grocery", "groceries", "supermarket", "supermarkets"],
+                            &["gas", "fuel", "auto", "car", "parking", "transit", "transport", "transportation", "uber", "lyft", "tolls"],
+                            &["paycheck", "paychecks", "salary", "wages", "income", "bonus"],
+                            &["rent", "mortgage", "housing"],
+                            &["utilities", "utility", "electric", "water", "internet", "phone", "telecom"],
+                            &["insurance", "insurances"],
+                            &["health", "medical", "doctor", "dental", "pharmacy", "healthcare"],
+                            &["travel", "flight", "flights", "hotel", "hotels", "airline", "vacation"],
+                            &["entertainment", "streaming", "movies", "music", "subscriptions", "subscription"],
+                            &["shopping", "clothing", "clothes", "electronics", "merchandise"],
+                            &["transfer", "transfers", "payment", "payments"],
+                        ];
+                        for group in GROUPS {
+                            if src_words.iter().any(|w| group.contains(w)) {
+                                if let Some(&cand) = candidates.iter().find(|cand| {
+                                    cand.split(|c: char| !c.is_alphanumeric())
+                                        .any(|w| group.contains(&w))
+                                }) {
+                                    best = Some((cand, 1));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((cand, _)) = best {
+                        Some(cand)
+                    } else if src_words
+                        .iter()
+                        .all(|w| matches!(*w, "misc" | "miscellaneous" | "other" | "general" | "uncategorized" | "unknown"))
+                    {
+                        Some("unsure")
+                    } else {
+                        Some("create_new")
+                    }
+                }
+            }
             _ => None,
         };
         if let Some(label) = import_label.filter(|value| req.labels.iter().any(|s| s==value)) {

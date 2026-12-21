@@ -248,6 +248,7 @@ export interface DecisionReview {
   demo: boolean;
   structural_clues?: boolean;
   closure_signals?: boolean;
+  category_mapping?: boolean;
 }
 export type ReviewQuestion =
   | {
@@ -276,5 +277,6 @@ export type ReviewQuestion =
     has_transactions?: boolean;
     has_balances?: boolean;
   }
-  | { kind: "pair"; monarch: string; hearth: string; days_apart: number };
+  | { kind: "pair"; monarch: string; hearth: string; days_apart: number }
+  | { kind: "category"; source: string; direction: "outflow" | "inflow" | "mixed" };
 export interface ReviewAnswer { label: string; confidence: number }
