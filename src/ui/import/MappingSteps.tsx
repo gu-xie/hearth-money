@@ -1,6 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../../contracts/api";
-import type { CategoryMode, MonarchPreview, ReviewAnswer } from "../../contracts/monarch";
+import type {
+  AutoMappedCategoryEntry,
+  CategoryMode,
+  MonarchPreview,
+  ReviewAnswer,
+} from "../../contracts/monarch";
 import { Icon } from "../shared/Icon";
 import {
   categoryQuestions,
@@ -27,19 +32,10 @@ const modes: Array<{ id: CategoryMode; title: string; text: string }> = [
   { id: "rebuild", title: "Recategorize from scratch", text: "Use only your Hearth rules, merchant history and local classification. Send unknowns to the ledger for review." },
 ];
 
-type AutoMappedCategoryEntry = {
-  target: string;
-  confidence: number;
-  kind: "existing" | "new";
-  label: string;
-};
-
 export function CategoryStep({ w, plan }: StepProps) {
   const [search, setSearch] = useState("");
   const [showAll, setShowAll] = useState(false);
   const [tagDraft, setTagDraft] = useState(w.input.session_tag ?? "");
-  const [autoMapped, setAutoMapped] = useState<Record<string, AutoMappedCategoryEntry>>({});
-  const manualOverridesRef = useRef<Set<string>>(new Set());
 
   // Inline quick category creator right inside Monarch category mapping
   const [showNewCat, setShowNewCat] = useState(false);
@@ -60,10 +56,18 @@ export function CategoryStep({ w, plan }: StepProps) {
     w.edit({ session_tag: trimmed || null });
   };
 
-  const advisor = useDecisionAssist(w.options.decision_review);
+  const autoMapped = w.autoMappedCategories ?? {};
+  const clearedSet = useMemo(() => new Set(w.clearedCategories ?? []), [w.clearedCategories]);
+  const categoryAssistEnabled = Boolean(
+    !w.example &&
+      w.isWritable &&
+      w.input.category_mode !== "rebuild" &&
+      w.options.decision_review?.category_mapping,
+  );
+  const advisor = useDecisionAssist(categoryAssistEnabled ? w.options.decision_review : undefined);
   const categoryItems = useMemo(
-    () => (w.options.decision_review?.category_mapping ? categoryQuestions(plan, w.options.categories) : []),
-    [plan, w.options.categories, w.options.decision_review?.category_mapping],
+    () => (categoryAssistEnabled ? categoryQuestions(plan, w.options.categories) : []),
+    [plan, w.options.categories, categoryAssistEnabled],
   );
   const decisionQuestions = useMemo(() => categoryItems.map((i) => i.question), [categoryItems]);
   const questionBySource = useMemo(
@@ -79,25 +83,34 @@ export function CategoryStep({ w, plan }: StepProps) {
     [w.options.categories],
   );
 
+  const markCategoryCleared = useCallback(
+    (source: string) => {
+      w.setClearedCategories?.((prev) => (prev.includes(source) ? prev : [...prev, source]));
+    },
+    [w],
+  );
+
   const applyCategorySuggestions = useCallback(
     (collected: Map<string, ReviewAnswer>) => {
-      if (!collected.size) return;
+      if (!collected.size || !categoryAssistEnabled) return;
       const min = advisor.provider?.minimum ?? 0.9;
       const addedEntries: Record<string, AutoMappedCategoryEntry> = {};
       w.edit((liveInput) => {
-        const nextMappings = { ...liveInput.category_mappings };
+        if (liveInput.category_mode === "rebuild") return null;
+        const nextFallbacks = { ...(liveInput.category_fallbacks ?? {}) };
         let anyChanged = false;
         for (const item of categoryItems) {
           if (
-            manualOverridesRef.current.has(item.source) ||
-            Object.hasOwn(liveInput.category_mappings, item.source)
+            clearedSet.has(item.source) ||
+            Object.hasOwn(liveInput.category_mappings, item.source) ||
+            Object.hasOwn(nextFallbacks, item.source)
           ) {
             continue;
           }
           const ans = collected.get(questionKey(item.question));
           if (!ans || ans.confidence < min || ans.label === "unsure") continue;
           if (ans.label === "source") {
-            nextMappings[item.source] = "source";
+            nextFallbacks[item.source] = "source";
             addedEntries[item.source] = {
               target: "source",
               confidence: ans.confidence,
@@ -109,7 +122,7 @@ export function CategoryStep({ w, plan }: StepProps) {
             const catId = ans.label.slice(4);
             const cat = catById.get(catId);
             if (!cat) continue;
-            nextMappings[item.source] = catId;
+            nextFallbacks[item.source] = catId;
             addedEntries[item.source] = {
               target: catId,
               confidence: ans.confidence,
@@ -119,49 +132,84 @@ export function CategoryStep({ w, plan }: StepProps) {
             anyChanged = true;
           }
         }
-        return anyChanged ? { category_mappings: nextMappings } : null;
+        return anyChanged ? { category_fallbacks: nextFallbacks } : null;
       });
       if (Object.keys(addedEntries).length > 0) {
-        setAutoMapped((prev) => ({ ...prev, ...addedEntries }));
+        w.setAutoMappedCategories?.((prev) => ({ ...prev, ...addedEntries }));
       }
     },
-    [advisor.provider?.minimum, catById, categoryItems, w],
+    [advisor.provider?.minimum, catById, categoryAssistEnabled, categoryItems, clearedSet, w],
   );
 
   const undoAutoMapped = () => {
     const keys = Object.keys(autoMapped);
     if (!keys.length) return;
-    for (const k of keys) manualOverridesRef.current.add(k);
+    w.setClearedCategories?.((prev) => Array.from(new Set([...prev, ...keys])));
     w.edit((liveInput) => {
-      const nextMappings = { ...liveInput.category_mappings };
+      const nextFallbacks = { ...(liveInput.category_fallbacks ?? {}) };
       let changed = false;
       for (const k of keys) {
         const entry = autoMapped[k];
-        if (entry && nextMappings[k] === entry.target) {
-          delete nextMappings[k];
+        if (entry && nextFallbacks[k] === entry.target) {
+          delete nextFallbacks[k];
           changed = true;
         }
       }
-      return changed ? { category_mappings: nextMappings } : null;
+      return changed
+        ? { category_fallbacks: Object.keys(nextFallbacks).length ? nextFallbacks : undefined }
+        : null;
     });
-    setAutoMapped({});
+    w.setAutoMappedCategories?.({});
   };
 
   const handleCreateCategoryInline = async (e: React.FormEvent) => {
     e.preventDefault();
     const name = newCatName.trim();
     const group_name = newCatGroup.trim() || "Lifestyle";
-    if (!name || creatingCat) return;
+    if (!name || creatingCat || !w.isWritable) return;
     setCreatingCat(true);
     setNewCatError(null);
     try {
-      await api.createCategory({
+      const created = await api.createCategory({
         name,
         group_name,
         is_income: newCatKind === "income",
         is_transfer: newCatKind === "transfer",
       });
       await w.refreshOptions();
+      // If the newly created category matches any previously auto-mapped Monarch source name,
+      // clean up stale autoMapped/fallback state and bind cleanly to the new category ID.
+      const matchedSources = Object.keys(plan.categories).filter(
+        (src) => src.trim().toLowerCase() === created.name.trim().toLowerCase(),
+      );
+      if (matchedSources.length > 0) {
+        w.setAutoMappedCategories?.((prev) => {
+          const next = { ...prev };
+          for (const src of matchedSources) delete next[src];
+          return next;
+        });
+        w.edit((liveInput) => {
+          const nextMappings = { ...liveInput.category_mappings };
+          const nextFallbacks = { ...(liveInput.category_fallbacks ?? {}) };
+          let changed = false;
+          for (const src of matchedSources) {
+            if (nextFallbacks[src]) {
+              delete nextFallbacks[src];
+              changed = true;
+            }
+            if (nextMappings[src] === "source") {
+              nextMappings[src] = created.id;
+              changed = true;
+            }
+          }
+          return changed
+            ? {
+                category_mappings: nextMappings,
+                category_fallbacks: Object.keys(nextFallbacks).length ? nextFallbacks : undefined,
+              }
+            : null;
+        });
+      }
       setNewCatName("");
       setShowNewCat(false);
     } catch (err) {
@@ -189,14 +237,15 @@ export function CategoryStep({ w, plan }: StepProps) {
   const offerPrevious = previous && (reusable.length || previous.category_mode !== "hearth" || previous.skip_tags) &&
     !w.example && w.input.category_mode === "hearth" && !w.input.skip_tags && !Object.keys(w.input.category_mappings).length;
 
-  const autoMappedEntries = Object.values(autoMapped);
-  const autoMappedExistingCount = autoMappedEntries.filter((e) => e.kind === "existing").length;
-  const autoMappedNewCount = autoMappedEntries.filter((e) => e.kind === "new").length;
+  const activeAutoMappedEntries =
+    w.input.category_mode === "rebuild" ? [] : Object.values(autoMapped);
+  const autoMappedExistingCount = activeAutoMappedEntries.filter((e) => e.kind === "existing").length;
+  const autoMappedNewCount = activeAutoMappedEntries.filter((e) => e.kind === "new").length;
 
   return (
     <section className="migration-panel">
       <h2 tabIndex={-1}>Choose how to categorize history</h2>
-      <p>Preview changes across all dates. When your Decision provider is configured, Hearth can automatically map Monarch categories to existing Hearth categories or suggest creating new ones.</p>
+      <p>Preview changes across all dates. When your Decision provider is configured, Hearth can suggest category mappings for unmatched Monarch categories while still running your Hearth rules and merchant history first.</p>
       {offerPrevious && (
         <div className="migration-note migration-between">
           <div>
@@ -212,19 +261,20 @@ export function CategoryStep({ w, plan }: StepProps) {
         <DecisionAssist
           advisor={advisor}
           questions={decisionQuestions}
-          disabled={w.checking || w.saving}
+          categories
+          disabled={w.checking || w.saving || !w.isWritable}
           autoRun
           onRefresh={() => void w.refreshOptions()}
           onRunComplete={applyCategorySuggestions}
         />
       )}
-      {autoMappedEntries.length > 0 && (
+      {activeAutoMappedEntries.length > 0 && (
         <div className="migration-note migration-between" data-testid="category-autofill-banner">
           <span>
             <Icon name="sparkles" size={13} />{" "}
             <strong>
-              Auto-mapped {autoMappedEntries.length}{" "}
-              {autoMappedEntries.length === 1 ? "category" : "categories"}
+              Auto-mapped {activeAutoMappedEntries.length}{" "}
+              {activeAutoMappedEntries.length === 1 ? "category" : "categories"}
             </strong>
             {" "}
             ({autoMappedExistingCount} mapped to Hearth, {autoMappedNewCount} suggested as new)
@@ -232,7 +282,7 @@ export function CategoryStep({ w, plan }: StepProps) {
           <button
             type="button"
             className="btn btn-sm btn-ghost"
-            disabled={w.checking}
+            disabled={w.checking || !w.isWritable}
             onClick={undoAutoMapped}
           >
             Undo auto-map
@@ -243,7 +293,14 @@ export function CategoryStep({ w, plan }: StepProps) {
         {modes.map((mode) => (
           <label className="migration-mode" data-selected={w.input.category_mode === mode.id} key={mode.id}>
             <strong><input type="radio" name="category-mode" checked={w.input.category_mode === mode.id}
-              onChange={() => w.edit({ category_mode: mode.id })} />{mode.title}</strong>
+              onChange={() => {
+                if (mode.id === "rebuild") {
+                  w.setAutoMappedCategories?.({});
+                  w.edit({ category_mode: mode.id, category_fallbacks: undefined });
+                } else {
+                  w.edit({ category_mode: mode.id });
+                }
+              }} />{mode.title}</strong>
             <span>{mode.text}</span>
           </label>
         ))}
@@ -359,7 +416,7 @@ export function CategoryStep({ w, plan }: StepProps) {
               <option value="income">Income</option>
               <option value="transfer">Transfer</option>
             </select>
-            <button type="submit" className="btn btn-sm btn-primary" disabled={creatingCat || !newCatName.trim()}>
+            <button type="submit" className="btn btn-sm btn-primary" disabled={creatingCat || !newCatName.trim() || !w.isWritable}>
               {creatingCat ? "Adding…" : "Add category"}
             </button>
             <button type="button" className="btn btn-sm btn-ghost" onClick={() => setShowNewCat(false)} disabled={creatingCat}>
@@ -374,12 +431,20 @@ export function CategoryStep({ w, plan }: StepProps) {
         const name = source || "Uncategorized";
         const q = questionBySource.get(source);
         const ans = advisor.answer(q);
-        const currentValue = Object.hasOwn(w.input.category_mappings, source)
+        const explicitValue = Object.hasOwn(w.input.category_mappings, source)
           ? w.input.category_mappings[source]
           : "";
-        const autoEntry = autoMapped[source];
+        const fallbackValue =
+          !explicitValue &&
+          w.input.category_mode !== "rebuild" &&
+          w.input.category_fallbacks &&
+          Object.hasOwn(w.input.category_fallbacks, source)
+            ? w.input.category_fallbacks[source]
+            : "";
+        const currentValue = explicitValue || fallbackValue;
+        const autoEntry = w.input.category_mode === "rebuild" ? undefined : autoMapped[source];
         const advisoryTarget =
-          ans && ans.label !== "unsure" && ans.confidence >= 0.65
+          categoryAssistEnabled && ans && ans.label !== "unsure" && ans.confidence >= 0.65
             ? ans.label === "source"
               ? { value: "source", text: `create new “${source}”` }
               : ans.label.startsWith("cat:") && catById.get(ans.label.slice(4))
@@ -392,12 +457,12 @@ export function CategoryStep({ w, plan }: StepProps) {
             <div>
               <strong>{name}</strong>
               <p>{countLabel(count, "CSV row")}</p>
-              {autoEntry && currentValue === autoEntry.target ? (
+              {autoEntry && fallbackValue === autoEntry.target && !explicitValue ? (
                 <div style={{ fontSize: 11.5, color: "var(--accent)", marginTop: 2 }}>
                   <Icon name="sparkles" size={11} />{" "}
                   {autoEntry.kind === "new"
                     ? `Decision API suggested creating “${autoEntry.label}”`
-                    : `Decision API mapped to ${autoEntry.label}`}{" "}
+                    : `Decision API mapped fallback to ${autoEntry.label}`}{" "}
                   · {confidence({ label: autoEntry.target, confidence: autoEntry.confidence })}
                 </div>
               ) : advisoryTarget && currentValue !== advisoryTarget.value ? (
@@ -408,13 +473,17 @@ export function CategoryStep({ w, plan }: StepProps) {
                   <button
                     type="button"
                     className="migration-link"
+                    disabled={!w.isWritable}
                     onClick={() => {
-                      manualOverridesRef.current.add(source);
+                      markCategoryCleared(source);
+                      const nextFallbacks = { ...(w.input.category_fallbacks ?? {}) };
+                      delete nextFallbacks[source];
                       w.edit({
                         category_mappings: {
                           ...w.input.category_mappings,
                           [source]: advisoryTarget.value,
                         },
+                        category_fallbacks: Object.keys(nextFallbacks).length ? nextFallbacks : undefined,
                       });
                     }}
                   >
@@ -424,19 +493,25 @@ export function CategoryStep({ w, plan }: StepProps) {
               ) : null}
             </div>
             <select className="select" aria-label={"Category for " + name}
+              disabled={!w.isWritable}
               value={currentValue}
               onChange={(e) => {
-                manualOverridesRef.current.add(source);
-                setAutoMapped((prev) => {
+                markCategoryCleared(source);
+                w.setAutoMappedCategories?.((prev) => {
                   if (!prev[source]) return prev;
                   const next = { ...prev };
                   delete next[source];
                   return next;
                 });
                 const mappings = { ...w.input.category_mappings };
+                const fallbacks = { ...(w.input.category_fallbacks ?? {}) };
+                delete fallbacks[source];
                 if (e.target.value) mappings[source] = e.target.value;
                 else delete mappings[source];
-                w.edit({ category_mappings: mappings });
+                w.edit({
+                  category_mappings: mappings,
+                  category_fallbacks: Object.keys(fallbacks).length ? fallbacks : undefined,
+                });
               }}>
               <option value="">Use selected method</option>
               {source && <option value="source">Keep / create “{source}”</option>}

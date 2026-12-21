@@ -119,6 +119,8 @@ pub(super) struct MigrationInput {
     mappings: BTreeMap<String, Mapping>,
     category_mode: CategoryMode,
     category_mappings: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    category_fallbacks: BTreeMap<String, String>,
     recategorize_matches: bool,
     mark_categorized_reviewed: bool,
     skip_tags: bool,

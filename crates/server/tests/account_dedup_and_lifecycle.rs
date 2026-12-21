@@ -14527,6 +14527,77 @@ async fn account_type_edit_locks_against_sync_and_decision_api_suggests_differen
         "subsequent SimpleFIN sync must preserve user-corrected account_type"
     );
 
+    // 3b. H1 + M4 regression:
+    //     - Locking a brokerage-institution account to `checking` must survive BOTH sync AND
+    //       categorization self-heal (`categorize.rs` must respect `account_type_locks`).
+    //     - Renaming a synced account to a private/address nickname must NEVER leak that custom
+    //       nickname to the Decision API (`provider_name` is strictly preferred).
+    {
+        let db = state.lock_db().unwrap();
+        let now = "2026-12-20T00:00:00Z";
+        db.conn()
+            .execute(
+                "INSERT INTO accounts (id, connection_id, external_id, owner_user_id, visibility, name, provider_name, is_name_custom, institution_name, account_type, currency, mask, current_balance_cents, is_manual, is_hidden, created_at, updated_at)
+                 VALUES ('acct-better-lock', ?1, 'ACT-better-lock', ?3, 'shared', 'Joint Cash', 'Joint Cash', 0, 'Betterment - MemberA', 'investment', 'USD', '9911', 50000, 0, 0, ?2, ?2)",
+                rusqlite::params![&conn_id, now, &admin_id],
+            )
+            .unwrap();
+    }
+    let (st, _, locked_chk) = send_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/accounts/acct-better-lock",
+        Some(&cookie_admin),
+        Some(json!({
+            "account_type": "checking",
+            "name": "Secret Therapy 742 Evergreen Terrace"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{locked_chk}");
+    assert_eq!(locked_chk["account_type"], "checking");
+
+    // Trigger categorization pipeline directly (which runs the brokerage self-heal loop).
+    let (st, _, cat_run) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/transactions/categorize",
+        Some(&cookie_admin),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cat_run}");
+    let (st, _, accts_post_heal) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let better_after = accts_post_heal
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "acct-better-lock")
+        .unwrap();
+    assert_eq!(
+        better_after["account_type"], "checking",
+        "categorize.rs self-heal must respect account_type_locks"
+    );
+
+    seen_bodies.lock().unwrap().clear();
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts/type-suggestions",
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    for body in seen_bodies.lock().unwrap().iter() {
+        let s = body["context"].to_string().to_lowercase();
+        assert!(
+            !s.contains("therapy") && !s.contains("evergreen"),
+            "custom nickname / street address must NEVER be sent when provider_name exists: {s}"
+        );
+    }
+
     // 4. Retyping a loan linked to a tracked asset unlinks asset_links cleanly,
     //    and retyping a tracked physical asset itself is rejected (400).
     {
@@ -14754,6 +14825,93 @@ async fn category_crud_reassignment_privacy_and_monarch_category_decisions() {
             .unwrap();
         assert!(undone.is_some(), "op_log referencing deleted category must be invalidated");
     }
+
+    // 3b. H3 regression:
+    //     - Deleting a transfer category without replacement clears user_locked_category and unpaired is_transfer.
+    //     - Deleting a category referenced in monarch_import_changes.before_json returns 409 Conflict.
+    let (st, _, xfer_cat) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/categories",
+        Some(&cookie_admin),
+        Some(json!({ "name": "Custom Transfer", "group_name": "Transfers", "is_transfer": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{xfer_cat}");
+    let xfer_cat_id = xfer_cat["id"].as_str().unwrap().to_string();
+    {
+        let db = state.lock_db().unwrap();
+        let now = "2026-12-20T00:00:00Z";
+        db.conn()
+            .execute(
+                "INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, currency, merchant_name, raw_name, category_id, user_locked_category, is_pending, is_reviewed, is_hidden, is_transfer, notes, created_at, updated_at)
+                 VALUES ('tx-xfer-del', 'acct-cat-1', 'fp-xfer-del', '2026-12-11', -2000, 'USD', 'Internal', 'INTERNAL', ?1, 1, 0, 0, 0, 1, '', ?2, ?2)",
+                rusqlite::params![&xfer_cat_id, now],
+            )
+            .unwrap();
+    }
+    let (st, _, del_xfer) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/categories/{xfer_cat_id}"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_xfer}");
+    {
+        let db = state.lock_db().unwrap();
+        let (cat_id, locked, is_xfer): (Option<String>, i64, i64) = db
+            .conn()
+            .query_row(
+                "SELECT category_id, user_locked_category, is_transfer FROM transactions WHERE id = 'tx-xfer-del'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(cat_id, None);
+        assert_eq!(locked, 0, "uncategorized tx must clear stale user_locked_category");
+        assert_eq!(is_xfer, 0, "unpaired tx from deleted transfer category must clear stale is_transfer");
+    }
+
+    // Category referenced in monarch_import_changes.before_json cannot be deleted (409).
+    let (st, _, monarch_cat) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/categories",
+        Some(&cookie_admin),
+        Some(json!({ "name": "Monarch Snapshot Cat", "group_name": "Misc" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{monarch_cat}");
+    let monarch_cat_id = monarch_cat["id"].as_str().unwrap().to_string();
+    {
+        let db = state.lock_db().unwrap();
+        let now = "2026-12-20T00:00:00Z";
+        db.conn()
+            .execute(
+                "INSERT INTO monarch_imports (id, user_id, version, updated_at, name, file_count, summary_json)
+                 VALUES ('imp-cat-guard', ?1, 1, ?2, 'Export', 1, '{}')",
+                rusqlite::params![&admin_id, now],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO monarch_import_changes (import_id, entity, key1, key2, before_json)
+                 VALUES ('imp-cat-guard', 'transactions', 'tx-cat-1', '', ?1)",
+                [json!({ "category_id": monarch_cat_id }).to_string()],
+            )
+            .unwrap();
+    }
+    let (st, _, monarch_del_err) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/categories/{monarch_cat_id}"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{monarch_del_err}");
 
     // 4. Monarch Decision API category mapping (`kind: "category"`):
     //    maps "Coffee Shops" -> existing "Dining & Drinks" ("cat:<id>") and "Childcare" -> "source" ("create_new").

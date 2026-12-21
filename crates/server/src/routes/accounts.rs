@@ -286,6 +286,15 @@ async fn update_account(
         (existing.name.clone(), existing.is_name_custom, existing.provider_name.clone())
     };
     let account_type = req.account_type.unwrap_or(existing.account_type);
+    if !assets::is_asset(&existing)
+        && account_type == AccountType::Other
+        && hearth_core::types::AssetKind::from_subtype(existing.account_subtype.as_deref())
+            .is_some()
+    {
+        return Err(ApiError::bad_request(
+            "Use Add asset to record a tracked physical asset.",
+        ));
+    }
     let type_changed = account_type != existing.account_type;
     let visibility = req.visibility.unwrap_or(existing.visibility);
     let is_hidden = req.is_hidden.unwrap_or(existing.is_hidden);
@@ -831,9 +840,9 @@ async fn update_category(
     Path(id): Path<String>,
     Json(req): Json<UpdateCategoryRequest>,
 ) -> ApiResult<Json<Category>> {
-    let db = state.lock_db()?;
-    let existing = db
-        .conn()
+    let mut db = state.lock_db()?;
+    let tx = db.conn_mut().transaction()?;
+    let existing = tx
         .query_row(
             "SELECT id, group_name, name, icon, color, is_income, is_transfer, is_system, sort_order
              FROM categories WHERE id = ?1",
@@ -868,7 +877,7 @@ async fn update_category(
         ));
     }
 
-    let duplicate: bool = db.conn().query_row(
+    let duplicate: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM categories WHERE id != ?1 AND lower(trim(name)) = lower(?2))",
         rusqlite::params![&id, &next_name],
         |r| r.get(0),
@@ -896,7 +905,7 @@ async fn update_category(
         ..existing
     };
 
-    db.conn().execute(
+    tx.execute(
         "UPDATE categories
          SET group_name = ?1, name = ?2, icon = ?3, color = ?4,
              is_income = ?5, is_transfer = ?6, sort_order = ?7
@@ -913,6 +922,22 @@ async fn update_category(
         ],
     )?;
 
+    if updated.is_transfer != existing.is_transfer {
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE transactions
+             SET is_transfer = CASE
+                     WHEN ?1 = 1 THEN 1
+                     WHEN transfer_pair_id IS NULL THEN 0
+                     ELSE is_transfer
+                 END,
+                 updated_at = ?2
+             WHERE category_id = ?3",
+            rusqlite::params![i32::from(updated.is_transfer), &now, &id],
+        )?;
+    }
+
+    tx.commit()?;
     Ok(Json(updated))
 }
 
@@ -966,20 +991,50 @@ async fn delete_category(
         ));
     }
 
-    if let Some(ref rep_id) = replacement {
-        let rep_exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM categories WHERE id = ?1)",
-            [rep_id],
-            |r| r.get(0),
-        )?;
-        if !rep_exists {
+    // Protect Monarch import rollback journals: deleting a category referenced in a saved
+    // import's before_json (or created by it) would cause a foreign-key error on Purge.
+    let in_monarch_journal: bool = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM monarch_import_changes
+             WHERE (entity = 'categories' AND key1 = ?1)
+                OR (
+                    entity = 'transactions'
+                    AND before_json IS NOT NULL
+                    AND (
+                        json_extract(before_json, '$.category_id') = ?1
+                        OR json_extract(before_json, '$.ai_suggested_category_id') = ?1
+                    )
+                )
+         )",
+        [&id],
+        |r| r.get(0),
+    )?;
+    if in_monarch_journal {
+        return Err(ApiError::conflict(
+            "A saved Monarch import references this category for rollback; forget that import before deleting this category.",
+        ));
+    }
+
+    let replacement_is_transfer: Option<bool> = if let Some(ref rep_id) = replacement {
+        let rep_transfer: Option<i64> = tx
+            .query_row(
+                "SELECT is_transfer FROM categories WHERE id = ?1",
+                [rep_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(flag) = rep_transfer else {
             return Err(ApiError::not_found(format!(
                 "replacement category '{rep_id}' not found"
             )));
-        }
-    }
+        };
+        Some(flag != 0)
+    } else {
+        None
+    };
 
     let reassigned_transactions = if let Some(ref rep_id) = replacement {
+        let rep_is_transfer = i32::from(replacement_is_transfer.unwrap_or(false));
         // Count only transactions visible to the caller so private counts are never disclosed.
         let visible_count: usize = tx.query_row(
             "SELECT COUNT(*) FROM transactions t
@@ -990,8 +1045,16 @@ async fn delete_category(
             |r| r.get::<_, i64>(0),
         )? as usize;
         tx.execute(
-            "UPDATE transactions SET category_id = ?1, updated_at = ?2 WHERE category_id = ?3",
-            rusqlite::params![rep_id, &now, &id],
+            "UPDATE transactions
+             SET category_id = ?1,
+                 is_transfer = CASE
+                     WHEN ?2 = 1 THEN 1
+                     WHEN transfer_pair_id IS NULL THEN 0
+                     ELSE is_transfer
+                 END,
+                 updated_at = ?3
+             WHERE category_id = ?4",
+            rusqlite::params![rep_id, rep_is_transfer, &now, &id],
         )?;
         tx.execute(
             "UPDATE transactions SET ai_suggested_category_id = ?1, updated_at = ?2 WHERE ai_suggested_category_id = ?3",
@@ -1003,6 +1066,16 @@ async fn delete_category(
         )?;
         visible_count
     } else {
+        // Leaving transactions uncategorized: clear stale user_locked_category so auto-categorization
+        // can re-evaluate them, and clear stale unpaired is_transfer flags from a deleted transfer category.
+        tx.execute(
+            "UPDATE transactions
+             SET user_locked_category = 0,
+                 is_transfer = CASE WHEN transfer_pair_id IS NULL THEN 0 ELSE is_transfer END,
+                 updated_at = ?1
+             WHERE category_id = ?2",
+            rusqlite::params![&now, &id],
+        )?;
         0
     };
 
@@ -1128,12 +1201,46 @@ const ACCOUNT_TYPE_REVIEW_LABELS: &[&str] = &[
     "unsure",
 ];
 
-fn redact_account_words(value: &str) -> String {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return String::new();
+const ACCOUNT_REVIEW_STREET_SUFFIXES: &[&str] = &[
+    "dr", "drive", "st", "street", "ave", "avenue", "rd", "road", "ln", "lane", "ct", "court",
+    "way", "blvd", "boulevard", "pl", "place", "cir", "circle", "trl", "trail", "pkwy",
+    "parkway", "ter", "terrace", "loop", "stream", "creek", "ridge", "hollow", "run", "crossing",
+    "xing", "bend", "cove", "cv", "point", "pt", "pointe", "path", "row", "walk", "heights",
+    "hts", "pass", "view", "plaza", "square", "sq", "highway", "hwy", "route", "rte", "freeway",
+    "fwy", "expressway", "expy", "turnpike", "tpke", "pike", "alley", "aly", "glen", "gln",
+    "grove", "grv", "meadow", "mdw", "hill", "hl", "hills", "hls", "knoll", "knl", "landing",
+    "lndg", "manor", "mnr", "trace", "trce", "valley", "vly", "vista", "vis", "estates", "est",
+    "commons", "cmn", "bypass", "byp", "causeway", "cswy", "driveway", "promenade", "esplanade",
+    "mews", "crescent", "cres", "gardens", "gdns", "green", "grn", "harbor", "hbr", "isle",
+    "lake", "lk", "lodge", "ldg", "mount", "mt", "orchard", "orch", "overlook", "ovlk", "plains",
+    "plns", "prairie", "ranch", "rnch", "rapids", "rpds", "shore", "shr", "shores", "shrs",
+    "spring", "spg", "springs", "spgs", "spur", "summit", "smt", "track", "trak", "viaduct",
+    "village", "vlg", "wells", "wls",
+];
+
+const ACCOUNT_REVIEW_PROPERTY_PREFIXES: &[&str] = &[
+    "home", "house", "condo", "property", "rental", "residence", "townhome", "townhouse",
+    "duplex", "cabin", "cottage", "villa", "apartment", "apt", "unit", "lot", "primary",
+    "vacation",
+];
+
+fn is_street_number_tok(token: &str) -> bool {
+    if matches!(token, "401k" | "403b" | "457b") {
+        return false;
     }
-    // Never send street addresses (leading street number + alphabetic street name).
+    let digits = token.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if !(1..=6).contains(&digits) {
+        return false;
+    }
+    let tail = &token[digits..];
+    tail.is_empty() || (tail.len() <= 2 && tail.bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
+fn looks_like_street_address(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
     let leading_digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
     if (1..=6).contains(&leading_digits)
         && trimmed
@@ -1142,9 +1249,72 @@ fn redact_account_words(value: &str) -> String {
             .is_some_and(|b| b.is_ascii_whitespace())
         && trimmed[leading_digits..].chars().any(char::is_alphabetic)
     {
+        return true;
+    }
+    let tokens: Vec<String> = trimmed
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    for (i, token) in tokens.iter().enumerate() {
+        if is_street_number_tok(token) {
+            let end = (i + 7).min(tokens.len());
+            if tokens[i + 1..end]
+                .iter()
+                .any(|next| ACCOUNT_REVIEW_STREET_SUFFIXES.contains(&next.as_str()))
+            {
+                return true;
+            }
+            if i > 0
+                && tokens[..i]
+                    .iter()
+                    .any(|prev| ACCOUNT_REVIEW_PROPERTY_PREFIXES.contains(&prev.as_str()))
+                && tokens[i + 1..]
+                    .iter()
+                    .any(|next| next.chars().all(char::is_alphabetic) && next.chars().count() >= 2)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn strip_parens_and_member_suffix(value: &str) -> String {
+    let mut no_parens = String::with_capacity(value.len());
+    let mut depth = 0usize;
+    for ch in value.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                no_parens.push(' ');
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                no_parens.push(' ');
+            }
+            _ if depth == 0 => no_parens.push(ch),
+            _ => {}
+        }
+    }
+    no_parens
+        .split(" - ")
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(no_parens.trim())
+        .to_string()
+}
+
+fn redact_account_words(value: &str) -> String {
+    if looks_like_street_address(value) {
         return String::new();
     }
-    trimmed
+    let stripped = strip_parens_and_member_suffix(value);
+    if stripped.is_empty() || looks_like_street_address(&stripped) {
+        return String::new();
+    }
+    stripped
         .split_whitespace()
         .filter(|s| !s.contains(['@', '/', '\\', ':', '=']))
         .flat_map(|s| s.split(|c: char| !c.is_alphanumeric()))
@@ -1164,32 +1334,7 @@ fn redact_account_words(value: &str) -> String {
 }
 
 fn redact_institution_words(value: &str) -> String {
-    // Strip parenthetical login notes (e.g. "(Login with App Password)") and trailing
-    // household member suffixes (e.g. "Chase Bank - Kim") before word redaction so
-    // personal names are never sent to external Decision providers.
-    let mut no_parens = String::with_capacity(value.len());
-    let mut depth = 0usize;
-    for ch in value.chars() {
-        match ch {
-            '(' => {
-                depth += 1;
-                no_parens.push(' ');
-            }
-            ')' => {
-                depth = depth.saturating_sub(1);
-                no_parens.push(' ');
-            }
-            _ if depth == 0 => no_parens.push(ch),
-            _ => {}
-        }
-    }
-    let primary_segment = no_parens
-        .split(" - ")
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(no_parens.trim());
-    redact_account_words(primary_segment)
+    redact_account_words(value)
 }
 
 fn parse_reviewed_account_type(label: &str) -> Option<AccountType> {
@@ -1364,11 +1509,13 @@ async fn suggest_account_types(
     let mut keys: Vec<Option<String>> = Vec::with_capacity(candidates.len());
 
     for (acct, has_tx) in &candidates {
+        // Strictly prefer bank-reported provider_name when present so custom user nicknames
+        // (which may contain personal labels) are never sent to external Decision providers.
         let product_src = acct
             .provider_name
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty() && !acct.is_name_custom)
+            .filter(|s| !s.is_empty())
             .unwrap_or(acct.name.as_str());
         let product = redact_account_words(product_src);
         let institution = redact_institution_words(&acct.institution_name);

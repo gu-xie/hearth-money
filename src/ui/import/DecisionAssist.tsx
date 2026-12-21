@@ -288,10 +288,11 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
 
 export type Advisor = ReturnType<typeof useDecisionAssist>;
 
-export function DecisionAssist({ advisor, questions, accounts = false, disabled, autoRun = true, skippedStatementCount = 0, onRefresh, onRunStart, onRunComplete }: {
+export function DecisionAssist({ advisor, questions, accounts = false, categories = false, disabled, autoRun = true, skippedStatementCount = 0, onRefresh, onRunStart, onRunComplete }: {
   advisor: Advisor;
   questions: ReviewQuestion[];
   accounts?: boolean;
+  categories?: boolean;
   disabled: boolean;
   autoRun?: boolean;
   skippedStatementCount?: number;
@@ -407,13 +408,15 @@ export function DecisionAssist({ advisor, questions, accounts = false, disabled,
       {reviewed > 0 && <p>{countLabel(suggested, "suggestion")} · {reviewed - suggested} unsure across {countLabel(reviewed, "unique question")}.</p>}
       <p>{accounts
         ? "Uses account labels, institution, type, subtype, balance sign and activity clues to classify types, flip debt balance signs, and suggest closing dates on new manual accounts. You can undo auto-fill in one click."
-        : "Compares merchant names and days apart for eligible pairs with equal signed amounts. The current filters limit which pairs are checked."}</p>
+        : categories
+          ? "Maps imported category labels and flow direction against your existing Hearth categories, or suggests creating a new category when none fits. Local Hearth rules and reviewed merchant history still run first in Hearth mode."
+          : "Compares merchant names and days apart for eligible pairs with equal signed amounts. The current filters limit which pairs are checked."}</p>
       {skippedStatementCount > 0 && <p>{countLabel(skippedStatementCount, "row")} using Original Statement text {skippedStatementCount === 1 ? "is" : "are"} excluded from this batch and kept for manual review.</p>}
       {samples.length > 0 && <p>Sample preview (digits redacted): {samples.join(" · ")}{ask.length > samples.length ? " · +" + (ask.length - samples.length) + " more" : ""}</p>}
       <p>Numeric identifiers are stripped. No amounts, dates, notes or files are sent to the provider. {provider.demo ? "The demo stays on this device." : "The provider may charge for requests."} {accounts ? "Existing accounts are never modified." : "Suggestions never change your ledger."}</p>
       <div className="migration-inline">
         {!!ask.length && <button type="button" className="btn btn-sm" disabled={disabled} onClick={startRun}>
-          {accounts ? "Classify & prefill " : "Check "}{countLabel(ask.length, "question")}
+          {accounts ? "Classify & prefill " : categories ? "Suggest mappings for " : "Check "}{countLabel(ask.length, "question")}
         </button>}
         <button type="button" className="migration-link" onClick={closeDisclosure}>{ask.length ? "Cancel" : "Close"}</button>
       </div>

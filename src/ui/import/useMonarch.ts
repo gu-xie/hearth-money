@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError } from "../../contracts/api";
 import type { AccountMapping, MonarchAccount, MonarchFile, MonarchInput, MonarchOptions, MonarchPreview, MonarchReceipt } from "../../contracts/monarch";
-import type { AutoFillAccountEntry, ClearedField, ImportProgress, MonarchStep, ReviewQueue, SavedImport } from "../../contracts/monarch";
+import type { AutoFillAccountEntry, AutoMappedCategoryEntry, ClearedField, ImportProgress, MonarchStep, ReviewQueue, SavedImport } from "../../contracts/monarch";
 import { useImportDraft } from "./useImportDraft";
 import { dict, proposedInput, reviewKey, setOwn, stripAutoFilledEvidence } from "./accountReview";
 import type { Connection, SyncSettings } from "../../contracts/types";
@@ -96,10 +96,14 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
   const [reviewed, setReviewed] = useState(new Map<string, string>());
   const [autoFilled, setAutoFilled] = useState<Record<string, AutoFillAccountEntry>>({});
   const [clearedFields, setClearedFields] = useState<Record<string, ClearedField[]>>({});
+  const [autoMappedCategories, setAutoMappedCategories] = useState<Record<string, AutoMappedCategoryEntry>>({});
+  const [clearedCategories, setClearedCategories] = useState<string[]>([]);
   const inputRef = useRef<MonarchInput>(input);
   const reviewedRef = useRef<Map<string, string>>(reviewed);
   const autoFilledRef = useRef<Record<string, AutoFillAccountEntry>>(autoFilled);
   const clearedFieldsRef = useRef<Record<string, ClearedField[]>>(clearedFields);
+  const autoMappedCategoriesRef = useRef<Record<string, AutoMappedCategoryEntry>>(autoMappedCategories);
+  const clearedCategoriesRef = useRef<string[]>(clearedCategories);
   const previewRef = useRef<MonarchPreview | null>(preview);
   const exampleRef = useRef<boolean>(example);
   const setInputSync = useCallback((next: MonarchInput) => {
@@ -128,6 +132,22 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     const next = typeof updater === "function" ? updater(clearedFieldsRef.current) : updater;
     clearedFieldsRef.current = next;
     setClearedFields(next);
+  }, []);
+  const setAutoMappedCategoriesSync = useCallback((
+    updater:
+      | Record<string, AutoMappedCategoryEntry>
+      | ((prev: Record<string, AutoMappedCategoryEntry>) => Record<string, AutoMappedCategoryEntry>),
+  ) => {
+    const next = typeof updater === "function" ? updater(autoMappedCategoriesRef.current) : updater;
+    autoMappedCategoriesRef.current = next;
+    setAutoMappedCategories(next);
+  }, []);
+  const setClearedCategoriesSync = useCallback((
+    updater: string[] | ((prev: string[]) => string[]),
+  ) => {
+    const next = typeof updater === "function" ? updater(clearedCategoriesRef.current) : updater;
+    clearedCategoriesRef.current = next;
+    setClearedCategories(next);
   }, []);
   const setPreviewSync = useCallback((next: MonarchPreview | null) => {
     previewRef.current = next;
@@ -181,7 +201,9 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     } : {}),
     ...(Object.keys(autoFilled).length ? { auto_filled: autoFilled } : {}),
     ...(Object.keys(clearedFields).length ? { cleared_fields: clearedFields } : {}),
-  }), [step, reviewed, input.mappings, preview, currentAccount, queue, autoFilled, clearedFields]);
+    ...(Object.keys(autoMappedCategories).length ? { auto_mapped_categories: autoMappedCategories } : {}),
+    ...(clearedCategories.length ? { cleared_categories: clearedCategories } : {}),
+  }), [step, reviewed, input.mappings, preview, currentAccount, queue, autoFilled, clearedFields, autoMappedCategories, clearedCategories]);
   const draft = useImportDraft(input, progress,
     Boolean(options.saved_imports && !example && !draftOptOut && isWritable && input.files.length && !input.attach && step !== "done"),
     !checking && !stale && !saving && !!preview,
@@ -360,6 +382,8 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     setReviewedSync(new Map());
     setAutoFilledSync({});
     setClearedFieldsSync({});
+    setAutoMappedCategoriesSync({});
+    setClearedCategoriesSync([]);
     setResume(null);
     setError("");
     setReceipt(null);
@@ -384,6 +408,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
       ...original,
       mappings: dict(original.mappings),
       category_mappings: dict(original.category_mappings),
+      ...(original.category_fallbacks ? { category_fallbacks: dict(original.category_fallbacks) } : {}),
       resolutions: { ...original.resolutions },
     };
     const confirmations = new Map(Object.entries(cursor.reviewed ?? {}));
@@ -419,6 +444,14 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
       restored.category_mappings[name] = "review";
       orphaned = true;
     }
+    if (restored.category_fallbacks) {
+      for (const [name, target] of Object.entries(restored.category_fallbacks)) {
+        if (["source", "review"].includes(target) || categories.has(target)) continue;
+        delete restored.category_fallbacks[name];
+        orphaned = true;
+      }
+      if (!Object.keys(restored.category_fallbacks).length) delete restored.category_fallbacks;
+    }
     const changed = orphaned ? "A saved account or category is no longer available. Confirm the refreshed destinations and check categories left for review. " : "";
     if (completed) {
       // A correction pass is a fresh preview against the live ledger. Do not
@@ -443,6 +476,15 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
       if (orphanedAccounts.has(name) || !fields?.length) continue;
       setOwn(restoredClearedFields, name, [...fields]);
     }
+    const restoredAutoMappedCategories = dict<AutoMappedCategoryEntry>();
+    for (const [name, entry] of Object.entries(cursor.auto_mapped_categories ?? {})) {
+      if (!entry) continue;
+      if (entry.kind === "existing" && !categories.has(entry.target)) continue;
+      setOwn(restoredAutoMappedCategories, name, entry);
+    }
+    const restoredClearedCategories = Array.isArray(cursor.cleared_categories)
+      ? [...cursor.cleared_categories]
+      : [];
     const restoredProgress: ImportProgress = {
       ...cursor,
       step: orphaned ? "accounts" : cursor.step,
@@ -454,12 +496,20 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     else delete restoredProgress.auto_filled;
     if (Object.keys(restoredClearedFields).length) restoredProgress.cleared_fields = restoredClearedFields;
     else delete restoredProgress.cleared_fields;
+    if (Object.keys(restoredAutoMappedCategories).length) {
+      restoredProgress.auto_mapped_categories = restoredAutoMappedCategories;
+    } else delete restoredProgress.auto_mapped_categories;
+    if (restoredClearedCategories.length) {
+      restoredProgress.cleared_categories = restoredClearedCategories;
+    } else delete restoredProgress.cleared_categories;
     // Establish semantic baseline on restore when nothing was orphaned so
     // reopening an unchanged draft triggers zero writes and zero 409 conflicts.
     draft.reset(saved.draft, restored.files, orphaned ? undefined : { input: restored, progress: restoredProgress });
     setReviewedSync(confirmations);
     setAutoFilledSync(restoredAutoFilled);
     setClearedFieldsSync(restoredClearedFields);
+    setAutoMappedCategoriesSync(restoredAutoMappedCategories);
+    setClearedCategoriesSync(restoredClearedCategories);
     if (changed) setNotice(changed);
     for (const name of cursor.automatic ?? []) {
       if (Object.hasOwn(restored.mappings, name)) automatic.current.add(restored.mappings[name]);
@@ -559,6 +609,8 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     isReviewed, confirmAccount, confirmAccounts, accountsReviewed, draft, draftOptOut, autosaveActive,
     autoFilled, setAutoFilled: setAutoFilledSync,
     clearedFields, setClearedFields: setClearedFieldsSync,
+    autoMappedCategories, setAutoMappedCategories: setAutoMappedCategoriesSync,
+    clearedCategories, setClearedCategories: setClearedCategoriesSync,
     continueWithoutDraft: () => {
       if (draft.stamp) return;
       setDraftOptOut(true);

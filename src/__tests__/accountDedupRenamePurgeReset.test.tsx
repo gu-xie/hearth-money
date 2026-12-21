@@ -613,7 +613,7 @@ describe("Account rename, joint-account dedup links, connection purge, and Reset
     await waitFor(() => expect(manager).not.toHaveTextContent("Pet Care"));
   });
 
-  it("Monarch CategoryStep auto-maps categories and suggests new categories via Decision API with Undo", async () => {
+  it("Monarch CategoryStep auto-maps category fallbacks via Decision API, persists Undo across remount, and gates sample/rebuild modes", async () => {
     const reviewSpy = vi.spyOn(api, "reviewMonarch").mockResolvedValue([
       { label: "cat:cat-dining", confidence: 0.96 },
       { label: "source", confidence: 0.93 },
@@ -630,12 +630,27 @@ describe("Account rename, joint-account dedup links, connection purge, and Reset
       resolutions: {},
       omitted_rows: [],
     };
+    let autoMappedState: Record<string, { target: string; confidence: number; kind: "existing" | "new"; label: string }> = {};
+    let clearedState: string[] = [];
+
     const editSpy = vi.fn((patchOrUpdater: unknown) => {
       const patch =
         typeof patchOrUpdater === "function"
           ? (patchOrUpdater as (i: MonarchInput) => Partial<MonarchInput> | null)(currentInput)
           : (patchOrUpdater as Partial<MonarchInput>);
       if (patch) currentInput = { ...currentInput, ...patch };
+    });
+    const setAutoMappedSpy = vi.fn((updater: unknown) => {
+      autoMappedState =
+        typeof updater === "function"
+          ? (updater as (p: typeof autoMappedState) => typeof autoMappedState)(autoMappedState)
+          : (updater as typeof autoMappedState);
+    });
+    const setClearedSpy = vi.fn((updater: unknown) => {
+      clearedState =
+        typeof updater === "function"
+          ? (updater as (p: string[]) => string[])(clearedState)
+          : (updater as string[]);
     });
 
     const plan: MonarchPreview = {
@@ -706,74 +721,98 @@ describe("Account rename, joint-account dedup links, connection purge, and Reset
       },
     };
 
-    const mockWizard = {
-      input: currentInput,
-      checking: false,
-      saving: false,
-      stale: false,
-      example: false,
-      isWritable: true,
-      previousChoices: null,
-      options: {
-        accounts: [],
-        categories: [
-          {
-            id: "cat-dining",
-            group_name: "Food",
-            name: "Dining & Drinks",
-            icon: "utensils",
-            color: "#e67e22",
-            is_income: false,
-            is_transfer: false,
-            is_system: true,
-            sort_order: 10,
+    const makeWizard = (overrides: Partial<Wizard> = {}) =>
+      ({
+        input: currentInput,
+        checking: false,
+        saving: false,
+        stale: false,
+        example: false,
+        isWritable: true,
+        previousChoices: null,
+        autoMappedCategories: autoMappedState,
+        setAutoMappedCategories: setAutoMappedSpy,
+        clearedCategories: clearedState,
+        setClearedCategories: setClearedSpy,
+        options: {
+          accounts: [],
+          categories: [
+            {
+              id: "cat-dining",
+              group_name: "Food",
+              name: "Dining & Drinks",
+              icon: "utensils",
+              color: "#e67e22",
+              is_income: false,
+              is_transfer: false,
+              is_system: true,
+              sort_order: 10,
+            },
+            {
+              id: "cat-groceries",
+              group_name: "Food",
+              name: "Groceries",
+              icon: "tag",
+              color: "#46c392",
+              is_income: false,
+              is_transfer: false,
+              is_system: true,
+              sort_order: 20,
+            },
+          ],
+          manual_ids: [],
+          decision_review: {
+            revision: "dec-cat-rev-1",
+            providers: ["local (on this device)"],
+            mode: "single" as const,
+            minimum: 0.9,
+            demo: false,
+            category_mapping: true,
           },
-          {
-            id: "cat-groceries",
-            group_name: "Food",
-            name: "Groceries",
-            icon: "tag",
-            color: "#46c392",
-            is_income: false,
-            is_transfer: false,
-            is_system: true,
-            sort_order: 20,
-          },
-        ],
-        manual_ids: [],
-        decision_review: {
-          revision: "dec-cat-rev-1",
-          providers: ["local (on this device)"],
-          mode: "single" as const,
-          minimum: 0.9,
-          demo: false,
-          category_mapping: true,
         },
-      },
-      edit: editSpy,
-      setStep: vi.fn(),
-      refreshOptions: vi.fn().mockResolvedValue(undefined),
-    } as unknown as Wizard;
+        edit: editSpy,
+        setStep: vi.fn(),
+        refreshOptions: vi.fn().mockResolvedValue(undefined),
+        ...overrides,
+      }) as unknown as Wizard;
 
-    render(<CategoryStep w={mockWizard} plan={plan} />);
+    // 1. Sample mode (`example: true`) must NOT call reviewMonarch.
+    const sampleRender = render(<CategoryStep w={makeWizard({ example: true })} plan={plan} />);
+    expect(reviewSpy).not.toHaveBeenCalled();
+    sampleRender.unmount();
 
+    // 2. Normal writable Hearth mode writes Decision suggestions into `category_fallbacks`
+    //    (leaving `category_mappings` empty so Hearth rules & history still run first).
+    const firstRender = render(<CategoryStep w={makeWizard()} plan={plan} />);
     await waitFor(() => expect(reviewSpy).toHaveBeenCalledTimes(1));
-    // Exact-match "Groceries" is skipped; only "Coffee Shops" and "Childcare" are sent.
     const [, sentQuestions] = reviewSpy.mock.calls[0];
     expect(sentQuestions).toEqual([
       { kind: "category", source: "Coffee Shops", direction: "outflow" },
       { kind: "category", source: "Childcare", direction: "outflow" },
     ]);
 
-    const banner = await screen.findByTestId("category-autofill-banner");
-    expect(banner).toHaveTextContent(/Auto-mapped 2 categories/i);
-    expect(banner).toHaveTextContent(/1 mapped to Hearth, 1 suggested as new/i);
-    expect(currentInput.category_mappings).toEqual({
+    expect(currentInput.category_mappings).toEqual({});
+    expect(currentInput.category_fallbacks).toEqual({
       "Coffee Shops": "cat-dining",
       Childcare: "source",
     });
 
+    // Re-render with updated lifted wizard state so banner displays and Undo works.
+    firstRender.rerender(<CategoryStep w={makeWizard()} plan={plan} />);
+    const banner = await screen.findByTestId("category-autofill-banner");
+    expect(banner).toHaveTextContent(/Auto-mapped 2 categories/i);
+    expect(banner).toHaveTextContent(/1 mapped to Hearth, 1 suggested as new/i);
+
     fireEvent.click(screen.getByRole("button", { name: /Undo auto-map/i }));
+    expect(currentInput.category_fallbacks).toBeUndefined();
+    expect(clearedState).toEqual(["Coffee Shops", "Childcare"]);
+    firstRender.unmount();
+
+    // 3. Remounting Step 3 with persisted `clearedCategories` must NOT re-apply undone mappings.
+    const remount = render(<CategoryStep w={makeWizard()} plan={plan} />);
+    await waitFor(() => expect(reviewSpy).toHaveBeenCalledTimes(2));
+    expect(currentInput.category_fallbacks).toBeUndefined();
     expect(currentInput.category_mappings).toEqual({});
+    remount.unmount();
   });
 });

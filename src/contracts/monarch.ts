@@ -36,6 +36,7 @@ export interface MonarchInput {
   mappings: Record<string, AccountMapping>;
   category_mode: CategoryMode;
   category_mappings: Record<string, string>;
+  category_fallbacks?: Record<string, string>;
   recategorize_matches: boolean;
   mark_categorized_reviewed: boolean;
   skip_tags: boolean;
@@ -204,6 +205,13 @@ export interface AutoFillAccountEntry {
   created_mapping?: boolean;
 }
 
+export interface AutoMappedCategoryEntry {
+  target: string;
+  confidence: number;
+  kind: "existing" | "new";
+  label: string;
+}
+
 export interface ImportProgress {
   step: MonarchStep;
   reviewed: Record<string, string>;
@@ -216,6 +224,8 @@ export interface ImportProgress {
   accounts_total?: number;
   auto_filled?: Record<string, AutoFillAccountEntry>;
   cleared_fields?: Record<string, ClearedField[]>;
+  auto_mapped_categories?: Record<string, AutoMappedCategoryEntry>;
+  cleared_categories?: string[];
 }
 export interface DraftStamp { id: string; version: number; source_token?: string }
 export interface ImportHistoryItem extends DraftStamp {

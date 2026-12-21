@@ -741,6 +741,10 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
     const protectedRow = (e.previous && (!match || row.reason === "bank_category")) || tx.user_locked_category || tx.is_reviewed || tx.is_hidden || tx.transfer_pair_id ||
       (prior && ledger.some((child) => child.parent_transaction_id === prior.id));
     const mapped = Object.hasOwn(input.category_mappings, e.category) ? input.category_mappings[e.category] : "";
+    const fallback =
+      !mapped && input.category_fallbacks && Object.hasOwn(input.category_fallbacks, e.category)
+        ? input.category_fallbacks[e.category]
+        : "";
     if (protectedRow || (prior && (prior.category_id || previouslyLinked.has(prior.id)) && !input.recategorize_matches)) {
       row.category_reason = protectedRow ? "protected" : "existing";
     } else {
@@ -754,7 +758,14 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
         picked = categories.find((c) => c.id === (rule?.actions.set_category_id ?? known?.category_id));
         if (picked) row.category_reason = rule ? "rule" : "history";
       }
-      if (!picked && (mapped === "source" || (!mapped && input.category_mode !== "rebuild")) && e.category && key(e.category) !== "uncategorized") {
+      if (!picked && !mapped && input.category_mode !== "rebuild" && fallback && !["review", "source"].includes(fallback)) {
+        picked = categories.find((c) => c.id === fallback);
+        if (picked) row.category_reason = "mapped";
+      }
+      const allowSourceFallback =
+        mapped === "source" ||
+        (!mapped && input.category_mode !== "rebuild" && fallback !== "review");
+      if (!picked && allowSourceFallback && e.category && key(e.category) !== "uncategorized") {
         picked = categories.find((c) => key(c.name) === key(e.category));
         if (!picked) {
           picked = { id: id(), name: e.category, group_name: "Imported", icon: "tag", color: "#7b889e",

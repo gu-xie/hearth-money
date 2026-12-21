@@ -426,13 +426,14 @@ impl Question {
                 CategoryDirection::Inflow => "inflow",
                 CategoryDirection::Mixed => "mixed",
             };
+            let selected_labels = catalog.select_labels_for(&cleaned, direction);
             let data = json!({
                 "source_category": cleaned,
                 "direction": dir_str,
-                "existing_categories": catalog.candidate_labels,
+                "existing_categories": selected_labels,
             });
             let instruction = "Map the imported source category to the closest existing Hearth category label. Choose an existing category only when it is a genuinely close semantic match (such as coffee shops to coffee or dining, auto insurance to insurance or auto, paychecks to salary or income). If no existing category fits well and the source category represents a distinct spending or income category worth keeping on its own, choose create_new. Choose unsure only when the source label is vague or ambiguous.";
-            let mut labels = catalog.candidate_labels.clone();
+            let mut labels = selected_labels;
             labels.push("create_new".to_string());
             labels.push("unsure".to_string());
             return Some(DecisionRequest {
@@ -574,29 +575,55 @@ impl Question {
     }
 }
 
+struct CategoryCatalogEntry {
+    label: String,
+    is_income: bool,
+    is_transfer: bool,
+}
+
 struct CategoryCatalog {
-    candidate_labels: Vec<String>,
+    entries: Vec<CategoryCatalogEntry>,
     label_to_cat_id: BTreeMap<String, String>,
+    max_candidates: usize,
+}
+
+fn config_uses_logprob(config: &DecisionConfig) -> bool {
+    if config.mode == DecisionRouterMode::Logprob {
+        return true;
+    }
+    [&config.primary, &config.fallback, &config.shadow]
+        .iter()
+        .filter_map(|ep| ep.as_ref())
+        .any(|ep| ep.kind == DecisionRouterMode::Logprob)
 }
 
 impl CategoryCatalog {
-    fn from_categories(categories: &[hearth_core::types::Category]) -> Self {
+    fn from_categories(categories: &[hearth_core::types::Category], max_candidates: usize) -> Self {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        let redacted: Vec<(String, String, String)> = categories
+        let redacted: Vec<(String, String, String, bool, bool)> = categories
             .iter()
             .filter_map(|c| {
+                // L7: Never leak street addresses from custom category names (e.g. rental properties).
+                if address_clues(&c.name, false, false).0 {
+                    return None;
+                }
                 let name = words(&c.name);
                 if name.is_empty() || name == "create new" || name == "unsure" {
                     return None;
                 }
                 *counts.entry(name.clone()).or_insert(0) += 1;
-                Some((c.id.clone(), name, words(&c.group_name)))
+                let group = if address_clues(&c.group_name, false, false).0 {
+                    String::new()
+                } else {
+                    words(&c.group_name)
+                };
+                Some((c.id.clone(), name, group, c.is_income, c.is_transfer))
             })
             .collect();
 
-        let mut candidate_labels = Vec::new();
+        let mut entries = Vec::new();
         let mut label_to_cat_id = BTreeMap::new();
-        for (id, name, group) in redacted.into_iter().take(64) {
+        for (id, name, group, is_income, is_transfer) in redacted {
             let label = if counts.get(&name).copied().unwrap_or(0) > 1 && !group.is_empty() {
                 format!("{group} {name}")
             } else {
@@ -606,12 +633,68 @@ impl CategoryCatalog {
                 continue;
             }
             label_to_cat_id.insert(label.clone(), id);
-            candidate_labels.push(label);
+            entries.push(CategoryCatalogEntry {
+                label,
+                is_income,
+                is_transfer,
+            });
         }
         Self {
-            candidate_labels,
+            entries,
             label_to_cat_id,
+            max_candidates,
         }
+    }
+
+    fn select_labels_for(&self, source_words: &str, direction: CategoryDirection) -> Vec<String> {
+        const SYNONYM_GROUPS: &[&[&str]] = &[
+            &["coffee", "cafe", "restaurant", "restaurants", "dining", "bars", "bar", "takeout", "drinks", "fast", "food"],
+            &["grocery", "groceries", "supermarket", "supermarkets"],
+            &["gas", "fuel", "auto", "car", "parking", "transit", "transport", "transportation", "uber", "lyft", "tolls"],
+            &["paycheck", "paychecks", "salary", "wages", "income", "bonus", "dividend", "dividends", "interest"],
+            &["rent", "mortgage", "housing", "home"],
+            &["utilities", "utility", "electric", "water", "internet", "phone", "telecom"],
+            &["insurance", "insurances"],
+            &["health", "medical", "doctor", "dental", "pharmacy", "healthcare"],
+            &["travel", "flight", "flights", "hotel", "hotels", "airline", "vacation"],
+            &["entertainment", "streaming", "movies", "music", "subscriptions", "subscription"],
+            &["shopping", "clothing", "clothes", "electronics", "merchandise"],
+            &["transfer", "transfers", "payment", "payments"],
+        ];
+        let src_tokens: Vec<&str> = source_words.split_whitespace().collect();
+        let mut scored: Vec<(usize, usize, &CategoryCatalogEntry)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| match direction {
+                CategoryDirection::Outflow => !e.is_income,
+                CategoryDirection::Inflow | CategoryDirection::Mixed => true,
+            })
+            .map(|(idx, e)| {
+                let cand_tokens: Vec<&str> = e.label.split_whitespace().collect();
+                let direct_overlap = src_tokens
+                    .iter()
+                    .filter(|t| cand_tokens.contains(t))
+                    .count();
+                let synonym_hit = usize::from(SYNONYM_GROUPS.iter().any(|group| {
+                    src_tokens.iter().any(|t| group.contains(t))
+                        && cand_tokens.iter().any(|t| group.contains(t))
+                }));
+                let direction_bonus = match direction {
+                    CategoryDirection::Inflow if e.is_income => 2,
+                    CategoryDirection::Inflow if e.is_transfer => 1,
+                    _ => 0,
+                };
+                let score = direct_overlap * 10 + synonym_hit * 5 + direction_bonus;
+                (score, idx, e)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored
+            .into_iter()
+            .take(self.max_candidates)
+            .map(|(_, _, e)| e.label.clone())
+            .collect()
     }
 
     fn map_response_label(&self, raw: &str) -> String {
@@ -678,14 +761,23 @@ pub(super) async fn review(
         .map_err(|_| ApiError::bad_request("Check the Decision provider in Settings."))?
     };
     // Load existing categories before releasing DB lock when any Category question is present.
+    // Cap candidates to 24 when any configured endpoint uses Logprob (24 + create_new + unsure = 26).
     let cat_catalog = if req
         .questions
         .iter()
         .any(|q| matches!(q, Question::Category { .. }))
     {
+        let max_candidates = if !info.demo && config_uses_logprob(&config) {
+            24
+        } else {
+            64
+        };
         let db = state.lock_db()?;
         let cats = crate::db_helpers::load_all_categories(db.conn())?;
-        Some(Arc::new(CategoryCatalog::from_categories(&cats)))
+        Some(Arc::new(CategoryCatalog::from_categories(
+            &cats,
+            max_candidates,
+        )))
     } else {
         None
     };
@@ -811,17 +903,33 @@ mod tests {
         .request(None)
         .is_none());
 
-        let catalog = CategoryCatalog::from_categories(&[hearth_core::types::Category {
-            id: "cat-dining".into(),
-            group_name: "Food".into(),
-            name: "Dining & Drinks".into(),
-            icon: "utensils".into(),
-            color: "#e67e22".into(),
-            is_income: false,
-            is_transfer: false,
-            is_system: true,
-            sort_order: 10,
-        }]);
+        let catalog = CategoryCatalog::from_categories(
+            &[
+                hearth_core::types::Category {
+                    id: "cat-dining".into(),
+                    group_name: "Food".into(),
+                    name: "Dining & Drinks".into(),
+                    icon: "utensils".into(),
+                    color: "#e67e22".into(),
+                    is_income: false,
+                    is_transfer: false,
+                    is_system: true,
+                    sort_order: 10,
+                },
+                hearth_core::types::Category {
+                    id: "cat-rental".into(),
+                    group_name: "Property".into(),
+                    name: "742 Evergreen Terrace".into(),
+                    icon: "home".into(),
+                    color: "#7b889e".into(),
+                    is_income: false,
+                    is_transfer: false,
+                    is_system: false,
+                    sort_order: 20,
+                },
+            ],
+            24,
+        );
         let cat_req = Question::Category {
             source: "Coffee Shops 1234".into(),
             direction: CategoryDirection::Outflow,
@@ -830,6 +938,7 @@ mod tests {
         .unwrap();
         assert_eq!(cat_req.context["source_category"], "coffee shops");
         assert!(!cat_req.prompt.chars().any(char::is_numeric));
+        assert!(!cat_req.prompt.to_lowercase().contains("evergreen"));
         assert_eq!(catalog.map_response_label("dining drinks"), "cat:cat-dining");
         assert_eq!(catalog.map_response_label("create_new"), "source");
     }

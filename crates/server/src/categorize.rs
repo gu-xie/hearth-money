@@ -290,11 +290,20 @@ pub async fn run_categorization_pipeline(
                     acct.current_balance_cents,
                 );
                 if inferred == AccountType::Investment {
-                    acct.account_type = AccountType::Investment;
-                    let _ = conn.execute(
-                        "UPDATE accounts SET account_type = 'investment', updated_at = ?1 WHERE id = ?2",
-                        rusqlite::params![heal_now, acct.id],
-                    );
+                    let updated = conn
+                        .execute(
+                            "UPDATE accounts
+                             SET account_type = 'investment', updated_at = ?1
+                             WHERE id = ?2
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM account_type_locks WHERE account_id = accounts.id
+                               )",
+                            rusqlite::params![heal_now, acct.id],
+                        )
+                        .unwrap_or(0);
+                    if updated > 0 {
+                        acct.account_type = AccountType::Investment;
+                    }
                 }
             }
         }
