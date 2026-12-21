@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
-import type { ImportPreviewResponse } from "../../contracts/types";
+import { api } from "../../contracts/api";
+import type { AiStatus, ImportPreviewResponse } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
+import { hasValidAiStatus, isAiInferenceConfigured } from "../settings/AiInferenceConfigSection";
 import { Icon } from "../shared/Icon";
 import { MonarchWizard } from "./MonarchWizard";
 import { StatementImport } from "./StatementImport";
@@ -17,7 +19,7 @@ export const ImportPage: React.FC = () => {
 };
 
 const ImportWorkspace: React.FC = () => {
-  const { pendingMonarchFiles } = useApp();
+  const { pendingMonarchFiles, currentUser, demoMode, setRoute } = useApp();
   const [format, setFormat] = useState<ImportPreviewResponse["format"]>("monarch_csv");
   const [sample, setSample] = useState(0);
   const [statementKey, setStatementKey] = useState(0);
@@ -26,8 +28,26 @@ const ImportWorkspace: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [switchTo, setSwitchTo] = useState<ImportPreviewResponse["format"] | null>(null);
   const [leavingSave, setLeavingSave] = useState(false);
+  const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
+  const [aiTipDismissed, setAiTipDismissed] = useState(false);
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const leaveGuardRef = useRef<LeaveGuardHandle | null>(null);
+
+  useEffect(() => {
+    if (demoMode || currentUser?.role !== "admin") return;
+    let cancelled = false;
+    api
+      .getAiStatus()
+      .then((status) => {
+        if (!cancelled) setAiStatus(hasValidAiStatus(status) ? status : null);
+      })
+      .catch(() => {
+        if (!cancelled) setAiStatus(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [demoMode, currentUser?.role]);
   const switchFormat = (next: ImportPreviewResponse["format"]) => {
     setFormat(next);
     setStatementKey((k) => k + 1);
@@ -66,6 +86,39 @@ const ImportWorkspace: React.FC = () => {
   };
   return (
     <div className="import-workspace">
+      {!demoMode && currentUser?.role === "admin" && aiStatus && !isAiInferenceConfigured(aiStatus) && !aiTipDismissed && (
+        <div
+          className="migration-note migration-between"
+          role="region"
+          aria-label="AI inference setup tip"
+          data-testid="import-ai-setup-tip"
+          style={{ marginBottom: 12 }}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <Icon name="sparkles" size={14} />
+            <span>
+              <strong>Tip:</strong> Set up AI inference first so Hearth automatically classifies
+              account types, closed accounts, and transactions during import.
+            </span>
+          </span>
+          <div className="migration-inline">
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => setRoute("settings")}
+            >
+              Set up AI →
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={() => setAiTipDismissed(true)}
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
       <div className="migration-between">
         <div className="segmented" role="tablist" aria-label="Import format" onKeyDown={onTabKeyDown}>
           {FORMATS.map(([id, label]) => {

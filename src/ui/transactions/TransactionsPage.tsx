@@ -108,6 +108,9 @@ export const TransactionsPage: React.FC = () => {
   const focusedIndexRef = useRef(0);
   focusedIndexRef.current = focusedIndex;
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const selectionAnchorIdRef = useRef<string | null>(null);
+  const lastCheckboxShiftRef = useRef(false);
+  const selectAllCheckboxRef = useRef<HTMLInputElement | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [similarPrompt, setSimilarPrompt] = useState<SimilarPrompt | null>(null);
   const [applyingSimilar, setApplyingSimilar] = useState(false);
@@ -151,6 +154,7 @@ export const TransactionsPage: React.FC = () => {
     similarLookupSeqRef.current += 1;
     setSimilarPrompt(null);
     setSelectedIds(new Set());
+    selectionAnchorIdRef.current = null;
   }, [filterMode, effectiveSearch, refreshTick]);
 
   // Prune any selected IDs that are no longer present in the visible transaction list.
@@ -1115,19 +1119,85 @@ export const TransactionsPage: React.FC = () => {
     [filterMode],
   );
 
-  // Keyboard-first triage shortcuts: J/K, ↑/↓, V, A, C, T, S, X, /
+  const allVisibleSelected =
+    displayedTransactions.length > 0 &&
+    displayedTransactions.every((tx) => selectedIds.has(tx.id));
+  const someVisibleSelected =
+    !allVisibleSelected && displayedTransactions.some((tx) => selectedIds.has(tx.id));
+
+  useEffect(() => {
+    if (selectAllCheckboxRef.current) {
+      selectAllCheckboxRef.current.indeterminate = someVisibleSelected;
+    }
+  }, [someVisibleSelected]);
+
+  const toggleSelectAll = useCallback(() => {
+    if (displayedTransactions.length === 0) return;
+    if (allVisibleSelected) {
+      setSelectedIds(new Set());
+      selectionAnchorIdRef.current = null;
+    } else {
+      setSelectedIds(new Set(displayedTransactions.map((t) => t.id)));
+      selectionAnchorIdRef.current = displayedTransactions[0]?.id ?? null;
+    }
+  }, [allVisibleSelected, displayedTransactions]);
+
+  const toggleSingleSelection = useCallback((txId: string, idx: number) => {
+    focusedIndexRef.current = idx;
+    setFocusedIndex(idx);
+    selectionAnchorIdRef.current = txId;
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(txId)) next.delete(txId);
+      else next.add(txId);
+      return next;
+    });
+  }, []);
+
+  const selectRangeTo = useCallback(
+    (targetIdx: number) => {
+      if (displayedTransactions.length === 0) return;
+      const clampedTarget = Math.max(0, Math.min(displayedTransactions.length - 1, targetIdx));
+      let anchorIdx = selectionAnchorIdRef.current
+        ? displayedTransactions.findIndex((t) => t.id === selectionAnchorIdRef.current)
+        : -1;
+      if (anchorIdx < 0) {
+        anchorIdx = Math.max(
+          0,
+          Math.min(displayedTransactions.length - 1, focusedIndexRef.current),
+        );
+        selectionAnchorIdRef.current = displayedTransactions[anchorIdx]?.id ?? null;
+      }
+      const start = Math.min(anchorIdx, clampedTarget);
+      const end = Math.max(anchorIdx, clampedTarget);
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (let i = start; i <= end; i += 1) {
+          const item = displayedTransactions[i];
+          if (item) next.add(item.id);
+        }
+        return next;
+      });
+    },
+    [displayedTransactions],
+  );
+
+  // Keyboard-first triage shortcuts: J/K, ↑/↓, Shift+J/K/↑/↓, Ctrl/Cmd+A, V, C, T, S, X, Shift+X, /
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const inInput =
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable);
+        Boolean(target) &&
+        (target!.tagName === "TEXTAREA" ||
+          target!.tagName === "SELECT" ||
+          target!.isContentEditable ||
+          (target!.tagName === "INPUT" &&
+            !["checkbox", "radio", "button", "submit"].includes(
+              (target as HTMLInputElement).type,
+            )));
       const onInteractive =
         target instanceof Element &&
-        Boolean(target.closest("button, a, [role='button'], [role='tab'], summary"));
+        Boolean(target.closest("button, a, [role='button'], [role='tab'], summary, input[type='checkbox'], input[type='radio']"));
 
       if (e.key === "Escape") {
         if (openFilterPopover) {
@@ -1149,6 +1219,7 @@ export const TransactionsPage: React.FC = () => {
         }
         if (selectedIds.size > 0) {
           setSelectedIds(new Set());
+          selectionAnchorIdRef.current = null;
           return;
         }
         if (expandedId) {
@@ -1167,6 +1238,21 @@ export const TransactionsPage: React.FC = () => {
         return;
       }
 
+      // Ctrl+A / Cmd+A selects (or clears) all visible transactions when outside text inputs.
+      if (
+        !inInput &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === "a"
+      ) {
+        if (displayedTransactions.length > 0) {
+          e.preventDefault();
+          toggleSelectAll();
+        }
+        return;
+      }
+
       if (inInput || e.metaKey || e.ctrlKey || e.altKey) return;
 
       if (e.key === "/") {
@@ -1181,27 +1267,47 @@ export const TransactionsPage: React.FC = () => {
       const activeFocusedTx = displayedTransactions[focusedIndexRef.current] ?? focusedTx;
       if (key === "j" || e.key === "ArrowDown") {
         e.preventDefault();
-        const nextIdx = Math.min(displayedTransactions.length - 1, focusedIndexRef.current + 1);
-        focusedIndexRef.current = nextIdx;
-        setFocusedIndex(nextIdx);
-        setExpandedId(displayedTransactions[nextIdx]?.id ?? null);
+        const prevIdx = focusedIndexRef.current;
+        const nextIdx = Math.min(displayedTransactions.length - 1, prevIdx + 1);
+        if (e.shiftKey) {
+          if (!selectionAnchorIdRef.current) {
+            selectionAnchorIdRef.current = displayedTransactions[prevIdx]?.id ?? null;
+          }
+          selectRangeTo(nextIdx);
+          focusedIndexRef.current = nextIdx;
+          setFocusedIndex(nextIdx);
+        } else {
+          focusedIndexRef.current = nextIdx;
+          setFocusedIndex(nextIdx);
+          setExpandedId(displayedTransactions[nextIdx]?.id ?? null);
+        }
       } else if (key === "k" || e.key === "ArrowUp") {
         e.preventDefault();
-        const nextIdx = Math.max(0, focusedIndexRef.current - 1);
-        focusedIndexRef.current = nextIdx;
-        setFocusedIndex(nextIdx);
-        setExpandedId(displayedTransactions[nextIdx]?.id ?? null);
+        const prevIdx = focusedIndexRef.current;
+        const nextIdx = Math.max(0, prevIdx - 1);
+        if (e.shiftKey) {
+          if (!selectionAnchorIdRef.current) {
+            selectionAnchorIdRef.current = displayedTransactions[prevIdx]?.id ?? null;
+          }
+          selectRangeTo(nextIdx);
+          focusedIndexRef.current = nextIdx;
+          setFocusedIndex(nextIdx);
+        } else {
+          focusedIndexRef.current = nextIdx;
+          setFocusedIndex(nextIdx);
+          setExpandedId(displayedTransactions[nextIdx]?.id ?? null);
+        }
       } else if (e.key === "Enter" && activeFocusedTx && !onInteractive) {
         e.preventDefault();
         setExpandedId((cur) => (cur === activeFocusedTx.id ? null : activeFocusedTx.id));
-      } else if (key === "v" && activeFocusedTx) {
+      } else if (key === "v" && activeFocusedTx && !e.shiftKey) {
         e.preventDefault();
         void markReviewed(activeFocusedTx);
-      } else if (key === "c" && activeFocusedTx) {
+      } else if (key === "c" && activeFocusedTx && !e.shiftKey) {
         e.preventDefault();
         setExpandedId(activeFocusedTx.id);
         window.setTimeout(() => categorySelectRef.current?.focus(), 0);
-      } else if (key === "t" && activeFocusedTx) {
+      } else if (key === "t" && activeFocusedTx && !e.shiftKey) {
         e.preventDefault();
         if (expandedId !== activeFocusedTx.id) {
           pendingOpenTagsRef.current = true;
@@ -1210,17 +1316,16 @@ export const TransactionsPage: React.FC = () => {
         } else {
           setTagPickerOpen((o) => !o);
         }
-      } else if (key === "s" && activeFocusedTx) {
+      } else if (key === "s" && activeFocusedTx && !e.shiftKey) {
         e.preventDefault();
         openSplitFor(activeFocusedTx);
       } else if (key === "x" && activeFocusedTx) {
         e.preventDefault();
-        setSelectedIds((prev) => {
-          const next = new Set(prev);
-          if (next.has(activeFocusedTx.id)) next.delete(activeFocusedTx.id);
-          else next.add(activeFocusedTx.id);
-          return next;
-        });
+        if (e.shiftKey) {
+          selectRangeTo(focusedIndexRef.current);
+        } else {
+          toggleSingleSelection(activeFocusedTx.id, focusedIndexRef.current);
+        }
       }
     };
 
@@ -1237,6 +1342,9 @@ export const TransactionsPage: React.FC = () => {
     selectedIds.size,
     markReviewed,
     openSplitFor,
+    toggleSelectAll,
+    toggleSingleSelection,
+    selectRangeTo,
   ]);
 
   const isEmptyVault = loaded && accounts.length === 0 && !search.trim();
@@ -1263,7 +1371,11 @@ export const TransactionsPage: React.FC = () => {
             isWritable={isWritable}
             onBulkReview={() => void handleBulkReview()}
             onBulkCategorize={(catId) => void handleBulkCategorize(catId)}
-            onClearSelection={() => setSelectedIds(new Set())}
+            onSelectAll={toggleSelectAll}
+            onClearSelection={() => {
+              setSelectedIds(new Set());
+              selectionAnchorIdRef.current = null;
+            }}
             openPopover={openFilterPopover}
             onOpenPopoverChange={setOpenFilterPopover}
           />
@@ -1378,8 +1490,16 @@ export const TransactionsPage: React.FC = () => {
         {/* Transaction Rows with Sticky Column Header */}
         <div className="triage-list" role="listbox" aria-label="Transactions list">
           {transactions.length > 0 && (
-            <div className="tx-header-row" aria-hidden="true">
-              <span />
+            <div className="tx-header-row">
+              <input
+                ref={selectAllCheckboxRef}
+                type="checkbox"
+                checked={allVisibleSelected}
+                onChange={toggleSelectAll}
+                aria-label="Select all transactions"
+                data-testid="select-all-tx-checkbox"
+                title="Select all visible transactions (Ctrl/⌘+A)"
+              />
               <span className="tx-row-hide-sm">Date</span>
               <span>Merchant</span>
               <span className="tx-row-hide-sm">Category</span>
@@ -1441,8 +1561,20 @@ export const TransactionsPage: React.FC = () => {
                   data-testid={`tx-row-${idx}`}
                   data-focused={isFocused ? "true" : "false"}
                   className={`tx-row ${isFocused ? "focused" : ""} ${!tx.is_reviewed ? "unreviewed" : ""}`}
-                  onClick={() => {
+                  onClick={(e) => {
+                    if (e.shiftKey) {
+                      e.preventDefault();
+                      window.getSelection?.()?.removeAllRanges?.();
+                      selectRangeTo(idx);
+                      focusedIndexRef.current = idx;
+                      setFocusedIndex(idx);
+                      return;
+                    }
+                    focusedIndexRef.current = idx;
                     setFocusedIndex(idx);
+                    if (selectedIds.size === 0 || !selectionAnchorIdRef.current) {
+                      selectionAnchorIdRef.current = tx.id;
+                    }
                     setExpandedId((cur) => (cur === tx.id ? null : tx.id));
                   }}
                 >
@@ -1450,14 +1582,23 @@ export const TransactionsPage: React.FC = () => {
                     type="checkbox"
                     checked={isChecked}
                     onChange={() => {
-                      setSelectedIds((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(tx.id)) next.delete(tx.id);
-                        else next.add(tx.id);
-                        return next;
-                      });
+                      const isShift = lastCheckboxShiftRef.current;
+                      lastCheckboxShiftRef.current = false;
+                      if (isShift) {
+                        selectRangeTo(idx);
+                        focusedIndexRef.current = idx;
+                        setFocusedIndex(idx);
+                      } else {
+                        toggleSingleSelection(tx.id, idx);
+                      }
                     }}
-                    onClick={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      lastCheckboxShiftRef.current = e.shiftKey;
+                      if (e.shiftKey) {
+                        window.getSelection?.()?.removeAllRanges?.();
+                      }
+                    }}
                     aria-label={`Select ${tx.merchant_name}`}
                   />
 
@@ -1868,6 +2009,14 @@ export const TransactionsPage: React.FC = () => {
       <div className="shortcut-bar" aria-label="Triage keyboard shortcuts">
         <span>
           <KeyboardHint keys="J/K" /> navigate
+        </span>
+        <span>·</span>
+        <span>
+          <KeyboardHint keys="⌘A" /> select all
+        </span>
+        <span>·</span>
+        <span>
+          <KeyboardHint keys="⇧↑↓" /> range select
         </span>
         <span>·</span>
         <span>

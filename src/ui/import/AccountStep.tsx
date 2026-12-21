@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Account, AccountVisibility } from "../../contracts/types";
 import { assetKindOf, assetLabels } from "../../contracts/assets";
 import type { AccountMapping, MonarchAccount, MonarchInput, MonarchPreview } from "../../contracts/monarch";
@@ -103,6 +103,8 @@ function serializeAccount(a: MonarchAccount): string {
     a.metadata?.status ?? null,
     a.metadata?.closed_on ?? null,
     a.metadata?.suggested_closed_on ?? null,
+    a.metadata?.transactions_ended_early ?? false,
+    a.metadata?.inactivity_window ?? null,
     a.source_mask ?? null,
     a.from,
     a.to,
@@ -129,7 +131,8 @@ function ownClearedFields(record: Record<string, ClearedField[]>, name: string):
 
 function typeHint(account: MonarchAccount, advisor: Advisor) {
   const structuralClues = advisor.provider?.structural_clues === true;
-  const answer = advisor.answer(accountQuestions(account, structuralClues).find((q) => q.kind === "account"));
+  const closureSignals = advisor.provider?.closure_signals === true;
+  const answer = advisor.answer(accountQuestions(account, structuralClues, closureSignals).find((q) => q.kind === "account"));
   return answer && typeLabel(answer.label) && answer.confidence >= (advisor.provider?.minimum ?? 1) ? answer : null;
 }
 
@@ -155,7 +158,10 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
   const rows = plan.accounts;
   const advisor = useDecisionAssist(!w.example && w.isWritable ? w.options.decision_review : undefined);
   const structuralClues = advisor.provider?.structural_clues === true;
-  const questionsFor = (a: MonarchAccount) => accountQuestions(a, structuralClues);
+  const closureSignals = advisor.provider?.closure_signals === true;
+  const questionsFor = (a: MonarchAccount) => accountQuestions(a, structuralClues, closureSignals);
+  const autoQuestionsFor = (a: MonarchAccount) =>
+    questionsFor(a).filter((q) => q.kind !== "closure" || !a.closed_on);
   const baselineRef = useRef<ClassificationBaseline | null>(null);
   const [bulkOpen, setBulkOpen] = useState(false);
   const autoFilled = w.autoFilled;
@@ -268,7 +274,9 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           closeAnswer.label === "closed" &&
           closeAnswer.confidence >= min &&
           meta?.status === "unknown" &&
-          (meta.closed_label || (meta.ended_early && a.latest_balance === 0)),
+          (meta.closed_label ||
+            (meta.ended_early && a.latest_balance === 0) ||
+            (closureSignals && (meta.ended_early || meta.transactions_ended_early === true))),
         );
         const closedExplicitlyCleared = ownClearedFields(latestCleared, a.name).includes("closed_on");
         if (
@@ -486,6 +494,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
   const [filter, setFilter] = useState("");
   const heading = useRef<HTMLHeadingElement>(null);
   const list = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const active = rows.find((a) => a.name === current) ?? rows.find((a) => !w.isReviewed(a)) ?? rows[0];
   const index = rows.indexOf(active);
   const accounts = new Map(w.options.accounts.map((a) => [a.id, a]));
@@ -522,6 +531,109 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
     if (pending) visit(pending);
     else w.setStep(next);
   };
+
+  // Full keyboard navigation across the Monarch account matcher:
+  // J/K or ↑/↓ navigate accounts, Enter (or ⌘/Ctrl+Enter anywhere) confirms & advances,
+  // S skips the current account, B opens bulk review, and / focuses account search.
+  const keyboardStateRef = useRef({
+    rows,
+    index,
+    active,
+    canProceed,
+    bulkOpen,
+    unreviewedCount,
+    checking: w.checking,
+    stale: w.stale,
+    advance,
+    visit,
+    editAccount,
+    setBulkOpen,
+  });
+  keyboardStateRef.current = {
+    rows,
+    index,
+    active,
+    canProceed,
+    bulkOpen,
+    unreviewedCount,
+    checking: w.checking,
+    stale: w.stale,
+    advance,
+    visit,
+    editAccount,
+    setBulkOpen,
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const st = keyboardStateRef.current;
+      if (st.bulkOpen || !st.active || st.rows.length === 0) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]')) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName ?? "";
+      const inTextInput =
+        Boolean(target) &&
+        (tag === "TEXTAREA" ||
+          target!.isContentEditable ||
+          (tag === "INPUT" &&
+            !["checkbox", "radio", "button", "submit"].includes(
+              (target as HTMLInputElement).type,
+            )));
+      const inSelect = tag === "SELECT";
+      const onInteractive =
+        target instanceof Element &&
+        Boolean(target.closest("button, a, [role='button'], summary, input, select, textarea"));
+
+      // Cmd/Ctrl+Enter confirms & advances from anywhere (including dropdowns/checkboxes).
+      if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
+        if (st.canProceed) {
+          e.preventDefault();
+          st.advance();
+        }
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey || inTextInput) return;
+
+      if (e.key === "Enter" && !e.repeat && !e.shiftKey && !onInteractive) {
+        if (st.canProceed) {
+          e.preventDefault();
+          st.advance();
+        }
+        return;
+      }
+
+      if (inSelect) return;
+
+      const lower = e.key.toLowerCase();
+      if (e.key === "/" && !e.shiftKey && searchInputRef.current) {
+        e.preventDefault();
+        searchInputRef.current.focus();
+      } else if ((lower === "j" || e.key === "ArrowDown") && !e.shiftKey) {
+        if (st.rows.length > 1) {
+          e.preventDefault();
+          const nextIdx = Math.min(st.rows.length - 1, st.index + 1);
+          if (nextIdx !== st.index) st.visit(st.rows[nextIdx]);
+        }
+      } else if ((lower === "k" || e.key === "ArrowUp") && !e.shiftKey) {
+        if (st.rows.length > 1) {
+          e.preventDefault();
+          const prevIdx = Math.max(0, st.index - 1);
+          if (prevIdx !== st.index) st.visit(st.rows[prevIdx]);
+        }
+      } else if (lower === "s" && !e.shiftKey && !onInteractive) {
+        e.preventDefault();
+        st.editAccount(st.active.name, { target: "skip" });
+      } else if (lower === "b" && !e.shiftKey && !onInteractive) {
+        if (st.unreviewedCount >= 2 && !st.checking && !st.stale) {
+          e.preventDefault();
+          st.setBulkOpen(true);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
   const action = pending ? (w.isReviewed(active) ? "Next account" : active.target === "skip" ? "Skip & next" : "Confirm & next")
     : next === "categories" ? "Choose categories" : "Review balances";
   const issues = pending ? active.issues ?? [] : plan.blockers;
@@ -539,7 +651,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           <p>{matched ? matched + " of " + rows.length + " matched to existing accounts. " : ""}Review each destination before importing.</p>
         </div>
         <div className="migration-inline">
-          <DecisionAssist advisor={advisor} accounts questions={rows.flatMap(questionsFor)}
+          <DecisionAssist advisor={advisor} accounts questions={rows.flatMap(autoQuestionsFor)}
             disabled={w.stale || w.checking} onRefresh={() => void w.refreshOptions()}
             onRunStart={captureClassificationBaseline} onRunComplete={applyAutoFill} />
           {unreviewedCount >= 2 && (
@@ -573,7 +685,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
           <select className="select match-jump" aria-label="Jump to account" value={active.name} onChange={(e) => setCurrent(e.target.value)}>
             {rows.map((a, i) => <option key={a.name} value={a.name}>{i + 1}. {a.name} · {w.isReviewed(a) ? "Reviewed" : shortDestination(a, accounts, rows, w.input.mappings)}</option>)}
           </select>
-          {rows.length > 5 && <input className="input" type="search" placeholder="Search accounts" aria-label="Find an account"
+          {rows.length > 5 && <input ref={searchInputRef} className="input" type="search" placeholder="Search accounts" aria-label="Find an account"
             value={filter} onChange={(e) => setFilter(e.target.value)} />}
           <div className="match-list" ref={list}>
             {shown.map(({ a, index }) => {
@@ -610,7 +722,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
             </button>
             <span role="status">{w.checking ? "Checking matches…" : ""}</span>
             <div className="migration-inline match-confirm-group">
-              <span className="match-shortcut"><kbd>Enter</kbd> confirms when account header is focused</span>
+              <span className="match-shortcut"><kbd>↑↓</kbd>/<kbd>J K</kbd> navigate · <kbd>Enter</kbd> confirm · <kbd>S</kbd> skip · <kbd>B</kbd> bulk</span>
               <button className="btn btn-primary" aria-keyshortcuts="Enter" disabled={!canProceed} onClick={advance}>
                 {action} <Icon name="chevron-right" />
               </button>
@@ -646,9 +758,20 @@ function AccountRow({ w, account: a, plan, advisor, autoFillBadge, onEditAccount
 }) {
   const meta = a.metadata;
   const hint = typeHint(a, advisor);
-  const status = advisor.answer(accountQuestions(a, advisor.provider?.structural_clues === true).find((q) => q.kind === "closure"));
+  const status = advisor.answer(
+    accountQuestions(
+      a,
+      advisor.provider?.structural_clues === true,
+      advisor.provider?.closure_signals === true,
+    ).find((q) => q.kind === "closure"),
+  );
   const likelyClosed = status?.label === "closed" && status.confidence >= (advisor.provider?.minimum ?? 1);
-  const closure = meta?.status === "closed" || meta?.closed_label || likelyClosed || Boolean(meta?.suggested_closed_on);
+  const closure =
+    meta?.status === "closed" ||
+    meta?.closed_label ||
+    likelyClosed ||
+    Boolean(meta?.closed_on) ||
+    Boolean(meta?.ended_early && a.latest_balance === 0);
   const local = Object.hasOwn(w.input.mappings, a.name) ? w.input.mappings[a.name] : undefined;
   const target = (!w.stale && !w.checking ? a.target : local?.target ?? a.target) ?? "";
   const joinable = plan.accounts.filter((other) => other.name !== a.name && other.target === "new");
@@ -757,7 +880,13 @@ function AccountRow({ w, account: a, plan, advisor, autoFillBadge, onEditAccount
           <strong>{meta?.status === "closed" ? "Marked closed in the export" : "Possibly closed"}</strong>
           {meta?.closed_on && " · " + meta.closed_on}
           {likelyClosed && " · Decision API " + confidence(status!)}
-          <p>{meta?.closed_label ? "The account name suggests closure. " : likelyClosed ? "The balance ended at zero at least 90 days before the rest of this export. " : ""}
+          <p>{meta?.closed_label
+            ? "The account name suggests closure. "
+            : likelyClosed
+              ? a.latest_balance === 0 && meta?.ended_early
+                ? "The balance ended at zero at least 90 days before the rest of this export. "
+                : "No recent transactions or balance updates appeared for an extended period before the end of this export. "
+              : ""}
             {target === "new" ? a.balances && !skipBalances ? "Check the closing date below." : "This account will start at zero." : "Check that this is the right destination. Hearth won’t close an existing account."}</p>
         </div>}
         {target === "new" && (

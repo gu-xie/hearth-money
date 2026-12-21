@@ -1178,7 +1178,9 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 ["C", "Inline Category Picker"],
                 ["T", "Add / Toggle Tag"],
                 ["S", "Split Transaction"],
-                ["X", "Toggle Multi-Select"],
+                ["X / ⇧X", "Toggle / Range Select"],
+                ["⌘/Ctrl+A", "Select All Visible"],
+                ["⇧Click / ⇧↑↓", "Extend Range Selection"],
               ].map(([keys, desc]) => (
                 <div
                   key={keys}

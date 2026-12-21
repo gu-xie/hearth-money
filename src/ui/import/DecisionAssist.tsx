@@ -10,7 +10,24 @@ export interface DecisionRunResult {
   answers: Map<string, ReviewAnswer>;
 }
 
-export function accountQuestions(a: MonarchAccount, structuralClues = false): ReviewQuestion[] {
+function balanceSign(cents: number | null): "positive" | "negative" | "zero" | "unknown" {
+  return cents === null ? "unknown" : cents === 0 ? "zero" : cents < 0 ? "negative" : "positive";
+}
+
+function balanceMagnitude(cents: number | null): "zero" | "nominal" | "moderate" | "large" | "unknown" {
+  if (cents === null) return "unknown";
+  const abs = Math.abs(cents);
+  if (abs === 0) return "zero";
+  if (abs <= 2500) return "nominal";
+  if (abs <= 50000) return "moderate";
+  return "large";
+}
+
+export function accountQuestions(
+  a: MonarchAccount,
+  structuralClues = false,
+  closureSignals = false,
+): ReviewQuestion[] {
   if (!a.metadata || a.target === "skip" || a.target?.startsWith("source:")) return [];
   const m = a.metadata;
   const questions: ReviewQuestion[] = [];
@@ -21,7 +38,7 @@ export function accountQuestions(a: MonarchAccount, structuralClues = false): Re
       institution: m.institution ?? "",
       declared_type: m.kind ?? "",
       subtype: m.subtype ?? "",
-      balance: a.latest_balance === null ? "unknown" : a.latest_balance === 0 ? "zero" : a.latest_balance < 0 ? "negative" : "positive",
+      balance: balanceSign(a.latest_balance),
     };
     if (structuralClues) {
       const trimmed = a.name.trim();
@@ -34,10 +51,27 @@ export function accountQuestions(a: MonarchAccount, structuralClues = false): Re
     }
     questions.push(base);
   }
-  if (m.status === "unknown" && (m.closed_label || (m.ended_early && a.latest_balance === 0))) {
-    questions.push({
-      kind: "closure", name: a.name, closed_label: m.closed_label, ended_early: m.ended_early, zero: a.latest_balance === 0,
-    });
+  const hasLegacyClosureEvidence = m.closed_label || (m.ended_early && a.latest_balance === 0);
+  const hasExtendedClosureEvidence =
+    closureSignals && (m.ended_early || m.transactions_ended_early === true);
+  if (m.status === "unknown" && (hasLegacyClosureEvidence || hasExtendedClosureEvidence)) {
+    const closureQ: ReviewQuestion = {
+      kind: "closure",
+      name: a.name,
+      closed_label: m.closed_label,
+      ended_early: m.ended_early,
+      zero: a.latest_balance === 0,
+    };
+    if (closureSignals) {
+      closureQ.account_type = a.asset_kind ?? a.account_type;
+      closureQ.transactions_ended_early = m.transactions_ended_early === true;
+      closureQ.inactivity_window = m.inactivity_window ?? (m.ended_early ? "quarter" : m.transactions_ended_early ? "extended" : "recent");
+      closureQ.balance = balanceSign(a.latest_balance);
+      closureQ.balance_magnitude = balanceMagnitude(a.latest_balance);
+      closureQ.has_transactions = a.transactions > 0;
+      closureQ.has_balances = a.balances > 0;
+    }
+    questions.push(closureQ);
   }
   return questions;
 }
@@ -87,41 +121,58 @@ function providerTitle(provider: DecisionReview): string {
 // Cache by the actual question, never by list position. Repeated descriptions
 // and date offsets share a call, but still require independent valid matches.
 export function useDecisionAssist(provider: DecisionReview | undefined) {
-  const [answers, setAnswers] = useState(new Map<string, ReviewAnswer>());
+  const currentRevision = provider?.revision ?? "";
+  const [answersState, setAnswersState] = useState<{ revision: string; map: Map<string, ReviewAnswer> }>(() => ({
+    revision: currentRevision,
+    map: new Map(),
+  }));
   const [running, setRunning] = useState<{ total: number; completed: number }>();
   const [error, setError] = useState("");
   const [conflict, setConflict] = useState(false);
-  const active = useRef<AbortController | null>(null);
+  const active = useRef<{ controller: AbortController; revision: string } | null>(null);
   const mountedRef = useRef(true);
-  const revisionRef = useRef(provider?.revision ?? "");
-  revisionRef.current = provider?.revision ?? "";
+  const revisionRef = useRef(currentRevision);
+  revisionRef.current = currentRevision;
+  const prevRevisionRef = useRef<string | undefined>(provider?.revision);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      active.current?.abort();
+      active.current?.controller.abort();
       active.current = null;
     };
   }, []);
   useEffect(() => {
-    active.current?.abort();
-    active.current = null;
-    setAnswers(new Map());
-    setRunning(undefined);
+    if (prevRevisionRef.current === provider?.revision) return;
+    prevRevisionRef.current = provider?.revision;
+    const currentRev = provider?.revision ?? "";
+    if (active.current && active.current.revision !== currentRev) {
+      active.current.controller.abort();
+      active.current = null;
+      setRunning(undefined);
+    }
+    setAnswersState({ revision: currentRev, map: new Map() });
     setError("");
     setConflict(false);
-    return () => { active.current?.abort(); active.current = null; };
   }, [provider?.revision]);
   const isCurrent = (revision: string) => mountedRef.current && revisionRef.current === revision;
-  const answer = (question?: ReviewQuestion) => question ? answers.get(key(question)) : undefined;
+  const answer = (question?: ReviewQuestion) =>
+    question && answersState.revision === currentRevision
+      ? answersState.map.get(key(question))
+      : undefined;
   const run = async (questions: ReviewQuestion[]): Promise<DecisionRunResult> => {
     const startRevision = provider?.revision ?? "";
     const staged = new Map<string, ReviewAnswer>();
+    if (active.current && active.current.revision !== startRevision) {
+      active.current.controller.abort();
+      active.current = null;
+    }
     if (!provider || active.current || !questions.length) {
       return { status: "aborted", revision: startRevision, answers: staged };
     }
     const request = new AbortController();
-    active.current = request;
+    const entry = { controller: request, revision: startRevision };
+    active.current = entry;
     setError("");
     setConflict(false);
     let failures = 0;
@@ -165,7 +216,10 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
       }
       if (status === "completed" && !request.signal.aborted && isCurrent(startRevision)) {
         if (staged.size) {
-          setAnswers((prior) => new Map([...prior, ...staged]));
+          setAnswersState((prior) => {
+            const base = prior.revision === startRevision ? prior.map : new Map();
+            return { revision: startRevision, map: new Map([...base, ...staged]) };
+          });
         }
         if (failures) {
           setError(successes === 0
@@ -178,7 +232,7 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
         status = "aborted";
       } else if (err instanceof ApiError && err.status === 409) {
         status = "conflict";
-        setAnswers(new Map());
+        setAnswersState({ revision: startRevision, map: new Map() });
         setConflict(true);
         setError(err.message);
       } else {
@@ -186,7 +240,7 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
         setError(err instanceof Error ? err.message : "Couldn’t get suggestions. Continue manually or retry.");
       }
     } finally {
-      if (active.current === request) {
+      if (active.current === entry) {
         active.current = null;
         if (isCurrent(startRevision)) setRunning(undefined);
       }
@@ -198,16 +252,17 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
       answers: completed ? staged : new Map(),
     };
   };
-  return { provider, answer, run, running, error, conflict, isCurrent, stop: () => active.current?.abort() };
+  return { provider, answer, run, running, error, conflict, isCurrent, stop: () => active.current?.controller.abort() };
 }
 
 export type Advisor = ReturnType<typeof useDecisionAssist>;
 
-export function DecisionAssist({ advisor, questions, accounts = false, disabled, skippedStatementCount = 0, onRefresh, onRunStart, onRunComplete }: {
+export function DecisionAssist({ advisor, questions, accounts = false, disabled, autoRun = true, skippedStatementCount = 0, onRefresh, onRunStart, onRunComplete }: {
   advisor: Advisor;
   questions: ReviewQuestion[];
   accounts?: boolean;
   disabled: boolean;
+  autoRun?: boolean;
   skippedStatementCount?: number;
   onRefresh?: () => void;
   onRunStart?: () => void;
@@ -217,6 +272,54 @@ export function DecisionAssist({ advisor, questions, accounts = false, disabled,
   const disclosureId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const { provider, answer, running, error, conflict } = advisor;
+
+  const unique = new Map(questions.map((q) => [key(q), q]));
+  const ask = Array.from(unique.values()).filter((q) => !answer(q));
+  const askSignature = provider && ask.length > 0
+    ? provider.revision + "::" + ask.map(key).sort().join("|")
+    : "";
+
+  const advisorRef = useRef(advisor);
+  advisorRef.current = advisor;
+  const askRef = useRef(ask);
+  askRef.current = ask;
+  const onRunStartRef = useRef(onRunStart);
+  onRunStartRef.current = onRunStart;
+  const onRunCompleteRef = useRef(onRunComplete);
+  onRunCompleteRef.current = onRunComplete;
+  const attemptedSignatureRef = useRef("");
+  const userStoppedRef = useRef(false);
+
+  useEffect(() => {
+    attemptedSignatureRef.current = "";
+    userStoppedRef.current = false;
+  }, [provider?.revision]);
+
+  const startRun = () => {
+    const currentAdvisor = advisorRef.current;
+    const currentProvider = currentAdvisor.provider;
+    const currentAsk = askRef.current;
+    if (!currentProvider || disabled || !currentAsk.length) return;
+    const startRevision = currentProvider.revision;
+    userStoppedRef.current = false;
+    setConfirm(false);
+    onRunStartRef.current?.();
+    void currentAdvisor.run(currentAsk).then((result) => {
+      if (result.status === "completed" && currentAdvisor.isCurrent(startRevision)) {
+        onRunCompleteRef.current?.(result.answers);
+      }
+    });
+  };
+
+  useEffect(() => {
+    if (!autoRun || !provider || disabled || running || conflict || Boolean(error) || userStoppedRef.current) return;
+    if (!askRef.current.length || !askSignature) return;
+    if (attemptedSignatureRef.current === askSignature) return;
+    attemptedSignatureRef.current = askSignature;
+    startRun();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoRun, provider?.revision, disabled, Boolean(running), conflict, Boolean(error), askSignature]);
+
   if (!provider) return null;
   if (!questions.length && !running) {
     if (skippedStatementCount > 0) {
@@ -228,8 +331,7 @@ export function DecisionAssist({ advisor, questions, accounts = false, disabled,
     }
     return null;
   }
-  const unique = new Map(questions.map((q) => [key(q), q]));
-  const ask = Array.from(unique.values()).filter((q) => !answer(q));
+
   const reviewed = unique.size - ask.length;
   const suggested = Array.from(unique.values()).filter((q) => {
     const result = answer(q);
@@ -240,39 +342,46 @@ export function DecisionAssist({ advisor, questions, accounts = false, disabled,
     setConfirm(false);
     triggerRef.current?.focus();
   };
+  const handleStop = () => {
+    userStoppedRef.current = true;
+    advisor.stop();
+  };
   return <div className="decision-assist">
     <div className="migration-inline">
       {running ? <>
         <span role="status">{accounts
           ? "Checking " + running.completed + " of " + running.total + "…"
           : running.completed + " of " + running.total + " questions checked"}</span>
-        <button className="btn btn-sm" onClick={advisor.stop}>Stop</button>
-      </> : <button ref={triggerRef} type="button" className="btn btn-sm" aria-expanded={confirm}
-        aria-controls={confirm ? disclosureId : undefined} disabled={disabled} onClick={() => setConfirm(!confirm)}>
-        <Icon name="sparkles" size={14} /> {reviewed && !ask.length ? "Decision API results" : "Ask Decision API"}
-      </button>}
+        <button type="button" className="btn btn-sm" onClick={handleStop}>Stop</button>
+      </> : autoRun && ask.length > 0 && !conflict ? (
+        <button
+          ref={triggerRef}
+          type="button"
+          className="btn btn-sm"
+          disabled={disabled}
+          onClick={startRun}
+        >
+          <Icon name="sparkles" size={14} /> {error ? "Retry Decision API" : "Run Decision API"}
+        </button>
+      ) : (
+        <button ref={triggerRef} type="button" className="btn btn-sm" aria-expanded={confirm}
+          aria-controls={confirm ? disclosureId : undefined} disabled={disabled} onClick={() => setConfirm(!confirm)}>
+          <Icon name="sparkles" size={14} /> {reviewed && !ask.length ? "Decision API results" : "Ask Decision API"}
+        </button>
+      )}
     </div>
     {confirm && !running && <div id={disclosureId} className="migration-note decision-disclosure"
       onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeDisclosure(); } }}>
       <strong>{providerTitle(provider)}</strong>
       {reviewed > 0 && <p>{countLabel(suggested, "suggestion")} · {reviewed - suggested} unsure across {countLabel(reviewed, "unique question")}.</p>}
       <p>{accounts
-        ? "Use account labels, institution, type, subtype, balance sign and activity clues to classify types, flip debt balance signs, and suggest closing dates on new manual accounts. You can undo auto-fill in one click."
-        : "Compare merchant names and days apart for eligible pairs with equal signed amounts. The current filters limit which pairs are checked."}</p>
+        ? "Uses account labels, institution, type, subtype, balance sign and activity clues to classify types, flip debt balance signs, and suggest closing dates on new manual accounts. You can undo auto-fill in one click."
+        : "Compares merchant names and days apart for eligible pairs with equal signed amounts. The current filters limit which pairs are checked."}</p>
       {skippedStatementCount > 0 && <p>{countLabel(skippedStatementCount, "row")} using Original Statement text {skippedStatementCount === 1 ? "is" : "are"} excluded from this batch and kept for manual review.</p>}
       {samples.length > 0 && <p>Sample preview (digits redacted): {samples.join(" · ")}{ask.length > samples.length ? " · +" + (ask.length - samples.length) + " more" : ""}</p>}
       <p>Numeric identifiers are stripped. No amounts, dates, notes or files are sent to the provider. {provider.demo ? "The demo stays on this device." : "The provider may charge for requests."} {accounts ? "Existing accounts are never modified." : "Suggestions never change your ledger."}</p>
       <div className="migration-inline">
-        {!!ask.length && <button type="button" className="btn btn-sm" disabled={disabled} onClick={() => {
-          const startRevision = provider.revision;
-          setConfirm(false);
-          onRunStart?.();
-          void advisor.run(ask).then((result) => {
-            if (result.status === "completed" && advisor.isCurrent(startRevision) && onRunComplete) {
-              onRunComplete(result.answers);
-            }
-          });
-        }}>
+        {!!ask.length && <button type="button" className="btn btn-sm" disabled={disabled} onClick={startRun}>
           {accounts ? "Classify & prefill " : "Check "}{countLabel(ask.length, "question")}
         </button>}
         <button type="button" className="migration-link" onClick={closeDisclosure}>{ask.length ? "Cancel" : "Close"}</button>

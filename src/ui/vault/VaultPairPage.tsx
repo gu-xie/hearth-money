@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError } from "../../contracts/api";
-import type { CloudVaultInfo, LatestVaultRelease } from "../../contracts/types";
+import type { AiStatus, CloudVaultInfo, LatestVaultRelease } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
 import { clearDataCache } from "../../state/dataCache";
 import {
@@ -17,6 +17,7 @@ import {
 import { Icon } from "../shared/Icon";
 import { ReleaseNotesMarkdown } from "../shared/ReleaseNotesMarkdown";
 import { ResetVaultCard } from "../settings/ResetVaultCard";
+import { hasValidAiStatus, isAiInferenceConfigured } from "../settings/AiInferenceConfigSection";
 
 const RELEASES_URL = "https://github.com/gu-xie/hearth-money/releases/latest";
 
@@ -35,7 +36,11 @@ function formatPairCode(raw: string): string {
   return cleaned;
 }
 
-export const VaultPage: React.FC = () => {
+export interface VaultPageProps {
+  onOpenAiTab?: () => void;
+}
+
+export const VaultPage: React.FC<VaultPageProps> = ({ onOpenAiTab }) => {
   const {
     currentUser,
     cloudHousehold,
@@ -79,6 +84,7 @@ export const VaultPage: React.FC = () => {
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [revokingVaultId, setRevokingVaultId] = useState<string | null>(null);
+  const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
   const hadInitialOverviewRef = useRef(Boolean(vaultOverview));
   const hadActivePrimaryRef = useRef(
     Boolean(vaultOverview?.vaults.some((v) => v.is_primary && !v.revoked_at)),
@@ -215,6 +221,25 @@ export const VaultPage: React.FC = () => {
   useEffect(() => {
     void loadVaults(hadInitialOverviewRef.current);
   }, [loadVaults]);
+
+  useEffect(() => {
+    if (!connected || !isAdmin) {
+      setAiStatus(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .getAiStatus()
+      .then((status) => {
+        if (!cancelled) setAiStatus(hasValidAiStatus(status) ? status : null);
+      })
+      .catch(() => {
+        if (!cancelled) setAiStatus(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [connected, isAdmin]);
 
   // Refresh local vault card whenever the global AppContext poller reports online/offline.
   useEffect(() => {
@@ -879,10 +904,21 @@ export const VaultPage: React.FC = () => {
                     {isUpdatingVault ? "Updating…" : "Check & Update Vault"}
                   </button>
                 )}
-                {connected && (
+                {connected && isAdmin && aiStatus && !isAiInferenceConfigured(aiStatus) && (
                   <button
                     type="button"
                     className="btn btn-sm btn-primary"
+                    data-testid="vault-next-ai-btn"
+                    onClick={() => (onOpenAiTab ? onOpenAiTab() : setRoute("settings"))}
+                  >
+                    <Icon name="sparkles" size={12} />
+                    Next: Set up AI Inference →
+                  </button>
+                )}
+                {connected && (
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${isAdmin && aiStatus && !isAiInferenceConfigured(aiStatus) ? "" : "btn-primary"}`}
                     onClick={() => setRoute("dashboard")}
                   >
                     Continue to Dashboard →
@@ -1112,6 +1148,40 @@ export const VaultPage: React.FC = () => {
                 </div>
               </div>
             ) : null}
+
+            {connected && isAdmin && aiStatus && !isAiInferenceConfigured(aiStatus) && (
+              <div
+                className="vault-connecting-box"
+                role="region"
+                aria-label="Next step: Set up AI inference"
+                data-testid="vault-ai-next-step"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600, fontSize: 13 }}>
+                    <Icon name="sparkles" size={14} />
+                    <span>Next step: Set up AI inference before importing</span>
+                  </div>
+                  <p style={{ margin: "4px 0 0", fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                    Configure a local model (Ollama, LM Studio, vLLM) or external provider so Hearth
+                    automatically classifies accounts and transactions as you bring them in.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => (onOpenAiTab ? onOpenAiTab() : setRoute("settings"))}
+                >
+                  Configure AI Inference →
+                </button>
+              </div>
+            )}
 
             <div
               style={{

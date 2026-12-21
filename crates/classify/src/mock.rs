@@ -44,7 +44,35 @@ impl MockDecisionProvider {
                 let b = req.context["bank_merchant"].as_str().unwrap_or_default();
                 Some(if !a.is_empty() && !b.is_empty() && (a.contains(b) || b.contains(a)) { "same" } else { "unsure" })
             }
-            "monarch_account_status" => Some(if req.context["closure_in_label"] == true { "closed" } else { "unsure" }),
+            "monarch_account_status" => {
+                let closure_in_label = req.context["closure_in_label"].as_bool().unwrap_or(false);
+                let ends_early = req.context["ends_early_in_export"].as_bool().unwrap_or(false);
+                let tx_inactive = req.context["transactions_inactive"].as_bool().unwrap_or(false);
+                let window = req.context["inactivity_window"].as_str().unwrap_or("recent");
+                let ends_at_zero = req.context["ends_at_zero"].as_bool().unwrap_or(false);
+                let magnitude = req.context["balance_magnitude"].as_str().unwrap_or("unknown");
+                let acct_type = req.context["account_type"].as_str().unwrap_or("");
+                let has_tx = req.context["has_transactions"].as_bool().unwrap_or(false);
+                let is_passive_asset = matches!(
+                    acct_type,
+                    "savings" | "investment" | "real_estate" | "vehicle" | "valuable" | "other_asset"
+                );
+                let closed = if closure_in_label {
+                    true
+                } else if ends_early && ends_at_zero {
+                    matches!(window, "extended" | "over_year")
+                        || (window == "quarter" && (has_tx || !is_passive_asset))
+                } else if ends_early && matches!(window, "extended" | "over_year") {
+                    matches!(magnitude, "zero" | "nominal")
+                        || (window == "over_year" && has_tx)
+                } else {
+                    tx_inactive
+                        && window == "over_year"
+                        && matches!(magnitude, "zero" | "nominal")
+                        && !is_passive_asset
+                };
+                Some(if closed { "closed" } else { "unsure" })
+            }
             "monarch_account_type" => {
                 let fields = ["type", "subtype", "product"]
                     .map(|k| req.context[k].as_str().unwrap_or_default().to_ascii_lowercase());

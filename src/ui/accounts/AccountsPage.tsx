@@ -142,6 +142,9 @@ export const AccountsPage: React.FC = () => {
   const [expandedLinksConnId, setExpandedLinksConnId] = useState<string | null>(null);
   const [duplicateSuggestions, setDuplicateSuggestions] = useState<DuplicateAccountSuggestion[]>([]);
   const [mergingDupId, setMergingDupId] = useState<string | null>(null);
+  const [swappedDupPairs, setSwappedDupPairs] = useState<Record<string, boolean>>({});
+  const [hidingDupId, setHidingDupId] = useState<string | null>(null);
+  const [mergingAllDups, setMergingAllDups] = useState(false);
 
   // Remove / Purge Bank Feed modal state
   const [removeConnTarget, setRemoveConnTarget] = useState<Connection | null>(null);
@@ -637,25 +640,97 @@ export const AccountsPage: React.FC = () => {
     }
   };
 
+  const resolveDupDirection = (sug: DuplicateAccountSuggestion) => {
+    const pairKey = `${sug.primary_account_id}:${sug.duplicate_account_id}`;
+    const swapped = Boolean(swappedDupPairs[pairKey] && sug.swap_merge_revision);
+    return {
+      pairKey,
+      swapped,
+      primaryId: swapped ? sug.duplicate_account_id : sug.primary_account_id,
+      primaryName: swapped ? sug.duplicate_account_name : sug.primary_account_name,
+      primaryInst: swapped
+        ? (sug.duplicate_institution_name ?? sug.institution_name)
+        : (sug.primary_institution_name ?? sug.institution_name),
+      duplicateId: swapped ? sug.primary_account_id : sug.duplicate_account_id,
+      duplicateName: swapped ? sug.primary_account_name : sug.duplicate_account_name,
+      duplicateInst: swapped
+        ? (sug.primary_institution_name ?? sug.institution_name)
+        : (sug.duplicate_institution_name ?? sug.institution_name),
+      revision: swapped ? (sug.swap_merge_revision ?? sug.merge_revision) : sug.merge_revision,
+      blockers: swapped ? (sug.swap_blockers ?? sug.blockers ?? []) : (sug.blockers ?? []),
+    };
+  };
+
   const handleMergeDuplicate = async (sug: DuplicateAccountSuggestion) => {
-    if (mergingDupId || (sug.blockers?.length ?? 0) > 0) return;
-    setMergingDupId(sug.duplicate_account_id);
+    const dir = resolveDupDirection(sug);
+    if (mergingDupId || mergingAllDups || dir.blockers.length > 0) return;
+    setMergingDupId(dir.duplicateId);
     try {
       const res = await api.mergeDuplicateAccount(
-        sug.primary_account_id,
-        sug.duplicate_account_id,
-        sug.merge_revision,
+        dir.primaryId,
+        dir.duplicateId,
+        dir.revision,
       );
       invalidateCache(["net-worth:", "accounts", "connections", "cash-flow:", "spend-pulse:", "transactions"]);
       triggerRefresh();
       pushToast(
-        `Merged ${sug.duplicate_account_name} into ${sug.primary_account_name} (${res.moved_transactions} moved, ${res.deduplicated_transactions} deduplicated)`,
+        `Merged ${dir.duplicateName} into ${dir.primaryName} (${res.moved_transactions} moved, ${res.deduplicated_transactions} deduplicated)`,
       );
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Could not merge duplicate accounts");
       triggerRefresh();
     } finally {
       setMergingDupId(null);
+    }
+  };
+
+  const handleHideDuplicate = async (sug: DuplicateAccountSuggestion) => {
+    const dir = resolveDupDirection(sug);
+    if (hidingDupId || mergingDupId || mergingAllDups) return;
+    setHidingDupId(dir.duplicateId);
+    try {
+      await api.updateAccount(dir.duplicateId, { is_hidden: true });
+      invalidateCache(["net-worth:", "accounts", "cash-flow:", "spend-pulse:", "transactions"]);
+      triggerRefresh();
+      pushToast(`Hid duplicate account ${dir.duplicateName} (${dir.duplicateInst})`);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Could not hide duplicate account");
+    } finally {
+      setHidingDupId(null);
+    }
+  };
+
+  const handleMergeAllReadyDuplicates = async () => {
+    if (mergingAllDups || mergingDupId || hidingDupId) return;
+    const ready = duplicateSuggestions
+      .map((sug) => ({ sug, dir: resolveDupDirection(sug) }))
+      .filter(({ dir }) => dir.blockers.length === 0);
+    if (ready.length === 0) return;
+    setMergingAllDups(true);
+    let mergedCount = 0;
+    let failedCount = 0;
+    let lastErr: string | null = null;
+    try {
+      for (const { dir } of ready) {
+        try {
+          await api.mergeDuplicateAccount(dir.primaryId, dir.duplicateId, dir.revision);
+          mergedCount += 1;
+        } catch (err) {
+          failedCount += 1;
+          lastErr = err instanceof Error ? err.message : "Could not merge duplicate accounts";
+        }
+      }
+      invalidateCache(["net-worth:", "accounts", "connections", "cash-flow:", "spend-pulse:", "transactions"]);
+      triggerRefresh();
+      if (mergedCount > 0 && failedCount > 0) {
+        pushToast(`Deduplicated ${mergedCount} accounts (${failedCount} skipped: ${lastErr ?? "retry needed"})`);
+      } else if (mergedCount > 0) {
+        pushToast(`Deduplicated ${mergedCount} duplicate ${mergedCount === 1 ? "account" : "accounts"}`);
+      } else if (failedCount > 0) {
+        pushToast(lastErr ?? "Could not merge duplicate accounts");
+      }
+    } finally {
+      setMergingAllDups(false);
     }
   };
 
@@ -1130,22 +1205,41 @@ export const AccountsPage: React.FC = () => {
             gap: 8,
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <Icon name="wallet" size={14} />
               <strong style={{ fontSize: 13 }}>
                 {duplicateSuggestions.length} existing duplicate account{duplicateSuggestions.length === 1 ? "" : "s"} detected across bank feeds
               </strong>
             </div>
-            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-              Conflict-checked merge: blocks conflicting edits, splits, or balances before changing any rows
-            </span>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                Pick which account to keep, merge &amp; stop future duplicates, or hide one
+              </span>
+              {duplicateSuggestions.filter((s) => resolveDupDirection(s).blockers.length === 0).length >= 2 && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={mergingAllDups || Boolean(mergingDupId)}
+                  onClick={() => void handleMergeAllReadyDuplicates()}
+                >
+                  {mergingAllDups
+                    ? "Deduplicating…"
+                    : `Merge All Ready (${duplicateSuggestions.filter((s) => resolveDupDirection(s).blockers.length === 0).length})`}
+                </button>
+              )}
+            </div>
           </div>
           {duplicateSuggestions.map((sug) => {
-            const hasBlockers = (sug.blockers?.length ?? 0) > 0;
+            const dir = resolveDupDirection(sug);
+            const hasBlockers = dir.blockers.length > 0;
+            const distinctInst =
+              dir.primaryInst &&
+              dir.duplicateInst &&
+              dir.primaryInst.trim().toLowerCase() !== dir.duplicateInst.trim().toLowerCase();
             return (
               <div
-                key={`${sug.primary_account_id}:${sug.duplicate_account_id}`}
+                key={dir.pairKey}
                 style={{
                   display: "flex",
                   flexDirection: "column",
@@ -1157,32 +1251,65 @@ export const AccountsPage: React.FC = () => {
                   fontSize: 12,
                 }}
               >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
                   <div>
-                    <strong>{sug.duplicate_account_name}</strong> → merge into{" "}
-                    <strong>{sug.primary_account_name}</strong>
+                    <strong>{dir.duplicateName}</strong>
+                    {distinctInst && (
+                      <span style={{ color: "var(--text-muted)" }}> ({dir.duplicateInst})</span>
+                    )}{" "}
+                    → keep <strong>{dir.primaryName}</strong>
+                    {distinctInst && (
+                      <span style={{ color: "var(--text-muted)" }}> ({dir.primaryInst})</span>
+                    )}
                     <span style={{ color: "var(--text-muted)", marginLeft: 8 }}>
-                      {sug.institution_name}
+                      {!distinctInst ? sug.institution_name : ""}
                       {sug.mask ? ` ••••${sug.mask}` : ""} · matched by {sug.match_reason}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    style={{ fontSize: 12, padding: "4px 10px" }}
-                    disabled={hasBlockers || mergingDupId === sug.duplicate_account_id}
-                    onClick={() => void handleMergeDuplicate(sug)}
-                  >
-                    {mergingDupId === sug.duplicate_account_id
-                      ? "Merging…"
-                      : hasBlockers
-                        ? "Resolve Conflicts First"
-                        : "Merge & Deduplicate"}
-                  </button>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    {sug.swap_merge_revision && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        style={{ fontSize: 11.5, padding: "4px 8px" }}
+                        disabled={mergingAllDups || mergingDupId === dir.duplicateId}
+                        onClick={() =>
+                          setSwappedDupPairs((prev) => ({
+                            ...prev,
+                            [dir.pairKey]: !prev[dir.pairKey],
+                          }))
+                        }
+                      >
+                        Swap Winner
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ fontSize: 11.5, padding: "4px 8px" }}
+                      disabled={mergingAllDups || hidingDupId === dir.duplicateId || mergingDupId === dir.duplicateId}
+                      onClick={() => void handleHideDuplicate(sug)}
+                    >
+                      {hidingDupId === dir.duplicateId ? "Hiding…" : "Hide Duplicate"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ fontSize: 12, padding: "4px 10px" }}
+                      disabled={hasBlockers || mergingAllDups || mergingDupId === dir.duplicateId}
+                      onClick={() => void handleMergeDuplicate(sug)}
+                    >
+                      {mergingDupId === dir.duplicateId
+                        ? "Merging…"
+                        : hasBlockers
+                          ? "Resolve Conflicts First"
+                          : "Merge & Deduplicate"}
+                    </button>
+                  </div>
                 </div>
                 {hasBlockers && (
                   <div style={{ fontSize: 11, color: "var(--red)" }}>
-                    {sug.blockers.join(" ")}
+                    {dir.blockers.join(" ")}
                   </div>
                 )}
               </div>

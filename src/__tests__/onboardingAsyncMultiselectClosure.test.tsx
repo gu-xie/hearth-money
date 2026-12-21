@@ -1,0 +1,811 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { App } from "../App";
+import { api, setDemoAdapterMode } from "../contracts/api";
+import type {
+  MonarchAccount,
+  MonarchInput,
+  MonarchOptions,
+  MonarchPreview,
+  MonarchRow,
+  ReviewQuestion,
+} from "../contracts/monarch";
+import type { AiStatus, User } from "../contracts/types";
+import { AppProvider } from "../state/AppContext";
+import { clearDataCache } from "../state/dataCache";
+import { AccountStep } from "../ui/import/AccountStep";
+import { accountQuestions } from "../ui/import/DecisionAssist";
+import { TransactionStep } from "../ui/import/TransactionStep";
+import type { Wizard } from "../ui/import/useMonarch";
+import { VaultPage } from "../ui/vault/VaultPairPage";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+const ADMIN_USER: User = {
+  id: "u-admin",
+  email: "admin@hearthmoney.app",
+  display_name: "Admin",
+  role: "admin",
+  created_at: "2026-12-01T00:00:00Z",
+  updated_at: "2026-12-01T00:00:00Z",
+};
+
+const UNCONFIGURED_AI_STATUS: AiStatus = {
+  local_only_mode: false,
+  decision_profile: {
+    id: "off",
+    name: "Off",
+    role: "decision",
+    kind: "off",
+    endpoint: "",
+    host: "",
+    model: "",
+    enabled: false,
+    privacy_scope: "on_this_host",
+    auto_apply_threshold: 0.9,
+  },
+  insights_profile: {
+    id: "mock-insights",
+    name: "Built-in Local Grounded Q&A",
+    role: "insights",
+    kind: "local_grounded",
+    endpoint: "local://grounded",
+    host: "localhost",
+    model: "local-grounded",
+    enabled: true,
+    privacy_scope: "on_this_host",
+  },
+};
+
+const CONFIGURED_AI_STATUS: AiStatus = {
+  ...UNCONFIGURED_AI_STATUS,
+  decision_profile: {
+    id: "ollama-local",
+    name: "Ollama Local",
+    role: "decision",
+    kind: "openai_compatible",
+    endpoint: "http://127.0.0.1:11434/v1/chat/completions",
+    host: "127.0.0.1",
+    model: "qwen2.5:7b",
+    enabled: true,
+    privacy_scope: "on_this_host",
+    auto_apply_threshold: 0.9,
+  },
+};
+
+function makeMonarchAccount(overrides: Partial<MonarchAccount> & { name: string }): MonarchAccount {
+  return {
+    target: "new",
+    reason: "new",
+    suggested_id: null,
+    candidates: [],
+    bulk_ready: true,
+    source_mask: null,
+    metadata: {
+      institution: null,
+      kind: null,
+      subtype: null,
+      status: "unknown",
+      closed_on: null,
+      suggested_closed_on: null,
+      closed_label: false,
+      ended_early: false,
+      has_positive_balance: false,
+      has_negative_balance: false,
+    },
+    same_source_as: null,
+    issues: [],
+    asset_kind: null,
+    remembered_id: null,
+    account_type: "other",
+    visibility: "shared",
+    before: null,
+    closed_on: null,
+    invert_balances: false,
+    skip_balances: false,
+    transactions: 0,
+    balances: 1,
+    from: "2022-04-09",
+    to: "2024-06-28",
+    bank_from: null,
+    new_rows: 0,
+    matched_rows: 0,
+    excluded_rows: 0,
+    balance_new: 1,
+    balance_kept: 0,
+    latest_balance: -330,
+    current_after: -330,
+    ...overrides,
+  };
+}
+
+function makeBaseInput(): MonarchInput {
+  return {
+    files: [{ name: "export.csv", content: "Date,Account,Balance\n2024-06-28,Citi Double Cash Card,-3.30" }],
+    mappings: {},
+    category_mode: "hearth",
+    category_mappings: {},
+    recategorize_matches: false,
+    mark_categorized_reviewed: false,
+    skip_tags: false,
+    session_tag: null,
+    resolutions: {},
+    omitted_rows: [],
+  };
+}
+
+describe("Onboarding AI setup, triage multi-select shortcuts, and seamless Monarch Decision API", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    clearDataCache();
+    window.sessionStorage.clear();
+    setDemoAdapterMode(true);
+  });
+
+  it("guides users to set up AI inference on an empty paired vault before adding accounts", async () => {
+    setDemoAdapterMode(false);
+    let currentAiStatus: AiStatus = UNCONFIGURED_AI_STATUS;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(typeof input === "string" ? input : input.toString(), "http://localhost").pathname;
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (path === "/api/v1/auth/status") {
+          return jsonResponse({
+            setup_required: false,
+            vault_locked: false,
+            demo_mode: false,
+            edition: "saas",
+            auth_mode: "google_oauth",
+            current_user: ADMIN_USER,
+            household: {
+              id: "hh-1",
+              name: "Household",
+              storage_mode: "privacy_vault",
+              plan_code: "pro_managed_sync",
+              subscription_status: "active",
+              trial_ends_at: null,
+              max_members: 4,
+            },
+            entitlement: {
+              status: "active",
+              plan_code: "pro_managed_sync",
+              is_writable: true,
+              is_trial_expired: false,
+              trial_ends_at: null,
+              days_remaining: null,
+              read_only_reason: null,
+            },
+          });
+        }
+        if (path === "/api/v1/vaults") {
+          return jsonResponse({
+            connected: true,
+            vaults: [
+              {
+                id: "v-1",
+                household_id: "hh-1",
+                device_name: "Home Mac",
+                os: "macos",
+                app_version: "0.15.0",
+                is_primary: true,
+                last_seen_at: "2026-12-20T00:00:00Z",
+                revoked_at: null,
+                created_at: "2026-12-01T00:00:00Z",
+                connected: true,
+              },
+            ],
+          });
+        }
+        if (path === "/api/v1/household/users") return jsonResponse([ADMIN_USER]);
+        if (path === "/api/v1/sandbox/status") {
+          return jsonResponse({ has_sample_data: false, sample_accounts: 0, sample_transactions: 0, sample_connections: 0 });
+        }
+        if (path === "/api/v1/accounts") return jsonResponse([]);
+        if (path === "/api/v1/accounts/net-worth") return jsonResponse([]);
+        if (path === "/api/v1/connections") return jsonResponse([]);
+        if (path === "/api/v1/transactions") return jsonResponse([]);
+        if (path === "/api/v1/recurring") return jsonResponse([]);
+        if (path === "/api/v1/analytics/cash-flow") {
+          return jsonResponse({
+            month: "2026-12",
+            income_cents: 0,
+            expenses_cents: 0,
+            net_savings_cents: 0,
+            savings_rate_pct: 0,
+            income_sources: [],
+            expense_groups: [],
+          });
+        }
+        if (path === "/api/v1/ai/status") return jsonResponse(currentAiStatus);
+        if (path === "/api/v1/ai/config" && method === "PATCH") {
+          currentAiStatus = CONFIGURED_AI_STATUS;
+          return jsonResponse(currentAiStatus);
+        }
+        return jsonResponse({});
+      }),
+    );
+
+    render(<App initialRoute="dashboard" />);
+
+    expect(await screen.findByText("Welcome to Hearth Money — Get Started")).toBeInTheDocument();
+    expect(await screen.findByTestId("onboarding-ai-step")).toBeInTheDocument();
+    expect(screen.getByText(/Step 2 of 3 · Set up AI inference/i)).toBeInTheDocument();
+
+    // Skipping hides the inline AI form and surfaces the compact summary bar.
+    fireEvent.click(screen.getByRole("button", { name: /Skip for now/i }));
+    await waitFor(() => expect(screen.queryByTestId("onboarding-ai-step")).not.toBeInTheDocument());
+    expect(await screen.findByTestId("onboarding-ai-summary")).toBeInTheDocument();
+
+    // Re-opening AI setup from summary and saving transitions to configured summary.
+    fireEvent.click(screen.getByRole("button", { name: /Set up AI Inference/i }));
+    expect(await screen.findByTestId("onboarding-ai-step")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Save AI & Continue/i }));
+    await waitFor(() => expect(screen.queryByTestId("onboarding-ai-step")).not.toBeInTheDocument());
+    expect(await screen.findByText(/AI inference ready:/i)).toBeInTheDocument();
+  });
+
+  it("shows Next: Set up AI Inference CTA on connected VaultPage when AI is unconfigured", async () => {
+    setDemoAdapterMode(false);
+    const onOpenAiTab = vi.fn();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const path = new URL(typeof input === "string" ? input : input.toString(), "http://localhost").pathname;
+        if (path === "/api/v1/auth/status") {
+          return jsonResponse({
+            setup_required: false,
+            vault_locked: false,
+            demo_mode: false,
+            edition: "saas",
+            auth_mode: "google_oauth",
+            current_user: ADMIN_USER,
+            household: {
+              id: "hh-1",
+              name: "Household",
+              storage_mode: "privacy_vault",
+              plan_code: "pro_managed_sync",
+              subscription_status: "active",
+              trial_ends_at: null,
+              max_members: 4,
+            },
+            entitlement: {
+              status: "active",
+              plan_code: "pro_managed_sync",
+              is_writable: true,
+              is_trial_expired: false,
+              trial_ends_at: null,
+              days_remaining: null,
+              read_only_reason: null,
+            },
+          });
+        }
+        if (path === "/api/v1/vaults") {
+          return jsonResponse({
+            connected: true,
+            vaults: [
+              {
+                id: "v-1",
+                household_id: "hh-1",
+                device_name: "Home Mac",
+                os: "macos",
+                app_version: "0.15.0",
+                is_primary: true,
+                last_seen_at: "2026-12-20T00:00:00Z",
+                revoked_at: null,
+                created_at: "2026-12-01T00:00:00Z",
+                connected: true,
+              },
+            ],
+          });
+        }
+        if (path === "/api/v1/ai/status") return jsonResponse(UNCONFIGURED_AI_STATUS);
+        if (path === "/api/v1/household/users") return jsonResponse([ADMIN_USER]);
+        if (path === "/api/v1/sandbox/status") {
+          return jsonResponse({ has_sample_data: false, sample_accounts: 0, sample_transactions: 0, sample_connections: 0 });
+        }
+        return jsonResponse({});
+      }),
+    );
+
+    render(
+      <AppProvider initialRoute="vault">
+        <VaultPage onOpenAiTab={onOpenAiTab} />
+      </AppProvider>,
+    );
+
+    const nextAiBtn = await screen.findByTestId("vault-next-ai-btn");
+    fireEvent.click(nextAiBtn);
+    expect(onOpenAiTab).toHaveBeenCalledTimes(1);
+  });
+
+  it("supports Ctrl/Cmd+A select-all, Shift+Click range select, Shift+Arrow/J/K extend, and tri-state Select All in Triage", async () => {
+    setDemoAdapterMode(true);
+    render(<App initialRoute="transactions" />);
+
+    const row0 = await screen.findByTestId("tx-row-0");
+    const row2 = screen.getByTestId("tx-row-2");
+    const selectAllCheckbox = screen.getByTestId("select-all-tx-checkbox") as HTMLInputElement;
+    const allRows = screen.getAllByTestId(/^tx-row-\d+$/);
+    expect(allRows.length).toBeGreaterThanOrEqual(4);
+
+    // 1. Ctrl+A selects all visible transactions
+    fireEvent.keyDown(window, { key: "a", ctrlKey: true });
+    await waitFor(() => expect(selectAllCheckbox.checked).toBe(true));
+    expect(screen.getByRole("button", { name: new RegExp(`Review ${allRows.length} selected`) })).toBeInTheDocument();
+
+    // 2. Cmd+A when all are selected toggles selection off
+    fireEvent.keyDown(window, { key: "a", metaKey: true });
+    await waitFor(() => expect(selectAllCheckbox.checked).toBe(false));
+
+    // 3. Ctrl+A inside search input is ignored (native text selection preserved)
+    const searchInput = screen.getByPlaceholderText(/Search or filter/i);
+    fireEvent.keyDown(searchInput, { key: "a", ctrlKey: true });
+    expect(selectAllCheckbox.checked).toBe(false);
+
+    // 4. Shift+Click range select from row 0 to row 2 selects rows 0, 1, 2 (3 rows)
+    const checkbox0 = row0.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    const checkbox2 = row2.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    fireEvent.click(checkbox0);
+    await waitFor(() => expect(checkbox0.checked).toBe(true));
+    fireEvent.click(checkbox2, { shiftKey: true });
+    await waitFor(() => expect(screen.getByRole("button", { name: /Review 3 selected/ })).toBeInTheDocument());
+    expect(selectAllCheckbox.indeterminate).toBe(true);
+
+    // 5. Shift+ArrowDown extends selection to row 3 (4 rows selected)
+    fireEvent.keyDown(window, { key: "ArrowDown", shiftKey: true });
+    await waitFor(() => expect(screen.getByRole("button", { name: /Review 4 selected/ })).toBeInTheDocument());
+
+    // 6. Escape clears selection
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("button", { name: /Review \d+ selected/ })).not.toBeInTheDocument());
+    expect(selectAllCheckbox.checked).toBe(false);
+    expect(selectAllCheckbox.indeterminate).toBe(false);
+
+    // 7. Focusing a checkbox still allows Ctrl+A and Shift+ArrowDown shortcuts (Neon R1 #6)
+    checkbox0.focus();
+    fireEvent.click(checkbox0);
+    await waitFor(() => expect(checkbox0.checked).toBe(true));
+    fireEvent.keyDown(checkbox0, { key: "ArrowDown", shiftKey: true });
+    await waitFor(() => expect(screen.getByRole("button", { name: /Review 2 selected/ })).toBeInTheDocument());
+    fireEvent.keyDown(checkbox0, { key: "a", ctrlKey: true });
+    await waitFor(() => expect(selectAllCheckbox.checked).toBe(true));
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(selectAllCheckbox.checked).toBe(false));
+
+    // 8. Shift+Click directly on rows selects range without toggling expand
+    fireEvent.click(row0);
+    fireEvent.click(row2, { shiftKey: true });
+    await waitFor(() => expect(screen.getByRole("button", { name: /Review 3 selected/ })).toBeInTheDocument());
+  });
+
+  it("automatically runs Monarch Decision API without manual prompts and closes stale residual-balance accounts", async () => {
+    const citi = makeMonarchAccount({
+      name: "Citi Double Cash Card",
+      account_type: "other",
+      transactions: 69,
+      balances: 634,
+      from: "2022-04-09",
+      to: "2024-06-28",
+      latest_balance: -330,
+      current_after: -330,
+      metadata: {
+        institution: null,
+        kind: null,
+        subtype: null,
+        status: "unknown",
+        closed_on: null,
+        suggested_closed_on: "2024-06-29",
+        closed_label: false,
+        ended_early: true,
+        transactions_ended_early: true,
+        inactivity_window: "over_year",
+        last_transaction_date: "2024-06-28",
+        has_positive_balance: false,
+        has_negative_balance: true,
+      },
+    });
+
+    const qs = accountQuestions(citi, true, true);
+    const closureQ = qs.find((q) => q.kind === "closure");
+    expect(closureQ).toEqual({
+      kind: "closure",
+      name: "Citi Double Cash Card",
+      closed_label: false,
+      ended_early: true,
+      zero: false,
+      account_type: "other",
+      transactions_ended_early: true,
+      inactivity_window: "over_year",
+      balance: "negative",
+      balance_magnitude: "nominal",
+      has_transactions: true,
+      has_balances: true,
+    });
+
+    const plan: MonarchPreview = {
+      revision: "rev-citi-auto",
+      created_tags: [],
+      created_categories: [],
+      files: [{ name: "export.csv", kind: "balances", count: 634, needs_account: false }],
+      accounts: [citi],
+      categories: {},
+      rows: [],
+      balance_conflicts: [],
+      warnings: [],
+      blockers: [],
+      summary: {
+        new_rows: 69, matched_rows: 0, repeated_rows: 0, pending_rows: 0, excluded_rows: 0, needs_review: 0,
+        updated_rows: 0, linked_rows: 0, balance_new: 634, balance_duplicates: 0, balance_conflicts: 0,
+        balance_replaced: 0, balance_excluded: 0, recategorized: 0, marked_reviewed: 0, uncategorized: 0,
+        tags_added: 0, notes_added: 0, transfer_pairs: 0, accounts_created: 1, account_links_changed: 0,
+        connected_accounts: 0, manual_accounts: 1, invalid_rows: 0,
+      },
+    };
+
+    const appliedPatches: Partial<MonarchInput>[] = [];
+    let currentInput = makeBaseInput();
+    let autoFilled: Wizard["autoFilled"] = {};
+    const options: MonarchOptions = {
+      accounts: [],
+      categories: [],
+      manual_ids: [],
+      decision_review: {
+        revision: "dr-auto-citi",
+        providers: ["Local Ollama"],
+        mode: "single",
+        minimum: 0.9,
+        demo: false,
+        structural_clues: true,
+        closure_signals: true,
+      },
+    };
+
+    const seenQuestions: ReviewQuestion[] = [];
+    vi.spyOn(api, "reviewMonarch").mockImplementation(async (_rev, batch) => {
+      seenQuestions.push(...batch);
+      return batch.map((q) => {
+        if (q.kind === "account") return { label: "credit", confidence: 0.98 };
+        if (q.kind === "closure") return { label: "closed", confidence: 0.95 };
+        return { label: "unsure", confidence: 0.5 };
+      });
+    });
+
+    const wizard: Wizard = {
+      step: "accounts",
+      setStep: vi.fn(),
+      input: currentInput,
+      preview: plan,
+      options,
+      optionsError: "",
+      refreshOptions: vi.fn(async () => {}),
+      checking: false,
+      stale: false,
+      saving: false,
+      example: false,
+      previewOnly: false,
+      isWritable: true,
+      autosaveActive: false,
+      currentAccount: citi.name,
+      setCurrentAccount: vi.fn(),
+      queue: null,
+      setQueue: vi.fn(),
+      autoFilled,
+      setAutoFilled: (next: Wizard["autoFilled"]) => { autoFilled = next; },
+      clearedFields: {},
+      setClearedFields: vi.fn(),
+      isReviewed: () => false,
+      confirmAccount: vi.fn(),
+      confirmAccounts: vi.fn(),
+      attach: vi.fn(),
+      resumeFiles: vi.fn(),
+      editRows: vi.fn(),
+      getLatestState: () => ({
+        input: currentInput,
+        preview: plan,
+        reviewed: new Map(),
+        autoFilled,
+        clearedFields: {},
+      }),
+      edit: (patchOrFn: Parameters<Wizard["edit"]>[0]) => {
+        const patch = typeof patchOrFn === "function"
+          ? patchOrFn(currentInput, { input: currentInput, preview: plan, reviewed: new Map(), autoFilled, clearedFields: {} })
+          : patchOrFn;
+        if (!patch) return;
+        currentInput = { ...currentInput, ...patch };
+        appliedPatches.push(patch);
+      },
+    } as unknown as Wizard;
+
+    render(
+      <AppProvider>
+        <AccountStep w={wizard} plan={plan} connect={vi.fn()} />
+      </AppProvider>,
+    );
+
+    // Zero manual clicks: Decision API auto-runs and fills BOTH credit card type AND closing date!
+    await waitFor(() => expect(appliedPatches.length).toBeGreaterThanOrEqual(1));
+    expect(seenQuestions.some((q) => q.kind === "closure")).toBe(true);
+    expect(currentInput.mappings["Citi Double Cash Card"]).toMatchObject({
+      target: "new",
+      account_type: "credit",
+      closed_on: "2024-06-29",
+    });
+  });
+
+  it("automatically runs Monarch Decision API in TransactionStep for eligible duplicate pairs without manual clicks", async () => {
+    const row: MonarchRow = {
+      row_index: 0,
+      posted_date: "2026-06-10",
+      merchant_name: "Blue Bottle",
+      account_name: "Checking",
+      amount_cents: -675,
+      source_category: "Coffee",
+      category_name: "Coffee & Cafes",
+      category_reason: "hearth",
+      status: "review",
+      reason: "possible",
+      bulk_eligible: true,
+      matched: {
+        id: "tx-bank-1",
+        date: "2026-06-11",
+        merchant: "BLUE BOTTLE COFFEE",
+        amount_cents: -675,
+        category: "Coffee & Cafes",
+      },
+    };
+    const plan: MonarchPreview = {
+      revision: "rev-tx-auto",
+      created_tags: [],
+      created_categories: [],
+      files: [],
+      accounts: [makeMonarchAccount({ name: "Checking", target: "acct-1" })],
+      categories: {},
+      rows: [row],
+      balance_conflicts: [],
+      warnings: [],
+      blockers: [],
+      summary: {
+        new_rows: 0, matched_rows: 0, repeated_rows: 0, pending_rows: 0, excluded_rows: 0, needs_review: 1,
+        updated_rows: 0, linked_rows: 0, balance_new: 0, balance_duplicates: 0, balance_conflicts: 0,
+        balance_replaced: 0, balance_excluded: 0, recategorized: 0, marked_reviewed: 0, uncategorized: 0,
+        tags_added: 0, notes_added: 0, transfer_pairs: 0, accounts_created: 0, account_links_changed: 0,
+        connected_accounts: 1, manual_accounts: 0, invalid_rows: 0,
+      },
+    };
+    const reviewSpy = vi.spyOn(api, "reviewMonarch").mockResolvedValueOnce([{ label: "same", confidence: 0.96 }]);
+    const wizard: Wizard = {
+      step: "transactions",
+      setStep: vi.fn(),
+      input: makeBaseInput(),
+      preview: plan,
+      options: {
+        accounts: [],
+        categories: [],
+        manual_ids: [],
+        saved_imports: true,
+        decision_review: {
+          revision: "dr-tx-auto",
+          providers: ["Local Ollama"],
+          mode: "single",
+          minimum: 0.9,
+          demo: false,
+        },
+      },
+      checking: false,
+      stale: false,
+      saving: false,
+      example: false,
+      isWritable: true,
+      queue: { filter: "review", account: "", search: "", row: 0 },
+      setQueue: vi.fn(),
+      refreshOptions: vi.fn(async () => {}),
+      editRows: vi.fn(),
+      resumeFiles: vi.fn(),
+    } as unknown as Wizard;
+
+    render(
+      <AppProvider>
+        <TransactionStep w={wizard} plan={plan} />
+      </AppProvider>,
+    );
+
+    await waitFor(() => expect(reviewSpy).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/Decision API suggests “Same transaction” · 96%/i)).toBeInTheDocument();
+  });
+
+  it("supports keyboard navigation in Monarch AccountStep (J/K, Arrows, Enter, S, B) and BulkAccounts dialog", async () => {
+    const a1 = makeMonarchAccount({ name: "Card One", account_type: "credit", target: "new", bulk_ready: true });
+    const a2 = makeMonarchAccount({ name: "Card Two", account_type: "credit", target: "new", bulk_ready: true });
+    const plan: MonarchPreview = {
+      revision: "rev-kbd-monarch",
+      created_tags: [],
+      created_categories: [],
+      files: [],
+      accounts: [a1, a2],
+      categories: {},
+      rows: [],
+      balance_conflicts: [],
+      warnings: [],
+      blockers: [],
+      summary: {
+        new_rows: 0, matched_rows: 0, repeated_rows: 0, pending_rows: 0, excluded_rows: 0, needs_review: 0,
+        updated_rows: 0, linked_rows: 0, balance_new: 2, balance_duplicates: 0, balance_conflicts: 0,
+        balance_replaced: 0, balance_excluded: 0, recategorized: 0, marked_reviewed: 0, uncategorized: 0,
+        tags_added: 0, notes_added: 0, transfer_pairs: 0, accounts_created: 2, account_links_changed: 0,
+        connected_accounts: 0, manual_accounts: 2, invalid_rows: 0,
+      },
+    };
+    const setCurrentAccount = vi.fn();
+    const confirmAccount = vi.fn();
+    const confirmAccounts = vi.fn();
+    const edit = vi.fn();
+    const wizard: Wizard = {
+      step: "accounts",
+      setStep: vi.fn(),
+      input: makeBaseInput(),
+      preview: plan,
+      options: { accounts: [], categories: [], manual_ids: [] },
+      optionsError: "",
+      refreshOptions: vi.fn(async () => {}),
+      checking: false,
+      stale: false,
+      saving: false,
+      example: false,
+      previewOnly: false,
+      isWritable: true,
+      autosaveActive: false,
+      currentAccount: "Card One",
+      setCurrentAccount,
+      queue: null,
+      setQueue: vi.fn(),
+      autoFilled: {},
+      setAutoFilled: vi.fn(),
+      clearedFields: {},
+      setClearedFields: vi.fn(),
+      isReviewed: () => false,
+      confirmAccount,
+      confirmAccounts,
+      attach: vi.fn(),
+      resumeFiles: vi.fn(),
+      editRows: vi.fn(),
+      getLatestState: () => ({
+        input: makeBaseInput(),
+        preview: plan,
+        reviewed: new Map(),
+        autoFilled: {},
+        clearedFields: {},
+      }),
+      edit,
+    } as unknown as Wizard;
+
+    render(
+      <AppProvider>
+        <AccountStep w={wizard} plan={plan} connect={vi.fn()} />
+      </AppProvider>,
+    );
+
+    // Move focus away from heading onto document.body and press J -> visits Card Two
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    fireEvent.keyDown(window, { key: "j" });
+    expect(setCurrentAccount).toHaveBeenCalledWith("Card Two");
+
+    // Enter confirms active account even when heading is NOT focused!
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(confirmAccount).toHaveBeenCalledWith(a1);
+
+    // S skips active account
+    fireEvent.keyDown(window, { key: "s" });
+    expect(edit).toHaveBeenCalled();
+
+    // B opens Review in bulk dialog
+    fireEvent.keyDown(window, { key: "b" });
+    const bulkHeading = await screen.findByText("Review accounts in bulk");
+    const bulkDialog = bulkHeading.closest("dialog")!;
+    expect(bulkDialog).toBeInTheDocument();
+
+    // J moves focused row inside BulkAccounts, Cmd+Enter confirms ready accounts!
+    fireEvent.keyDown(bulkDialog, { key: "j" });
+    const focusedRows = bulkDialog.querySelectorAll('.bulk-account-row[data-focused="true"]');
+    expect(focusedRows).toHaveLength(1);
+    expect(focusedRows[0].textContent).toContain("Card Two");
+
+    fireEvent.keyDown(bulkDialog, { key: "Enter", metaKey: true });
+    expect(confirmAccounts).toHaveBeenCalledWith([a1, a2]);
+  });
+
+  it("does not auto-retry in a loop when DecisionAssist receives a partial failure (Neon R1 #5)", async () => {
+    const a1 = makeMonarchAccount({ name: "Account A", account_type: "other", target: "new" });
+    const a2 = makeMonarchAccount({ name: "Account B", account_type: "other", target: "new" });
+    const plan: MonarchPreview = {
+      revision: "rev-partial-fail",
+      created_tags: [],
+      created_categories: [],
+      files: [],
+      accounts: [a1, a2],
+      categories: {},
+      rows: [],
+      balance_conflicts: [],
+      warnings: [],
+      blockers: [],
+      summary: {
+        new_rows: 0, matched_rows: 0, repeated_rows: 0, pending_rows: 0, excluded_rows: 0, needs_review: 0,
+        updated_rows: 0, linked_rows: 0, balance_new: 2, balance_duplicates: 0, balance_conflicts: 0,
+        balance_replaced: 0, balance_excluded: 0, recategorized: 0, marked_reviewed: 0, uncategorized: 0,
+        tags_added: 0, notes_added: 0, transfer_pairs: 0, accounts_created: 2, account_links_changed: 0,
+        connected_accounts: 0, manual_accounts: 2, invalid_rows: 0,
+      },
+    };
+    const reviewSpy = vi
+      .spyOn(api, "reviewMonarch")
+      .mockResolvedValueOnce([{ label: "checking", confidence: 0.95 }, null]);
+
+    const wizard: Wizard = {
+      step: "accounts",
+      setStep: vi.fn(),
+      input: makeBaseInput(),
+      preview: plan,
+      options: {
+        accounts: [],
+        categories: [],
+        manual_ids: [],
+        decision_review: {
+          revision: "dr-partial",
+          providers: ["Local Ollama"],
+          mode: "single",
+          minimum: 0.9,
+          demo: false,
+        },
+      },
+      optionsError: "",
+      refreshOptions: vi.fn(async () => {}),
+      checking: false,
+      stale: false,
+      saving: false,
+      example: false,
+      previewOnly: false,
+      isWritable: true,
+      autosaveActive: false,
+      currentAccount: "Account A",
+      setCurrentAccount: vi.fn(),
+      queue: null,
+      setQueue: vi.fn(),
+      autoFilled: {},
+      setAutoFilled: vi.fn(),
+      clearedFields: {},
+      setClearedFields: vi.fn(),
+      isReviewed: () => false,
+      confirmAccount: vi.fn(),
+      confirmAccounts: vi.fn(),
+      attach: vi.fn(),
+      resumeFiles: vi.fn(),
+      editRows: vi.fn(),
+      getLatestState: () => ({
+        input: makeBaseInput(),
+        preview: plan,
+        reviewed: new Map(),
+        autoFilled: {},
+        clearedFields: {},
+      }),
+      edit: vi.fn(),
+    } as unknown as Wizard;
+
+    render(
+      <AppProvider>
+        <AccountStep w={wizard} plan={plan} connect={vi.fn()} />
+      </AppProvider>,
+    );
+
+    expect(await screen.findByText(/Some suggestions were unavailable/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Retry Decision API/i })).toBeInTheDocument();
+    // Must stay at 1 call — never auto-looping on partial failure!
+    expect(reviewSpy).toHaveBeenCalledTimes(1);
+  });
+});

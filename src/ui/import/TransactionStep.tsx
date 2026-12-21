@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MonarchPreview, MonarchRow, ReviewQueue, RowFilter } from "../../contracts/monarch";
 import { Icon } from "../shared/Icon";
 import { MoneyCell } from "../shared/MoneyCell";
@@ -98,6 +98,83 @@ export function TransactionStep({ w, plan }: { w: Wizard; plan: MonarchPreview }
     w.setQueue({ ...queue, row: active?.row_index ?? null });
     w.setStep("review");
   };
+
+  // Keyboard shortcuts for fast Monarch transaction comparison:
+  // J/K or ↑/↓ navigate rows, M/Enter confirms same transaction, B keeps both, S skips, Z undoes.
+  const txKeyRef = useRef({
+    bulk,
+    busy,
+    linking,
+    rows,
+    index,
+    active,
+    previous,
+    visit,
+    apply,
+    revert,
+  });
+  txKeyRef.current = {
+    bulk,
+    busy,
+    linking,
+    rows,
+    index,
+    active,
+    previous,
+    visit,
+    apply,
+    revert,
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const st = txKeyRef.current;
+      if (st.bulk || st.busy || st.rows.length === 0) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]')) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName ?? "";
+      const inInput =
+        Boolean(target) &&
+        (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target!.isContentEditable);
+      if (inInput || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+
+      const onInteractive =
+        target instanceof Element && Boolean(target.closest("button, a, [role='button'], summary"));
+      const lower = e.key.toLowerCase();
+      if (lower === "j" || e.key === "ArrowDown") {
+        if (st.index < st.rows.length - 1) {
+          e.preventDefault();
+          st.visit(st.index + 1);
+        }
+      } else if (lower === "k" || e.key === "ArrowUp") {
+        if (st.index > 0) {
+          e.preventDefault();
+          st.visit(st.index - 1);
+        }
+      } else if (lower === "z" && st.previous && !onInteractive) {
+        e.preventDefault();
+        st.revert();
+      } else if (st.active && !onInteractive) {
+        const why = st.active.reason;
+        const compare = Boolean(
+          st.active.matched && !["saved", "saved_changed", "picked", "unavailable"].includes(why),
+        );
+        const canSkip = !st.linking && !["repeated", "excluded"].includes(st.active.status);
+        if ((lower === "m" || e.key === "Enter") && compare && why !== "protected_source") {
+          e.preventDefault();
+          st.apply([{ row: st.active, action: "match" }]);
+        } else if (lower === "b" && compare) {
+          e.preventDefault();
+          st.apply([{ row: st.active, action: "separate" }]);
+        } else if (lower === "s" && canSkip) {
+          e.preventDefault();
+          st.apply([{ row: st.active, action: "omit" }]);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   return <section className="migration-panel transaction-step">
     <header className="migration-between">

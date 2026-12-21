@@ -73,8 +73,10 @@ import type {
 const API_BASE = "/api/v1";
 
 const DEFAULT_SSE_EVENTS = [
+  "sync_started",
   "sync_completed",
   "sync_error",
+  "categorization_completed",
   "transaction_updated",
   "import_completed",
   "demo_reset",
@@ -585,6 +587,7 @@ export const api = {
     setup_token: string;
     display_name?: string;
     sync_now?: boolean;
+    sync_in_background?: boolean;
     replace_connection_id?: string;
   }): Promise<ConnectionWithSyncResponse> =>
     withFallback(
