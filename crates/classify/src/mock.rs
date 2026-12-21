@@ -40,16 +40,38 @@ impl MockDecisionProvider {
         // same review and abstention paths without making a network call.
         let import_label = match req.task.as_str() {
             "monarch_duplicate" => {
-                let a = req.context["source_merchant"].as_str().unwrap_or_default();
-                let b = req.context["bank_merchant"].as_str().unwrap_or_default();
+                const GENERIC_MERCHANT_TOKENS: &[&str] = &[
+                    "the", "and", "for", "with", "from", "com", "net", "org", "www", "inc", "llc",
+                    "ltd", "corp", "usa", "pay", "pos", "tst", "store", "shop", "payment",
+                    "payments", "service", "services", "online", "card", "bank", "market", "mart",
+                    "intl",
+                ];
+                let a = req.context["source_merchant"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase();
+                let b = req.context["bank_merchant"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase();
                 let days_apart = req.context["days_apart"].as_u64().unwrap_or(99);
-                let shared_token = days_apart <= 1
-                    && a.split_whitespace()
-                        .filter(|w| w.len() >= 3)
-                        .any(|wa| b.split_whitespace().any(|wb| wb.len() >= 3 && wa == wb));
+                fn tokens(s: &str) -> Vec<&str> {
+                    s.split(|c: char| !c.is_alphanumeric())
+                        .filter(|w| {
+                            w.chars().count() >= 3 && !GENERIC_MERCHANT_TOKENS.contains(w)
+                        })
+                        .collect()
+                }
+                let shared_token = if days_apart <= 1 {
+                    let ta = tokens(&a);
+                    let tb = tokens(&b);
+                    ta.iter().any(|wa| tb.contains(wa))
+                } else {
+                    false
+                };
                 Some(if !a.is_empty()
                     && !b.is_empty()
-                    && (a.contains(b) || b.contains(a) || shared_token)
+                    && (a.contains(b.as_str()) || b.contains(a.as_str()) || shared_token)
                 {
                     "same"
                 } else {
@@ -890,6 +912,39 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(resp.label, expected, "{ctx}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_provider_monarch_duplicate_ignores_generic_tokens_and_tlds() {
+        let provider = MockDecisionProvider::new("mock-local");
+        let labels = vec!["same".into(), "separate".into(), "unsure".into()];
+        for (a, b, days_apart, expected) in [
+            ("Cinemark Theatres", "Cinemark USA", 1, "same"),
+            ("SQ *Beans Coffee", "Beans Cafe", 1, "same"),
+            ("amazon com", "walmart com", 1, "unsure"),
+            ("AMAZON.COM", "WALMART.COM", 1, "unsure"),
+            ("the home depot", "the coffee bean", 1, "unsure"),
+            ("Cinemark USA", "Shell USA", 1, "unsure"),
+            ("Apple Inc", "Target Inc", 1, "unsure"),
+            ("Bar and Grill", "Pub and Kitchen", 1, "unsure"),
+            ("Cinemark Theatres", "Cinemark USA", 2, "unsure"),
+        ] {
+            let resp = provider
+                .decide(&DecisionRequest {
+                    task: "monarch_duplicate".into(),
+                    kind: DecisionKind::Choice,
+                    prompt: "test".into(),
+                    labels: labels.clone(),
+                    context: serde_json::json!({
+                        "source_merchant": a,
+                        "bank_merchant": b,
+                        "days_apart": days_apart,
+                    }),
+                })
+                .await
+                .unwrap();
+            assert_eq!(resp.label, expected, "{a} vs {b} ({days_apart}d)");
         }
     }
 }

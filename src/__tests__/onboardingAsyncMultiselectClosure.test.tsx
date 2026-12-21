@@ -1214,6 +1214,7 @@ describe("Onboarding AI setup, triage multi-select shortcuts, and seamless Monar
     );
 
     // 1-day pairs (rows 0 & 1, including statement-only row 1) auto-match immediately without Decision API.
+    // Note: row 1 is 1-day auto-matched locally so DecisionAssist does NOT falsely report it as skipped.
     await waitFor(() =>
       expect(editRowsSpy).toHaveBeenCalledWith({
         resolutions: {
@@ -1223,15 +1224,221 @@ describe("Onboarding AI setup, triage multi-select shortcuts, and seamless Monar
         omitted_rows: [],
       }),
     );
+    expect(screen.queryByText(/using Original Statement text/i)).not.toBeInTheDocument();
+
     // Only the 2-day pair (row 2) is sent to Decision API!
     await waitFor(() => expect(reviewSpy).toHaveBeenCalledTimes(1));
     expect(reviewSpy.mock.calls[0][1]).toHaveLength(1);
     expect(reviewSpy.mock.calls[0][1][0]).toMatchObject({ kind: "pair", monarch: "Great Wall", days_apart: 2 });
 
-    // Undo auto-decisions reverts and records clearedAutoTxRows without firing extra Decision API calls.
+    // Once Decision API settles on the same mock plan, the single atomic auto-apply combines
+    // remaining rows cleanly without double-firing in the same commit, and Undo records exact indices.
+    await waitFor(() => expect(editRowsSpy).toHaveBeenCalledTimes(2));
+    expect(editRowsSpy).toHaveBeenLastCalledWith({
+      resolutions: {
+        0: { action: "match", match_id: "tx-1d-0", match_revision: undefined },
+        1: { action: "match", match_id: "tx-1d-stmt", match_revision: undefined },
+        2: { action: "match", match_id: "tx-2d-2", match_revision: undefined },
+      },
+      omitted_rows: [],
+    });
+    expect(await screen.findByTestId("tx-autofill-banner")).toHaveTextContent(
+      /Auto-decided 3 matches \(2 within 1 day, 1 via Decision API\)/i,
+    );
     fireEvent.click(await screen.findByRole("button", { name: /Undo auto-decisions/i }));
-    expect(clearedRows.length).toBeGreaterThan(0);
+    expect(clearedRows).toEqual([0, 1, 2]);
     expect(reviewSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("auto-matches 1-day pairs when Decision API is disabled, respects Undo across rerenders, and shows accurate vault compatibility messages", async () => {
+    const oneDayRows: MonarchRow[] = [
+      {
+        row_index: 0,
+        account_name: "Amex Gold",
+        posted_date: "2026-12-15",
+        merchant_name: "Cinemark",
+        amount_cents: -1190,
+        source_category: "Entertainment",
+        category_name: "Entertainment",
+        category_reason: "protected",
+        status: "review",
+        reason: "possible",
+        bulk_eligible: false,
+        decision_eligible: true,
+        matched: {
+          id: "tx-nodr-0",
+          date: "2026-12-16",
+          merchant: "Cinemark",
+          amount_cents: -1190,
+          category: "Entertainment",
+        },
+      },
+      {
+        row_index: 1,
+        account_name: "Amex Gold",
+        posted_date: "2026-12-15",
+        merchant_name: "Starbucks",
+        amount_cents: -625,
+        source_category: "Coffee",
+        category_name: "Coffee",
+        category_reason: "protected",
+        status: "review",
+        reason: "possible",
+        bulk_eligible: true,
+        decision_eligible: true,
+        matched: {
+          id: "tx-nodr-1",
+          date: "2026-12-15",
+          merchant: "Starbucks",
+          amount_cents: -625,
+          category: "Coffee",
+        },
+      },
+    ];
+    const plan: MonarchPreview = {
+      revision: "rev-nodr-1d",
+      created_tags: [],
+      created_categories: [],
+      files: [],
+      accounts: [makeMonarchAccount({ name: "Amex Gold", target: "acct-amex", bulk_ready: true })],
+      categories: {},
+      rows: oneDayRows,
+      balance_conflicts: [],
+      warnings: [],
+      blockers: [],
+      summary: {
+        new_rows: 0, matched_rows: 0, repeated_rows: 0, pending_rows: 0, excluded_rows: 0, needs_review: 2,
+        updated_rows: 0, linked_rows: 0, balance_new: 0, balance_duplicates: 0, balance_conflicts: 0,
+        balance_replaced: 0, balance_excluded: 0, recategorized: 0, marked_reviewed: 0, uncategorized: 0,
+        tags_added: 0, notes_added: 0, transfer_pairs: 0, accounts_created: 0, account_links_changed: 0,
+        connected_accounts: 1, manual_accounts: 0, invalid_rows: 0,
+      },
+    };
+    const reviewSpy = vi.spyOn(api, "reviewMonarch");
+    const editRowsSpy = vi.fn();
+    let clearedRows: number[] = [];
+    const makeWizard = (cleared: number[]): Wizard =>
+      ({
+        step: "transactions",
+        setStep: vi.fn(),
+        input: makeBaseInput(),
+        preview: plan,
+        options: {
+          accounts: [],
+          categories: [],
+          manual_ids: [],
+          saved_imports: true,
+          decision_pairs: true,
+          decision_review: undefined,
+        },
+        checking: false,
+        stale: false,
+        saving: false,
+        example: false,
+        isWritable: true,
+        queue: { filter: "review", account: "", search: "", row: 0 },
+        setQueue: vi.fn(),
+        refreshOptions: vi.fn(async () => {}),
+        editRows: editRowsSpy,
+        resumeFiles: vi.fn(),
+        clearedAutoTxRows: cleared,
+        setClearedAutoTxRows: (updater: number[] | ((prev: number[]) => number[])) => {
+          clearedRows = typeof updater === "function" ? updater(clearedRows) : updater;
+        },
+        getLatestState: () => ({
+          input: makeBaseInput(),
+          preview: plan,
+          reviewed: new Map(),
+          autoFilled: {},
+          clearedFields: {},
+        }),
+      }) as unknown as Wizard;
+
+    const { rerender, unmount } = render(
+      <AppProvider>
+        <TransactionStep w={makeWizard(clearedRows)} plan={plan} />
+      </AppProvider>,
+    );
+
+    await waitFor(() =>
+      expect(editRowsSpy).toHaveBeenCalledWith({
+        resolutions: {
+          0: { action: "match", match_id: "tx-nodr-0", match_revision: undefined },
+          1: { action: "match", match_id: "tx-nodr-1", match_revision: undefined },
+        },
+        omitted_rows: [],
+      }),
+    );
+    expect(reviewSpy).not.toHaveBeenCalled();
+    expect(await screen.findByTestId("tx-autofill-banner")).toHaveTextContent(
+      /Auto-matched 2 matches \(same account & exact amount within 1 day\)/i,
+    );
+
+    // Undo records exact indices [0, 1], and rerendering with clearedAutoTxRows does NOT re-auto-match.
+    fireEvent.click(screen.getByRole("button", { name: /Undo auto-decisions/i }));
+    expect(clearedRows).toEqual([0, 1]);
+    editRowsSpy.mockClear();
+    rerender(
+      <AppProvider>
+        <TransactionStep w={makeWizard([...clearedRows])} plan={{ ...plan, revision: "rev-nodr-1d-after" }} />
+      </AppProvider>,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(editRowsSpy).not.toHaveBeenCalled();
+    expect(reviewSpy).not.toHaveBeenCalled();
+    unmount();
+
+    // Compatibility branches for bulkUnavailableMessage when no rows are eligible.
+    const ineligibleRows: MonarchRow[] = oneDayRows.map((r) => ({
+      ...r,
+      bulk_eligible: false,
+      decision_eligible: false,
+    }));
+    const ineligiblePlan: MonarchPreview = { ...plan, revision: "rev-ineligible", rows: ineligibleRows };
+    const makeCompatWizard = (options: Wizard["options"]): Wizard =>
+      ({
+        ...makeWizard([]),
+        preview: ineligiblePlan,
+        options,
+      }) as unknown as Wizard;
+
+    const c1 = render(
+      <AppProvider>
+        <TransactionStep
+          w={makeCompatWizard({ accounts: [], categories: [], manual_ids: [], saved_imports: true, decision_pairs: true })}
+          plan={ineligiblePlan}
+        />
+      </AppProvider>,
+    );
+    expect(screen.getByText("These matches require individual review.")).toBeVisible();
+    c1.unmount();
+
+    const c2 = render(
+      <AppProvider>
+        <TransactionStep
+          w={makeCompatWizard({
+            accounts: [],
+            categories: [],
+            manual_ids: [],
+            saved_imports: true,
+            decision_review: { revision: "dr-v162", providers: ["Local"], mode: "single", minimum: 0.9, demo: false, max_batch_size: 24 },
+          })}
+          plan={ineligiblePlan}
+        />
+      </AppProvider>,
+    );
+    expect(screen.getByText("These matches require individual review.")).toBeVisible();
+    c2.unmount();
+
+    render(
+      <AppProvider>
+        <TransactionStep
+          w={makeCompatWizard({ accounts: [], categories: [], manual_ids: [], saved_imports: true })}
+          plan={ineligiblePlan}
+        />
+      </AppProvider>,
+    );
+    expect(screen.getByText(/Update Hearth Vault to enable automatic 1-day matching and bulk review/i)).toBeVisible();
   });
 
   it("supports keyboard navigation in Monarch AccountStep (J/K, Arrows, Enter, S, B) and BulkAccounts dialog", async () => {
