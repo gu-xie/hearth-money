@@ -1317,7 +1317,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-classify"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-connectors"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1359,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-core"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -1381,7 +1381,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-insights"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-rules"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "chrono",
  "hearth-core",
@@ -1416,7 +1416,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-server"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1450,7 +1450,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-vault"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "anyhow",
  "axum",
