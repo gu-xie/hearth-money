@@ -705,6 +705,7 @@ describe("Monarch audit fixes — Drafts, conflict recovery & UX", () => {
   it("M3: excludes pairs when Hearth-side matched.merchant_from_statement is true and sends zero requests with statement text", async () => {
     const hearthStmtRow = makeRow({
       row_index: 0,
+      posted_date: "2023-08-01",
       bulk_eligible: true,
       merchant_from_statement: false,
       merchant_name: "Clean Coffee Co",

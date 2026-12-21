@@ -561,7 +561,7 @@ impl Question {
                 let b = words(&hearth);
                 if days_apart > 3 || a.is_empty() || b.is_empty() {return None;}
                 ("monarch_duplicate",
-                 "Two settled entries in one account have the same signed amount and are within three days of each other. Monarch CSV exports often record the purchase/authorization date while bank feeds record the posting date 1-3 days later, and merchant formatting may differ slightly (e.g. abbreviated vs full name). Decide if they are the same payment (same), clearly distinct payees/purchases (separate), or genuinely ambiguous (unsure).",
+                 "Two settled entries in the same account have the exact same signed amount and are within three days of each other. Monarch CSV exports often record the purchase/authorization date while bank feeds record the posting date 1-3 days later, and merchant formatting may differ (abbreviations, store numbers, or processor prefixes). If days_apart <= 1, treat them as the same payment (same) unless the two merchant names are clearly unrelated payees (separate). For 2-3 days apart, decide if they are the same payment (same), clearly distinct payees/purchases (separate), or genuinely ambiguous (unsure).",
                  json!({"source_merchant":a,"bank_merchant":b,"days_apart":days_apart}),
                  &["same","separate","unsure"])
             }
