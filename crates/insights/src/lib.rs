@@ -10,7 +10,9 @@ pub use provider::{
     InsightsError, InsightsProvider, MockInsightsProvider, OpenAiCompatibleInsightsProvider,
 };
 pub use qa::{
-    execute_query_spec, format_cents_usd, format_grounded_answer,
-    infer_query_spec_from_question, QaError, QueryBreakdownRow, QueryResult,
+    build_structured_result, execute_query_spec, format_cents_usd, format_grounded_answer,
+    format_summary_context_for_llm, generate_follow_ups, infer_query_spec_from_question,
+    infer_query_spec_from_question_with_context, load_household_category_names, QaError,
+    QueryBreakdownRow, QueryResult,
 };
 pub use rule_drafter::{draft_rule_locally, validate_draft_rule, DraftedRulePreview};

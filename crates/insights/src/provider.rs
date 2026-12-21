@@ -2,7 +2,9 @@
 //! vLLM / BYO cloud), and local `MockInsightsProvider`.
 
 use crate::qa::{
-    execute_query_spec, format_grounded_answer, infer_query_spec_from_question, QaError,
+    build_structured_result, execute_query_spec, format_grounded_answer,
+    format_summary_context_for_llm, infer_query_spec_from_question_with_context,
+    load_household_category_names, QaError,
 };
 use crate::rule_drafter::{draft_rule_locally, validate_draft_rule, DraftedRulePreview};
 use async_trait::async_trait;
@@ -13,7 +15,8 @@ use hearth_core::privacy::{
     check_outbound_allowed, classify_url, NetworkLogger, PrivacyError, RecordNetworkRequest,
 };
 use hearth_core::types::{
-    Category, InsightsAnswer, NetworkPurpose, PrivacyScope, QuerySpec, Rule, Transaction,
+    AskHistoryTurn, Category, InsightsAnswer, NetworkPurpose, PrivacyScope, QuerySpec, Rule,
+    Transaction,
 };
 use hearth_core::vault::{SecretStore, VaultError};
 use hearth_rules::engine::{dry_run_single_rule, RuleError};
@@ -64,6 +67,16 @@ pub trait InsightsProvider: Send + Sync {
         question: &str,
         user_id: &str,
         as_of_date: NaiveDate,
+    ) -> Result<InsightsAnswer, InsightsError> {
+        self.ask_with_history(question, user_id, as_of_date, &[]).await
+    }
+
+    async fn ask_with_history(
+        &self,
+        question: &str,
+        user_id: &str,
+        as_of_date: NaiveDate,
+        history: &[AskHistoryTurn],
     ) -> Result<InsightsAnswer, InsightsError>;
 
     async fn draft_rule(
@@ -102,19 +115,28 @@ impl InsightsProvider for MockInsightsProvider {
         PrivacyScope::OnThisHost
     }
 
-    async fn ask(
+    async fn ask_with_history(
         &self,
         question: &str,
         user_id: &str,
         as_of_date: NaiveDate,
+        history: &[AskHistoryTurn],
     ) -> Result<InsightsAnswer, InsightsError> {
         let started = Instant::now();
-        let spec = infer_query_spec_from_question(question, as_of_date);
-        let result = {
+        let (spec, result) = {
             let guard = self.db.lock().map_err(|_| InsightsError::LockPoisoned)?;
-            execute_query_spec(guard.conn(), user_id, &spec)?
+            let categories = load_household_category_names(guard.conn()).unwrap_or_default();
+            let spec = infer_query_spec_from_question_with_context(
+                question,
+                as_of_date,
+                &categories,
+                history,
+            );
+            let result = execute_query_spec(guard.conn(), user_id, &spec)?;
+            (spec, result)
         };
         let answer = format_grounded_answer(&spec, &result);
+        let structured = build_structured_result(&spec, &result);
 
         Ok(InsightsAnswer {
             answer,
@@ -123,6 +145,7 @@ impl InsightsProvider for MockInsightsProvider {
             provider_id: self.provider_id.clone(),
             privacy_scope: PrivacyScope::OnThisHost,
             latency_ms: started.elapsed().as_millis() as u64,
+            result: Some(structured),
         })
     }
 
@@ -378,42 +401,88 @@ impl InsightsProvider for OpenAiCompatibleInsightsProvider {
         self.privacy_scope
     }
 
-    async fn ask(
+    async fn ask_with_history(
         &self,
         question: &str,
         user_id: &str,
         as_of_date: NaiveDate,
+        history: &[AskHistoryTurn],
     ) -> Result<InsightsAnswer, InsightsError> {
         let total_started = Instant::now();
+
+        let categories = {
+            let guard = self.db.lock().map_err(|_| InsightsError::LockPoisoned)?;
+            load_household_category_names(guard.conn()).unwrap_or_default()
+        };
 
         let plan_system = "You translate personal finance questions into a strict JSON QuerySpec. \
             Return ONLY JSON with fields: metric (one of: spend_by_category, spend_by_merchant, \
             income_vs_expense, net_worth_trend, transaction_list, recurring_summary), \
             start_date (YYYY-MM-DD or null), end_date (YYYY-MM-DD or null), \
-            category_names (array of strings), merchant_contains (string or null), \
-            include_transfers (boolean), limit (integer 1..100).";
-        let plan_user = format!("As of date: {as_of_date}\nQuestion: {question}");
+            category_names (array of strings matching available household categories when applicable), \
+            merchant_contains (string or null), include_transfers (boolean), limit (integer 1..100). \
+            If prior turns are provided and the user asks a follow-up (e.g. 'break that down by merchant' \
+            or 'what about last month?'), preserve relevant filters from the previous QuerySpec.";
+
+        let history_block = if history.is_empty() {
+            String::new()
+        } else {
+            let recent: Vec<serde_json::Value> = history
+                .iter()
+                .rev()
+                .take(4)
+                .rev()
+                .map(|t| {
+                    serde_json::json!({
+                        "question": t.question,
+                        "query_spec": t.query_spec,
+                    })
+                })
+                .collect();
+            format!(
+                "\nRecent conversation turns: {}",
+                serde_json::to_string(&recent).unwrap_or_default()
+            )
+        };
+
+        let plan_user = format!(
+            "As of date: {as_of_date}\nAvailable categories: {}{history_block}\nQuestion: {question}",
+            serde_json::to_string(&categories).unwrap_or_else(|_| "[]".to_string()),
+        );
 
         let (plan_text, scope, _) = self.chat_complete(plan_system, &plan_user).await?;
         let spec: QuerySpec = serde_json::from_str(extract_json_block(&plan_text))
-            .unwrap_or_else(|_| infer_query_spec_from_question(question, as_of_date));
+            .unwrap_or_else(|_| {
+                infer_query_spec_from_question_with_context(
+                    question,
+                    as_of_date,
+                    &categories,
+                    history,
+                )
+            });
 
         let result = {
             let guard = self.db.lock().map_err(|_| InsightsError::LockPoisoned)?;
             execute_query_spec(guard.conn(), user_id, &spec)?
         };
 
-        let summary_system = "You are Hearth Money's grounded assistant. Summarize the exact \
-            verified ledger JSON results in 1-3 concise sentences. NEVER invent or alter numbers.";
+        let summary_system = "You are Hearth Money's grounded personal finance assistant. \
+            Write a crisp, helpful Markdown response summarizing the verified ledger data below. \
+            Rules:\n\
+            - Start with a direct 1-sentence takeaway with **bold** key USD figures and dates.\n\
+            - Follow with 2-3 short bullet points highlighting the most useful insights (top drivers, shares, savings rate, or price hikes).\n\
+            - Use ONLY the exact pre-formatted `amount_usd` and metric values provided — NEVER invent, estimate, or alter any number.\n\
+            - Do NOT output raw JSON or huge tables (the UI already displays an interactive visual breakdown and transactions table right below your text).";
         let summary_user = format!(
             "Question: {question}\nVerified Ledger Data: {}",
-            serde_json::to_string(&result.summary_data).unwrap_or_default()
+            format_summary_context_for_llm(&spec, &result)
         );
 
         let answer = match self.chat_complete(summary_system, &summary_user).await {
             Ok((text, _, _)) if !text.trim().is_empty() => text.trim().to_string(),
             _ => format_grounded_answer(&spec, &result),
         };
+        let structured = build_structured_result(&spec, &result);
 
         Ok(InsightsAnswer {
             answer,
@@ -422,6 +491,7 @@ impl InsightsProvider for OpenAiCompatibleInsightsProvider {
             provider_id: self.config.provider_id.clone(),
             privacy_scope: scope,
             latency_ms: total_started.elapsed().as_millis() as u64,
+            result: Some(structured),
         })
     }
 
@@ -600,6 +670,32 @@ mod tests {
         assert_eq!(ans.query_spec.end_date.as_deref(), Some("2026-11-30"));
         assert!(!ans.citations.is_empty());
         assert!(ans.answer.contains('$'));
+        let structured = ans.result.as_ref().expect("structured result attached");
+        assert!(structured.total_cents > 0);
+        assert!(!structured.breakdown.is_empty());
+        assert!(!structured.follow_ups.is_empty());
+
+        // Follow-up turn using ask_with_history preserves category & window.
+        let followup = provider
+            .ask_with_history(
+                "Break that down by merchant",
+                hearth_core::demo::DEMO_ALEX_ID,
+                as_of,
+                &[AskHistoryTurn {
+                    question: "How much did I spend on Dining last month?".to_string(),
+                    answer: ans.answer.clone(),
+                    query_spec: Some(ans.query_spec.clone()),
+                }],
+            )
+            .await
+            .expect("mock insights follow-up");
+        assert_eq!(
+            followup.query_spec.metric,
+            hearth_core::types::QueryMetric::SpendByMerchant
+        );
+        assert_eq!(followup.query_spec.category_names, vec!["Dining".to_string()]);
+        assert_eq!(followup.query_spec.start_date.as_deref(), Some("2026-11-01"));
+        assert!(followup.result.is_some());
     }
 
     #[tokio::test]

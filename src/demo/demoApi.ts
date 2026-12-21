@@ -7,6 +7,7 @@ import type {
   AiDiscoveryResult,
   AiStatus,
   ApplyRulesResponse,
+  AskHistoryTurn,
   AuthStatus,
   BaselineWindow,
   CashFlowReport,
@@ -3526,65 +3527,39 @@ export const demoApi = {
     };
   },
 
-  async askHearth(question: string): Promise<InsightsAnswer> {
+  async askHearth(question: string, history: AskHistoryTurn[] = []): Promise<InsightsAnswer> {
     const q = question.toLowerCase();
-    const txs = visibleTransactions().filter((t) => !t.is_transfer && t.posted_date.startsWith(CURRENT_MONTH));
-    let matched = txs.filter((t) => t.amount_cents < 0);
-    let categoryNames: string[] = [];
+    const prevSpec = history.length > 0 ? history[history.length - 1]?.query_spec ?? null : null;
+    const isFollowup =
+      Boolean(prevSpec) &&
+      (q.includes("that") ||
+        q.includes("those") ||
+        q.includes("same") ||
+        q.startsWith("what about") ||
+        q.startsWith("how about") ||
+        q.startsWith("break") ||
+        q.startsWith("and ") ||
+        q.includes("instead"));
 
-    if (q.includes("save") || q.includes("saving")) {
-      const inflow = txs.filter((t) => t.amount_cents > 0).reduce((s, t) => s + t.amount_cents, 0);
-      const outflow = txs.filter((t) => t.amount_cents < 0).reduce((s, t) => s + Math.abs(t.amount_cents), 0);
-      const net = inflow - outflow;
-      const rate = inflow > 0 ? Math.round((net / inflow) * 100) : 0;
-      const fmt = (c: number) =>
-        `${c < 0 ? "-" : ""}$${(Math.abs(c) / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-      return {
-        answer: `In December 2026 (MTD), your household saved ${fmt(net)} (${rate}% savings rate) from ${fmt(inflow)} income and ${fmt(outflow)} spending.`,
-        query_spec: {
-          metric: "income_vs_expense",
-          start_date: "2026-12-01",
-          end_date: "2026-12-31",
-          category_names: [],
-          merchant_contains: null,
-          include_transfers: false,
-          limit: 10,
-        },
-        citations: txs
-          .filter((t) => t.amount_cents > 0)
-          .slice(0, 3)
-          .map((t) => ({
-            transaction_id: t.id,
-            posted_date: t.posted_date,
-            merchant_name: t.merchant_name,
-            amount_cents: t.amount_cents,
-          })),
-        provider_id: "lan-ollama",
-        privacy_scope: "on_your_network",
-        latency_ms: 214,
-      };
-    }
-    if (q.includes("largest") || q.includes("biggest") || q.includes("top")) {
-      matched = [...matched].sort((a, b) => Math.abs(b.amount_cents) - Math.abs(a.amount_cents));
-    } else if (q.includes("dining") || q.includes("restaurant") || q.includes("doordash")) {
-      categoryNames = ["Dining"];
-      matched = matched.filter((t) => (t.category_id ?? t.ai_suggested_category_id) === "cat-dining");
-    } else if (q.includes("grocer")) {
-      categoryNames = ["Groceries"];
-      matched = matched.filter((t) => (t.category_id ?? t.ai_suggested_category_id) === "cat-groceries");
-    } else if (q.includes("coffee")) {
-      categoryNames = ["Coffee & Cafes"];
-      matched = matched.filter((t) => (t.category_id ?? t.ai_suggested_category_id) === "cat-coffee");
-    } else if (q.includes("sub") || q.includes("bill") || q.includes("hike")) {
-      categoryNames = ["Subscriptions", "Utilities"];
-      matched = matched.filter((t) =>
-        ["cat-subs", "cat-utilities"].includes(t.category_id ?? t.ai_suggested_category_id ?? ""),
-      );
-    }
+    const targetMonth = q.includes("last month")
+      ? "2026-11"
+      : q.includes("this month") || q.includes("mtd")
+        ? CURRENT_MONTH
+        : isFollowup && prevSpec?.start_date
+          ? prevSpec.start_date.slice(0, 7)
+          : CURRENT_MONTH;
+    const monthStart = `${targetMonth}-01`;
+    const monthEnd = targetMonth === "2026-11" ? "2026-11-30" : "2026-12-31";
+    const monthLabel = targetMonth === "2026-11" ? "November 2026" : "December 2026 (MTD)";
 
-    const total = matched.reduce((s, t) => s + Math.abs(t.amount_cents), 0);
-    const fmt = (c: number) => `$${(c / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-    const label = categoryNames.length ? categoryNames.join(" & ") : "total household spending";
+    const fmt = (c: number) =>
+      `${c < 0 ? "-" : ""}$${(Math.abs(c) / 100).toLocaleString("en-US", {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      })}`;
+
+    const txs = visibleTransactions().filter((t) => !t.is_transfer && t.posted_date.startsWith(targetMonth));
+    const catById = new Map(state.categories.map((c) => [c.id, c]));
 
     logNetwork({
       purpose: "ai_insights",
@@ -3595,23 +3570,258 @@ export const demoApi = {
       status_code: 200,
       bytes_sent: 920,
       bytes_received: 615,
-      duration_ms: 268,
+      duration_ms: 214,
       privacy_scope: "on_your_network",
       error: null,
     });
 
+    if (q.includes("net worth")) {
+      const nw = await this.getNetWorth(6);
+      const breakdown = nw.map((p) => ({
+        label: p.date,
+        amount_cents: p.net_worth_cents,
+        count: 1,
+      }));
+      const first = breakdown[0];
+      const last = breakdown[breakdown.length - 1];
+      const delta = first && last ? last.amount_cents - first.amount_cents : 0;
+      const deltaPct = first && first.amount_cents !== 0 ? Math.round((delta / Math.abs(first.amount_cents)) * 1000) / 10 : 0;
+      return {
+        answer: `Latest net worth is **${fmt(last?.amount_cents ?? 0)}** (as of **${last?.label ?? monthEnd}**).\n- Changed by **${delta >= 0 ? "+" : ""}${fmt(delta)}** (${deltaPct >= 0 ? "+" : ""}${deltaPct.toFixed(1)}%) since **${first?.label ?? monthStart}**.`,
+        query_spec: {
+          metric: "net_worth_trend",
+          start_date: first?.label ?? monthStart,
+          end_date: last?.label ?? monthEnd,
+          category_names: [],
+          merchant_contains: null,
+          include_transfers: false,
+          limit: 12,
+        },
+        citations: [],
+        provider_id: "lan-ollama",
+        privacy_scope: "on_your_network",
+        latency_ms: 198,
+        result: {
+          total_cents: last?.amount_cents ?? 0,
+          transaction_count: breakdown.length,
+          breakdown,
+          summary_data: {
+            latest_net_worth_cents: last?.amount_cents ?? 0,
+            delta_cents: delta,
+            delta_pct: deltaPct,
+          },
+          follow_ups: [
+            "How much did we save this month?",
+            "What are our largest expenses this month?",
+          ],
+        },
+      };
+    }
+
+    if (q.includes("recurring") || q.includes("subscription") || q.includes("bill") || q.includes("price hike") || q.includes("went up in price")) {
+      const visibleAcctIds = visibleAccountIds();
+      const recs = state.recurring
+        .filter((r) => !r.account_id || visibleAcctIds.has(r.account_id))
+        .sort((a, b) => {
+          const aHike = a.status === "price_hike" ? 0 : 1;
+          const bHike = b.status === "price_hike" ? 0 : 1;
+          if (aHike !== bHike) return aHike - bHike;
+          return Math.abs(b.last_amount_cents) - Math.abs(a.last_amount_cents);
+        });
+      const hikes = recs.filter((r) => r.status === "price_hike" || (r.price_change_pct ?? 0) > 0);
+      const totalRecurring = recs.reduce((s, r) => s + Math.abs(r.last_amount_cents), 0);
+      const lines = [
+        `Tracking **${recs.length} recurring bills** totaling **${fmt(totalRecurring)}**.`,
+        ...hikes.slice(0, 3).map(
+          (h) =>
+            `- Price hike detected: **${h.merchant_name}** at **${fmt(Math.abs(h.last_amount_cents))}**${h.price_change_pct ? ` (+${h.price_change_pct.toFixed(1)}%)` : ""}.`,
+        ),
+      ];
+      return {
+        answer: lines.join("\n"),
+        query_spec: {
+          metric: "recurring_summary",
+          start_date: monthStart,
+          end_date: monthEnd,
+          category_names: [],
+          merchant_contains: null,
+          include_transfers: false,
+          limit: 15,
+        },
+        citations: [],
+        provider_id: "lan-ollama",
+        privacy_scope: "on_your_network",
+        latency_ms: 205,
+        result: {
+          total_cents: totalRecurring,
+          transaction_count: recs.length,
+          breakdown: recs.map((r) => ({
+            label: r.merchant_name,
+            amount_cents: Math.abs(r.last_amount_cents),
+            count: 1,
+            secondary_label: `${r.cadence} · next ${r.next_expected_date}`,
+            change_pct: r.price_change_pct,
+            status: r.status,
+          })),
+          summary_data: {
+            total_recurring_cents: totalRecurring,
+            price_hike_count: hikes.length,
+          },
+          follow_ups: [
+            "How much did we spend on subscriptions this month?",
+            "What are our largest expenses this month?",
+          ],
+        },
+      };
+    }
+
+    if (q.includes("save") || q.includes("saving") || q.includes("income") || q.includes("cash flow")) {
+      const inflow = txs.filter((t) => t.amount_cents > 0).reduce((s, t) => s + t.amount_cents, 0);
+      const outflow = txs.filter((t) => t.amount_cents < 0).reduce((s, t) => s + Math.abs(t.amount_cents), 0);
+      const net = inflow - outflow;
+      const rate = inflow > 0 ? Math.round((net / inflow) * 1000) / 10 : 0;
+      return {
+        answer: `In **${monthLabel}**, your household saved **${fmt(net)}** (**${rate.toFixed(1)}%** savings rate).\n- **Income:** ${fmt(inflow)}\n- **Expenses:** ${fmt(outflow)}`,
+        query_spec: {
+          metric: "income_vs_expense",
+          start_date: monthStart,
+          end_date: monthEnd,
+          category_names: [],
+          merchant_contains: null,
+          include_transfers: false,
+          limit: 10,
+        },
+        citations: txs
+          .slice()
+          .sort((a, b) => Math.abs(b.amount_cents) - Math.abs(a.amount_cents))
+          .slice(0, 6)
+          .map((t) => ({
+            transaction_id: t.id,
+            posted_date: t.posted_date,
+            merchant_name: t.merchant_name,
+            amount_cents: t.amount_cents,
+          })),
+        provider_id: "lan-ollama",
+        privacy_scope: "on_your_network",
+        latency_ms: 214,
+        result: {
+          total_cents: net,
+          transaction_count: txs.length,
+          breakdown: [
+            { label: "Income", amount_cents: inflow, count: txs.filter((t) => t.amount_cents > 0).length },
+            { label: "Expenses", amount_cents: outflow, count: txs.filter((t) => t.amount_cents < 0).length },
+            { label: "Net Cash Flow", amount_cents: net, count: txs.length },
+          ],
+          summary_data: {
+            income_cents: inflow,
+            expense_cents: outflow,
+            net_cents: net,
+            savings_rate_pct: rate,
+          },
+          follow_ups: [
+            "What were our top spending categories?",
+            targetMonth === CURRENT_MONTH ? "How much did we save last month?" : "How much did we save this month?",
+            "How is our net worth trending?",
+          ],
+        },
+      };
+    }
+
+    let matched = txs.filter((t) => t.amount_cents < 0);
+    let categoryNames: string[] = [];
+    for (const cat of state.categories) {
+      if (!cat.is_transfer && !cat.is_income && cat.name.length >= 3 && q.includes(cat.name.toLowerCase())) {
+        categoryNames.push(cat.name);
+      }
+    }
+    if (categoryNames.length === 0) {
+      if (q.includes("dining") || q.includes("restaurant") || q.includes("doordash")) categoryNames = ["Dining"];
+      else if (q.includes("grocer")) categoryNames = ["Groceries"];
+      else if (q.includes("coffee")) categoryNames = ["Coffee & Cafes"];
+      else if (q.includes("shopping")) categoryNames = ["Shopping"];
+      else if (q.includes("travel")) categoryNames = ["Travel"];
+      else if (isFollowup && prevSpec?.category_names?.length) categoryNames = [...prevSpec.category_names];
+    }
+
+    if (categoryNames.length > 0) {
+      const wanted = new Set(categoryNames.map((n) => n.toLowerCase()));
+      matched = matched.filter((t) => {
+        const cat = catById.get(t.category_id ?? t.ai_suggested_category_id ?? "");
+        return cat ? wanted.has(cat.name.toLowerCase()) : false;
+      });
+    }
+
+    const byMerchant = q.includes("merchant") || q.includes("where did");
+    const isList = q.includes("largest") || q.includes("biggest") || q.includes("list transaction") || q.includes("show the largest");
+    const sorted = [...matched].sort((a, b) => Math.abs(b.amount_cents) - Math.abs(a.amount_cents));
+    const total = sorted.reduce((s, t) => s + Math.abs(t.amount_cents), 0);
+
+    const metric = isList
+      ? "transaction_list"
+      : byMerchant
+        ? "spend_by_merchant"
+        : "spend_by_category";
+
+    const groups = new Map<string, { amount: number; count: number }>();
+    for (const tx of sorted) {
+      const key =
+        metric === "spend_by_merchant"
+          ? tx.merchant_name
+          : catById.get(tx.category_id ?? tx.ai_suggested_category_id ?? "")?.name ?? "Uncategorized";
+      const cur = groups.get(key) ?? { amount: 0, count: 0 };
+      cur.amount += Math.abs(tx.amount_cents);
+      cur.count += 1;
+      groups.set(key, cur);
+    }
+
+    const breakdown =
+      metric === "transaction_list"
+        ? []
+        : Array.from(groups.entries())
+            .map(([label, stats]) => ({ label, amount_cents: stats.amount, count: stats.count }))
+            .sort((a, b) => b.amount_cents - a.amount_cents);
+
+    const label = categoryNames.length ? categoryNames.join(" & ") : "household spending";
+    const topItem = breakdown[0];
+    const topShare = topItem && total > 0 ? Math.round((topItem.amount_cents / total) * 100) : 0;
+
+    const answerText =
+      metric === "transaction_list"
+        ? `Found **${sorted.length} expenses** in **${monthLabel}** totaling **${fmt(total)}**.\n- Largest charge: **${sorted[0]?.merchant_name ?? "N/A"}** (${sorted[0] ? fmt(Math.abs(sorted[0].amount_cents)) : "$0.00"}) on ${sorted[0]?.posted_date ?? monthEnd}.`
+        : metric === "spend_by_merchant"
+          ? `Merchant spend for **${label}** in **${monthLabel}** totaled **${fmt(total)}** across **${sorted.length} transactions**.\n- Top merchant: **${topItem?.label ?? "N/A"}** at **${fmt(topItem?.amount_cents ?? 0)}** (${topItem?.count ?? 0} visits).`
+          : `In **${monthLabel}**, **${label}** totaled **${fmt(total)}** across **${sorted.length} transactions**.\n- Top driver: **${topItem?.label ?? sorted[0]?.merchant_name ?? "N/A"}** at **${fmt(topItem?.amount_cents ?? 0)}** (${topShare}% of total).`;
+
+    const followUps =
+      metric === "spend_by_category"
+        ? [
+            categoryNames.length > 0
+              ? "Break that down by merchant"
+              : topItem
+                ? `Break down ${topItem.label} by merchant`
+                : "Break that down by merchant",
+            targetMonth === CURRENT_MONTH ? "Compare that to last month" : "Compare that to this month",
+            "Show the largest transactions for that",
+          ]
+        : metric === "spend_by_merchant"
+          ? [
+              "Show that grouped by category",
+              targetMonth === CURRENT_MONTH ? "What about last month?" : "What about this month?",
+            ]
+          : ["Group that spending by category", "Which merchants drove that total?"];
+
     return {
-      answer: `In December 2026 (MTD), ${label} totaled ${fmt(total)} across ${matched.length} transactions. Top contributor: ${matched[0]?.merchant_name ?? "N/A"} (${matched[0] ? fmt(Math.abs(matched[0].amount_cents)) : "$0.00"}).`,
+      answer: answerText,
       query_spec: {
-        metric: "spend_by_category",
-        start_date: "2026-12-01",
-        end_date: "2026-12-31",
+        metric,
+        start_date: monthStart,
+        end_date: monthEnd,
         category_names: categoryNames,
         merchant_contains: null,
         include_transfers: false,
-        limit: 10,
+        limit: 15,
       },
-      citations: matched.slice(0, 5).map((t) => ({
+      citations: sorted.slice(0, 8).map((t) => ({
         transaction_id: t.id,
         merchant_name: t.merchant_name,
         posted_date: t.posted_date,
@@ -3620,6 +3830,15 @@ export const demoApi = {
       provider_id: "lan-ollama",
       privacy_scope: "on_your_network",
       latency_ms: 268,
+      result: {
+        total_cents: metric === "transaction_list" ? -total : total,
+        transaction_count: sorted.length,
+        breakdown,
+        summary_data: {
+          total_spend_cents: total,
+        },
+        follow_ups: followUps,
+      },
     };
   },
 

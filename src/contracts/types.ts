@@ -377,6 +377,29 @@ export interface InsightsCitation {
   amount_cents: number;
 }
 
+export interface InsightsBreakdownRow {
+  label: string;
+  amount_cents: number;
+  count: number;
+  secondary_label?: string | null;
+  change_pct?: number | null;
+  status?: string | null;
+}
+
+export interface InsightsStructuredResult {
+  total_cents: number;
+  transaction_count: number;
+  breakdown: InsightsBreakdownRow[];
+  summary_data: Record<string, unknown>;
+  follow_ups: string[];
+}
+
+export interface AskHistoryTurn {
+  question: string;
+  answer: string;
+  query_spec?: QuerySpec | null;
+}
+
 export interface InsightsAnswer {
   answer: string;
   query_spec: QuerySpec;
@@ -384,6 +407,7 @@ export interface InsightsAnswer {
   provider_id: string;
   privacy_scope: PrivacyScope;
   latency_ms: number;
+  result?: InsightsStructuredResult | null;
 }
 
 export type DecisionRouterMode =

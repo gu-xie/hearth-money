@@ -54,7 +54,14 @@ function formatOptionalCentsToDollars(cents: number | null | undefined): string 
 }
 
 export const RulesPage: React.FC = () => {
-  const { refreshTick, triggerRefresh, pushToast, isWritable } = useApp();
+  const {
+    refreshTick,
+    triggerRefresh,
+    pushToast,
+    isWritable,
+    ruleDraftSeed,
+    consumeRuleDraftSeed,
+  } = useApp();
   const cachedRules = getCached<Rule[]>(CACHE_KEYS.rules);
   const cachedCategories = getCached<Category[]>(CACHE_KEYS.categories);
   const cachedAiStatus = getCached<AiStatus>(CACHE_KEYS.aiStatus);
@@ -89,6 +96,36 @@ export const RulesPage: React.FC = () => {
   const [aiPrompt, setAiPrompt] = useState("");
   const [draftResult, setDraftResult] = useState<DraftRuleResponse | null>(null);
   const [drafting, setDrafting] = useState(false);
+
+  // Consume contextual rule-draft handoffs (e.g. from Ask Hearth citations) — preview only, never auto-saved.
+  useEffect(() => {
+    if (!ruleDraftSeed) return;
+    const prompt = ruleDraftSeed.prompt;
+    consumeRuleDraftSeed();
+    setActiveSection("rules");
+    setAiPrompt(prompt);
+    setDrafting(true);
+    void (async () => {
+      try {
+        const res = await api.draftRule(prompt);
+        setEditingRuleId(null);
+        setDraftResult(res);
+        setRuleName(res.rule.name);
+        setMerchantContains(res.rule.conditions.merchant_contains ?? "");
+        setRawNameContains(res.rule.conditions.raw_name_contains ?? "");
+        setAmountMinStr(formatOptionalCentsToDollars(res.rule.conditions.amount_min_cents));
+        setAmountMaxStr(formatOptionalCentsToDollars(res.rule.conditions.amount_max_cents));
+        setDirection(res.rule.conditions.direction ?? "outflow");
+        setRenameMerchant(res.rule.actions.rename_merchant ?? "");
+        setCategoryId(res.rule.actions.set_category_id ?? "");
+        setMarkReviewed(Boolean(res.rule.actions.mark_reviewed));
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : "Failed to draft rule");
+      } finally {
+        setDrafting(false);
+      }
+    })();
+  }, [ruleDraftSeed, consumeRuleDraftSeed, pushToast]);
 
   useEffect(() => {
     let cancelled = false;
