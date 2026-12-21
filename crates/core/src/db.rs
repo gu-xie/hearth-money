@@ -265,7 +265,18 @@ impl Database {
                      PRIMARY KEY (account_id, alias_name, source_connection_id, source_external_id)
                  );
                  INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name, source_connection_id, source_external_id)
-                 SELECT account_id, alias_name, '', '' FROM _account_provider_aliases_old;
+                 SELECT old.account_id, old.alias_name, '', ''
+                 FROM _account_provider_aliases_old old
+                 WHERE NOT EXISTS (
+                     SELECT 1
+                     FROM connection_account_links l
+                     JOIN accounts a ON a.id = old.account_id
+                     WHERE l.account_id = old.account_id
+                       AND l.action = 'linked'
+                       AND LOWER(TRIM(COALESCE(l.source_name, ''))) = LOWER(TRIM(old.alias_name))
+                       AND LOWER(TRIM(COALESCE(a.provider_name, ''))) != LOWER(TRIM(old.alias_name))
+                       AND LOWER(TRIM(a.name)) != LOWER(TRIM(old.alias_name))
+                 );
                  DROP TABLE _account_provider_aliases_old;",
             )?;
         }

@@ -897,6 +897,15 @@ async fn delete_connection(
                         &acct_id,
                     ],
                 )?;
+                // Preserve any historical aliases saved on a privacy marker before deleting the link row.
+                tx.execute(
+                    "INSERT OR IGNORE INTO account_provider_aliases
+                        (account_id, alias_name, source_connection_id, source_external_id)
+                     SELECT ?1, alias_name, '', ''
+                     FROM privacy_marker_aliases
+                     WHERE connection_id = ?2 AND external_id = ?3",
+                    rusqlite::params![&acct_id, &sec_conn_id, &sec_ext_id],
+                )?;
                 tx.execute(
                     "DELETE FROM connection_account_links
                      WHERE connection_id = ?1 AND (external_id = ?2 OR account_id = ?3)",
@@ -2487,6 +2496,15 @@ async fn run_connection_sync(
                                                     target_id,
                                                 ],
                                             )?;
+                                            // Preserve any historical aliases saved on a privacy marker before deleting the link row.
+                                            conn.execute(
+                                                "INSERT OR IGNORE INTO account_provider_aliases
+                                                    (account_id, alias_name, source_connection_id, source_external_id)
+                                                 SELECT ?1, alias_name, '', ''
+                                                 FROM privacy_marker_aliases
+                                                 WHERE connection_id = ?2 AND external_id = ?3",
+                                                rusqlite::params![&target_id, &record.id, &acct.external_id],
+                                            )?;
                                             conn.execute(
                                                 "DELETE FROM connection_account_links
                                                  WHERE connection_id = ?1 AND (external_id = ?2 OR account_id = ?3)",
@@ -2558,6 +2576,16 @@ async fn run_connection_sync(
                                         &record.id,
                                         &acct.external_id,
                                     )?;
+                                    // Copy any preserved privacy-marker aliases for this link onto the
+                                    // target account with secondary-link provenance.
+                                    conn.execute(
+                                        "INSERT OR IGNORE INTO account_provider_aliases
+                                            (account_id, alias_name, source_connection_id, source_external_id)
+                                         SELECT ?1, alias_name, ?2, ?3
+                                         FROM privacy_marker_aliases
+                                         WHERE connection_id = ?2 AND external_id = ?3",
+                                        rusqlite::params![&cand.id, &record.id, &acct.external_id],
+                                    )?;
                                     result.deduplicated_accounts += 1;
                                     if requester_can_see(&cand.visibility, &cand.owner_user_id) {
                                         result.deduplicated_details.push(DeduplicatedAccountInfo {
@@ -2602,6 +2630,22 @@ async fn run_connection_sync(
                                             cand.id,
                                         ],
                                     )?;
+                                    conn.execute(
+                                        "INSERT OR IGNORE INTO account_provider_aliases
+                                            (account_id, alias_name, source_connection_id, source_external_id)
+                                         SELECT ?1, alias_name, '', ''
+                                         FROM privacy_marker_aliases
+                                         WHERE connection_id = ?2 AND external_id = ?3",
+                                        rusqlite::params![&cand.id, &record.id, &acct.external_id],
+                                    )?;
+                                    if consume_retained_private {
+                                        conn.execute(
+                                            "DELETE FROM connection_account_links
+                                             WHERE connection_id = ?1 AND external_id = ?2
+                                               AND action = 'separate' AND match_reason = 'retained_private'",
+                                            rusqlite::params![record.id, acct.external_id],
+                                        )?;
+                                    }
                                     conn.execute(
                                         "INSERT INTO account_balances (id, account_id, as_of_date, balance_cents, source)
                                          VALUES (?1, ?2, ?3, ?4, 'sync')
@@ -2658,6 +2702,19 @@ async fn run_connection_sync(
                             now_str,
                         ],
                     )?;
+                    // Copy any preserved historical aliases from the privacy marker back onto
+                    // the rematerialized/separated account BEFORE deleting `retained_private`
+                    // cascades `privacy_marker_aliases` away.
+                    if separated_as_private {
+                        conn.execute(
+                            "INSERT OR IGNORE INTO account_provider_aliases
+                                (account_id, alias_name, source_connection_id, source_external_id)
+                             SELECT ?1, alias_name, '', ''
+                             FROM privacy_marker_aliases
+                             WHERE connection_id = ?2 AND external_id = ?3",
+                            rusqlite::params![&local_id, &record.id, &acct.external_id],
+                        )?;
+                    }
                     if consume_retained_private {
                         conn.execute(
                             "DELETE FROM connection_account_links

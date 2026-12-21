@@ -13109,6 +13109,43 @@ async fn test_astra_round25_h136_to_h138_and_m57_m58() {
     let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/accounts/{h136_acct}"), Some(&cookie_admin), None).await;
     assert_eq!(st, StatusCode::OK);
 
+    // First rematerialize on the SAME external_id ("sf-h136-1") still named "Everyday Checking"
+    // (consuming the `retained_private` marker and copying `privacy_marker_aliases` back into
+    // `account_provider_aliases` BEFORE the cascade delete!).
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h136_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h136_remat_acct: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1 AND external_id = 'sf-h136-1'", [&h136_conn], |r| r.get(0))
+        .unwrap();
+    // Verify an older OFX statement naming "Checking" still resolves to the rematerialized Private account!
+    let ofx_h136_remat = r#"OFXHEADER:100
+DATA:OFXSGML
+VERSION:102
+<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>USD
+<BANKACCTFROM><ACCTID>Checking</BANKACCTFROM>
+<BANKTRANLIST>
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20260417<TRNAMT>-15.00<FITID>H136-REMAT-1<NAME>H136 REMAT PRIVATE TX</STMTTRN>
+</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"#;
+    let (st, _, prev_h136) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/import/preview",
+        Some(&cookie_admin),
+        Some(json!({ "format": "ofx", "content": ofx_h136_remat })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "H136 rematerialized alias preview failed: {prev_h136}");
+    assert_eq!(prev_h136["rows"][0]["account_id"].as_str(), Some(h136_remat_acct.as_str()));
+    assert_eq!(prev_h136["rows"][0]["account_visibility"].as_str(), Some("private"));
+
+    // Delete again, then rotate to a replacement external ID reporting old label "Checking" with
+    // 0 overlapping txs -> MUST STILL stay Private!
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/accounts/{h136_remat_acct}"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+
     // Replacement external ID on the feed reports old label "Checking" with 0 overlapping txs -> MUST stay Private!
     feeds.lock().unwrap().insert(
         "h136_feed".to_string(),
