@@ -22,7 +22,7 @@ const BASELINE_OPTIONS: Array<{ id: BaselineWindow; label: string }> = [
 ];
 
 export const SpendPulsePage: React.FC = () => {
-  const { refreshTick, pushToast, navigateToTransactions, privacyBlur } = useApp();
+  const { refreshTick, pushToast, navigateToTransactions, openAskHearth, privacyBlur } = useApp();
   const [selectedMonth, setSelectedMonth] = useState<string>(() => getCurrentYearMonth());
   const [baseline, setBaseline] = useState<BaselineWindow>("avg_6m");
   const [paceAdjusted, setPaceAdjusted] = useState(true);
@@ -363,7 +363,22 @@ export const SpendPulsePage: React.FC = () => {
         <div className="card">
           <div className="card-header">
             <h2 className="card-title">Variance Drivers</h2>
-            <span className="section-label">Top Merchants</span>
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              onClick={() => {
+                const topDriver = report?.drivers?.[0];
+                openAskHearth(
+                  topDriver
+                    ? `How much did we spend on ${topDriver.category_name} in ${displayMonth}?`
+                    : `What were our top spending categories in ${displayMonth}?`,
+                );
+              }}
+              title="Ask Hearth AI to analyze spending drivers"
+            >
+              <Icon name="sparkles" size={11} />
+              <span>Ask Hearth</span>
+            </button>
           </div>
 
           {(report?.drivers ?? []).length === 0 ? (

@@ -171,6 +171,12 @@ interface AppContextValue {
   setNewTxModalOpen: (open: boolean) => void;
   askHearthOpen: boolean;
   setAskHearthOpen: (open: boolean) => void;
+  askHearthSeed: { prompt: string; nonce: number } | null;
+  openAskHearth: (prompt?: string) => void;
+  consumeAskHearthSeed: () => void;
+  ruleDraftSeed: { prompt: string; nonce: number } | null;
+  navigateToRulesDraft: (prompt: string) => void;
+  consumeRuleDraftSeed: () => void;
   manualAccountModalOpen: boolean;
   setManualAccountModalOpen: (open: boolean) => void;
   openManualAccountModal: () => void;
@@ -249,6 +255,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [newTxModalOpen, setNewTxModalOpenState] = useState(false);
   const [askHearthOpen, setAskHearthOpen] = useState(false);
+  const [askHearthSeed, setAskHearthSeed] = useState<{ prompt: string; nonce: number } | null>(null);
+  const [ruleDraftSeed, setRuleDraftSeed] = useState<{ prompt: string; nonce: number } | null>(null);
   const [manualAccountModalOpen, setManualAccountModalOpenState] = useState(false);
   const pendingMonarchFiles = useRef<File[] | null>(null);
   const pendingNetWorthHistory = useRef(false);
@@ -1151,7 +1159,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     }
   }, [pushToast, triggerRefresh]);
 
-  // Global keyboard shortcuts (⌘K, N, P, L, ?, Z, Esc)
+  const openAskHearth = useCallback((prompt?: string) => {
+    const trimmed = prompt?.trim() ?? "";
+    if (trimmed) {
+      seedNonceRef.current += 1;
+      setAskHearthSeed({ prompt: trimmed, nonce: seedNonceRef.current });
+    }
+    setAskHearthOpen(true);
+  }, []);
+
+  const consumeAskHearthSeed = useCallback(() => {
+    setAskHearthSeed(null);
+  }, []);
+
+  const navigateToRulesDraft = useCallback(
+    (prompt: string) => {
+      const trimmed = prompt.trim();
+      if (trimmed) {
+        seedNonceRef.current += 1;
+        setRuleDraftSeed({ prompt: trimmed, nonce: seedNonceRef.current });
+      }
+      setRoute("rules");
+    },
+    [setRoute],
+  );
+
+  const consumeRuleDraftSeed = useCallback(() => {
+    setRuleDraftSeed(null);
+  }, []);
+
+  // Global keyboard shortcuts (⌘K, ⌘/, N, P, L, ?, Z, Esc)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!isAuthenticated) return;
@@ -1163,6 +1200,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
           target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT" ||
           target.isContentEditable);
+
+      if ((e.metaKey || e.ctrlKey) && e.key === "/") {
+        e.preventDefault();
+        const next = !askHearthOpen;
+        setAskHearthOpen(next);
+        if (next) {
+          setCommandPaletteOpen(false);
+          setShortcutsOpen(false);
+          setNewTxModalOpenState(false);
+          setManualAccountModalOpen(false);
+          setConnectionModalOpen(false);
+        }
+        return;
+      }
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -1328,6 +1379,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
         setNewTxModalOpen,
         askHearthOpen,
         setAskHearthOpen,
+        askHearthSeed,
+        openAskHearth,
+        consumeAskHearthSeed,
+        ruleDraftSeed,
+        navigateToRulesDraft,
+        consumeRuleDraftSeed,
         manualAccountModalOpen,
         setManualAccountModalOpen,
         openManualAccountModal,

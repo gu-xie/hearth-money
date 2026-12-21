@@ -49,7 +49,10 @@ export type IconName =
   | "wallet"
   | "credit-card"
   | "trending-up"
-  | "piggy-bank";
+  | "piggy-bank"
+  | "copy"
+  | "maximize"
+  | "minimize";
 
 interface IconProps {
   name: IconName;
@@ -426,6 +429,31 @@ export const Icon: React.FC<IconProps> = ({ name, size = 15, className }) => {
           <path d="M19 5c-1.5 0-2.8 1.4-3 2-3.5-1.5-11-.3-11 5 0 1.8 0 3 2 4.5V20h4v-2h3v2h4v-4c1-.5 1.7-1 2-2h2v-4h-2c0-1-.5-1.5-1-2V5z" />
           <path d="M2 9.5a1 1 0 1 0 2 0" />
           <path d="M15.5 11.5h.01" />
+        </svg>
+      );
+    case "copy":
+      return (
+        <svg {...common}>
+          <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+        </svg>
+      );
+    case "maximize":
+      return (
+        <svg {...common}>
+          <polyline points="15 3 21 3 21 9" />
+          <polyline points="9 21 3 21 3 15" />
+          <line x1="21" y1="3" x2="14" y2="10" />
+          <line x1="3" y1="21" x2="10" y2="14" />
+        </svg>
+      );
+    case "minimize":
+      return (
+        <svg {...common}>
+          <polyline points="4 14 10 14 10 20" />
+          <polyline points="20 10 14 10 14 4" />
+          <line x1="14" y1="10" x2="21" y2="3" />
+          <line x1="3" y1="21" x2="10" y2="14" />
         </svg>
       );
   }

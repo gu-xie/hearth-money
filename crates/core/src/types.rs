@@ -673,6 +673,39 @@ pub struct InsightsCitation {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InsightsBreakdownRow {
+    pub label: String,
+    pub amount_cents: i64,
+    pub count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InsightsStructuredResult {
+    pub total_cents: i64,
+    pub transaction_count: usize,
+    #[serde(default)]
+    pub breakdown: Vec<InsightsBreakdownRow>,
+    #[serde(default)]
+    pub summary_data: serde_json::Value,
+    #[serde(default)]
+    pub follow_ups: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AskHistoryTurn {
+    pub question: String,
+    pub answer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_spec: Option<QuerySpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InsightsAnswer {
     pub answer: String,
     pub query_spec: QuerySpec,
@@ -680,4 +713,6 @@ pub struct InsightsAnswer {
     pub provider_id: String,
     pub privacy_scope: PrivacyScope,
     pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<InsightsStructuredResult>,
 }

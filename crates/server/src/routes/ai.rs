@@ -18,8 +18,8 @@ use hearth_classify::{
 use hearth_core::config::{DecisionConfig, DecisionEndpointConfig, DecisionRouterMode};
 use hearth_core::privacy::classify_url;
 use hearth_core::types::{
-    DecisionKind, DecisionRequest, DecisionResponse, InsightsAnswer, PrivacyScope, RuleActions,
-    RuleConditions, RuleDryRunResult,
+    AskHistoryTurn, DecisionKind, DecisionRequest, DecisionResponse, InsightsAnswer, PrivacyScope,
+    RuleActions, RuleConditions, RuleDryRunResult,
 };
 use hearth_core::vault::{SecretStore, VaultError};
 use serde::{Deserialize, Serialize};
@@ -728,6 +728,8 @@ async fn test_ai_decision(
 #[derive(Debug, Deserialize)]
 struct AskRequest {
     question: String,
+    #[serde(default)]
+    history: Vec<AskHistoryTurn>,
 }
 
 async fn ask_hearth(
@@ -745,7 +747,10 @@ async fn ask_hearth(
         .map_err(|_| ApiError::internal("insights provider lock poisoned"))?
         .clone();
     let today = Utc::now().date_naive();
-    let answer = ins.ask(q, &user.id, today).await?;
+    let bounded_history: Vec<AskHistoryTurn> = req.history.into_iter().rev().take(6).rev().collect();
+    let answer = ins
+        .ask_with_history(q, &user.id, today, &bounded_history)
+        .await?;
     Ok(Json(answer))
 }
 

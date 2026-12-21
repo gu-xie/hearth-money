@@ -14,6 +14,7 @@ import type {
   AiDiscoveryResult,
   AiStatus,
   ApplyRulesResponse,
+  AskHistoryTurn,
   AuthStatus,
   BaselineWindow,
   CashFlowReport,
@@ -889,10 +890,14 @@ export const api = {
       () => demoApi.testAiDecision(req),
     ),
 
-  askHearth: (question: string): Promise<InsightsAnswer> =>
+  askHearth: (question: string, history?: AskHistoryTurn[]): Promise<InsightsAnswer> =>
     withFallback(
-      () => fetchJson<InsightsAnswer>("/ai/ask", { method: "POST", body: JSON.stringify({ question }) }),
-      () => demoApi.askHearth(question),
+      () =>
+        fetchJson<InsightsAnswer>("/ai/ask", {
+          method: "POST",
+          body: JSON.stringify(history && history.length > 0 ? { question, history } : { question }),
+        }),
+      () => demoApi.askHearth(question, history),
     ),
 
   getNetworkLog: (scopeFilter?: PrivacyScope | "all"): Promise<NetworkLogEntry[]> =>

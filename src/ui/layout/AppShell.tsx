@@ -218,7 +218,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         label: "Ask Hearth AI",
         sublabel: "Ask questions about your spending & ledger",
         icon: "sparkles",
-        hint: "AI",
+        hint: "⌘/",
         run: () => setAskHearthOpen(true),
       },
       ...(isWritable
@@ -876,7 +876,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 className="btn btn-sm ask-hearth-trigger"
                 onClick={() => setAskHearthOpen(true)}
                 aria-label="Ask Hearth AI"
-                title="Ask Hearth AI about your finances"
+                title="Ask Hearth AI about your finances (⌘/)"
               >
                 <Icon name="sparkles" size={14} />
                 <span>Ask Hearth</span>
@@ -1144,6 +1144,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
             <div className="grid-2" style={{ gap: 8, marginBottom: 14 }}>
               {[
                 ["⌘K", "Command Palette"],
+                ["⌘/", "Ask Hearth AI"],
                 ["N", "New Manual Transaction"],
                 ["/", "Search Ledger / Jump"],
                 ["Z", "Undo Last Action"],
