@@ -230,6 +230,8 @@ pub(super) struct Row {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     bulk_eligible: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    decision_eligible: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub merchant_from_statement: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     nearby: Vec<MatchedRow>,

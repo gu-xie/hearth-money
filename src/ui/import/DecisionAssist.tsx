@@ -79,7 +79,7 @@ export function accountQuestions(
 
 export function pairQuestion(row: MonarchRow): ReviewQuestion | undefined {
   if (
-    row.bulk_eligible !== true ||
+    (row.bulk_eligible !== true && row.decision_eligible !== true) ||
     row.merchant_from_statement === true ||
     row.matched?.merchant_from_statement === true ||
     row.reason !== "possible" ||
@@ -210,14 +210,15 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
     let successes = 0;
     let consecutiveFailureBatches = 0;
     let status: DecisionRunResult["status"] = "completed";
+    const batchSize = Math.max(1, Math.min(24, provider.max_batch_size ?? 8));
     setRunning({ total: questions.length, completed: 0 });
     try {
-      for (let at = 0; at < questions.length; at += 8) {
+      for (let at = 0; at < questions.length; at += batchSize) {
         if (request.signal.aborted || !isCurrent(startRevision)) {
           status = "aborted";
           break;
         }
-        const batch = questions.slice(at, at + 8);
+        const batch = questions.slice(at, at + batchSize);
         const results = await api.reviewMonarch(startRevision, batch, request.signal);
         if (request.signal.aborted || !isCurrent(startRevision)) {
           status = "aborted";
@@ -410,7 +411,7 @@ export function DecisionAssist({ advisor, questions, accounts = false, categorie
         ? "Uses account labels, institution, type, subtype, balance sign and activity clues to classify types, flip debt balance signs, and suggest closing dates on new manual accounts. You can undo auto-fill in one click."
         : categories
           ? "Maps imported category labels and flow direction against your existing Hearth categories, or suggests creating a new category when none fits. Local Hearth rules and reviewed merchant history still run first in Hearth mode."
-          : "Compares merchant names and days apart for eligible pairs with equal signed amounts. The current filters limit which pairs are checked."}</p>
+          : "Compares merchant names and days apart for eligible 1-to-1 pairs with equal signed amounts. High-confidence matches are applied automatically and can be undone in one click."}</p>
       {skippedStatementCount > 0 && <p>{countLabel(skippedStatementCount, "row")} using Original Statement text {skippedStatementCount === 1 ? "is" : "are"} excluded from this batch and kept for manual review.</p>}
       {samples.length > 0 && <p>Sample preview (digits redacted): {samples.join(" · ")}{ask.length > samples.length ? " · +" + (ask.length - samples.length) + " more" : ""}</p>}
       <p>Numeric identifiers are stripped. No amounts, dates, notes or files are sent to the provider. {provider.demo ? "The demo stays on this device." : "The provider may charge for requests."} {accounts ? "Existing accounts are never modified." : "Suggestions never change your ledger."}</p>

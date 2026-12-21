@@ -561,6 +561,27 @@ describe("Onboarding AI setup, triage multi-select shortcuts, and seamless Monar
         category: "Coffee & Cafes",
       },
     };
+    const row2: MonarchRow = {
+      row_index: 1,
+      posted_date: "2026-06-12",
+      merchant_name: "Cinemark",
+      account_name: "Checking",
+      amount_cents: -1190,
+      source_category: "Entertainment",
+      category_name: "Entertainment",
+      category_reason: "protected",
+      status: "review",
+      reason: "possible",
+      bulk_eligible: false,
+      decision_eligible: true,
+      matched: {
+        id: "tx-bank-reviewed",
+        date: "2026-06-13",
+        merchant: "Cinemark",
+        amount_cents: -1190,
+        category: "Entertainment",
+      },
+    };
     const plan: MonarchPreview = {
       revision: "rev-tx-auto",
       created_tags: [],
@@ -568,19 +589,27 @@ describe("Onboarding AI setup, triage multi-select shortcuts, and seamless Monar
       files: [],
       accounts: [makeMonarchAccount({ name: "Checking", target: "acct-1" })],
       categories: {},
-      rows: [row],
+      rows: [row, row2],
       balance_conflicts: [],
       warnings: [],
       blockers: [],
       summary: {
-        new_rows: 0, matched_rows: 0, repeated_rows: 0, pending_rows: 0, excluded_rows: 0, needs_review: 1,
+        new_rows: 0, matched_rows: 0, repeated_rows: 0, pending_rows: 0, excluded_rows: 0, needs_review: 2,
         updated_rows: 0, linked_rows: 0, balance_new: 0, balance_duplicates: 0, balance_conflicts: 0,
         balance_replaced: 0, balance_excluded: 0, recategorized: 0, marked_reviewed: 0, uncategorized: 0,
         tags_added: 0, notes_added: 0, transfer_pairs: 0, accounts_created: 0, account_links_changed: 0,
         connected_accounts: 1, manual_accounts: 0, invalid_rows: 0,
       },
     };
-    const reviewSpy = vi.spyOn(api, "reviewMonarch").mockResolvedValueOnce([{ label: "same", confidence: 0.96 }]);
+    const reviewSpy = vi.spyOn(api, "reviewMonarch").mockResolvedValueOnce([
+      { label: "same", confidence: 0.96 },
+      { label: "same", confidence: 0.98 },
+    ]);
+    const editRowsSpy = vi.fn();
+    let clearedRows: number[] = [];
+    const setClearedSpy = vi.fn((updater: number[] | ((prev: number[]) => number[])) => {
+      clearedRows = typeof updater === "function" ? updater(clearedRows) : updater;
+    });
     const wizard: Wizard = {
       step: "transactions",
       setStep: vi.fn(),
@@ -597,6 +626,7 @@ describe("Onboarding AI setup, triage multi-select shortcuts, and seamless Monar
           mode: "single",
           minimum: 0.9,
           demo: false,
+          max_batch_size: 24,
         },
       },
       checking: false,
@@ -607,8 +637,10 @@ describe("Onboarding AI setup, triage multi-select shortcuts, and seamless Monar
       queue: { filter: "review", account: "", search: "", row: 0 },
       setQueue: vi.fn(),
       refreshOptions: vi.fn(async () => {}),
-      editRows: vi.fn(),
+      editRows: editRowsSpy,
       resumeFiles: vi.fn(),
+      clearedAutoTxRows: clearedRows,
+      setClearedAutoTxRows: setClearedSpy,
     } as unknown as Wizard;
 
     render(
@@ -618,7 +650,24 @@ describe("Onboarding AI setup, triage multi-select shortcuts, and seamless Monar
     );
 
     await waitFor(() => expect(reviewSpy).toHaveBeenCalledTimes(1));
-    expect(await screen.findByText(/Decision API suggests “Same transaction” · 96%/i)).toBeInTheDocument();
+    // Both bulk_eligible and reviewed/locked decision_eligible pairs are sent & auto-applied!
+    expect(reviewSpy.mock.calls[0][1]).toHaveLength(2);
+    await waitFor(() =>
+      expect(editRowsSpy).toHaveBeenCalledWith({
+        resolutions: {
+          0: { action: "match", match_id: "tx-bank-1", match_revision: undefined },
+          1: { action: "match", match_id: "tx-bank-reviewed", match_revision: undefined },
+        },
+        omitted_rows: [],
+      }),
+    );
+    const banner = await screen.findByTestId("tx-autofill-banner");
+    expect(banner).toHaveTextContent(/Decision API auto-decided 2 matches/i);
+
+    // Clicking Undo auto-decisions reverts editRows and records clearedAutoTxRows.
+    fireEvent.click(screen.getByRole("button", { name: /Undo auto-decisions/i }));
+    expect(editRowsSpy).toHaveBeenLastCalledWith({ resolutions: {}, omitted_rows: [] });
+    expect(clearedRows).toEqual([0, 1]);
   });
 
   it("supports keyboard navigation in Monarch AccountStep (J/K, Arrows, Enter, S, B) and BulkAccounts dialog", async () => {

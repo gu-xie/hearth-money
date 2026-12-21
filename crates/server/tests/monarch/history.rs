@@ -262,7 +262,7 @@ async fn account_evidence_is_explicit_and_decision_assistance_is_scoped_read_onl
     assert_eq!(count(&state, "SELECT count(*) FROM transactions"), 1);
     assert_eq!(list(&app).await, json!([]));
     let mut oversized = req.clone();
-    oversized["questions"] = json!(vec![req["questions"][0].clone(); 9]);
+    oversized["questions"] = json!(vec![req["questions"][0].clone(); 25]);
     call(&app, endpoint, Some(oversized), StatusCode::BAD_REQUEST).await;
     {
         use hearth_core::config::{DecisionEndpointConfig, DecisionRouterMode};
@@ -298,6 +298,10 @@ async fn a_saved_resolution_cannot_silently_move_to_a_changed_bank_comparison() 
     let matched = &p["rows"][0]["matched"];
     assert_eq!(p["summary"]["needs_review"], 1);
     assert_ne!(p["rows"][0]["bulk_eligible"], true, "locked bank row");
+    assert_eq!(
+        p["rows"][0]["decision_eligible"], true,
+        "reviewed/locked 1-to-1 settled visible non-split bank row is safe for Decision API review"
+    );
     input["resolutions"] = json!({"0":{"action":"match","match_id":matched["id"],"match_revision":matched["revision"]}});
     assert_eq!(preview(&app, &input).await["summary"]["needs_review"], 0);
     state
@@ -3977,4 +3981,90 @@ async fn closure_decision_evaluates_extended_inactivity_and_residual_balance() {
         combined_tx_only["metadata"].get("transactions_ended_early").is_none(),
         "combined transactions-only destination must clear stale transactions_ended_early: {combined_tx_only}"
     );
+}
+
+#[tokio::test]
+async fn decision_eligible_allows_reviewed_locked_pairs_blocks_hidden_split_contended_and_enforces_batch_24() {
+    let (state, app) = fixture();
+    // Seed a split parent and a hidden transaction on acct-checking alongside the locked `original` row.
+    {
+        let db = state.lock_db().unwrap();
+        db.conn()
+            .execute_batch(
+                "INSERT INTO transactions (id, account_id, fingerprint, posted_date, amount_cents, raw_name, merchant_name, is_pending, is_reviewed, is_hidden, created_at, updated_at)
+                 VALUES
+                 ('tx-hidden', 'acct-checking', 'fp-hid', '2025-03-10', -500, 'HIDDEN SHOP', 'Hidden Shop', 0, 0, 1, '2025-03-10', '2025-03-10'),
+                 ('tx-split-parent', 'acct-checking', 'fp-sp', '2025-03-12', -2000, 'TARGET', 'Target', 0, 0, 0, '2025-03-12', '2025-03-12'),
+                 ('tx-split-child', 'acct-checking', 'fp-sc', '2025-03-12', -2000, 'TARGET', 'Target', 0, 0, 0, '2025-03-12', '2025-03-12');
+                 UPDATE transactions SET parent_transaction_id = 'tx-split-parent' WHERE id = 'tx-split-child';",
+            )
+            .unwrap();
+    }
+
+    // 1. Reviewed/locked 1-to-1 settled visible non-split row -> decision_eligible=true, bulk_eligible=false.
+    //    Split parent -> decision_eligible=false, bulk_eligible=false.
+    //    Hidden row -> decision_eligible=false, bulk_eligible=false.
+    let input = json!({
+        "files": [csv(
+            "Date,Merchant,Account,Amount\n\
+             2025-03-02,Beans,Spending,-2.25\n\
+             2025-03-11,Hidden Shop,Spending,-5.00\n\
+             2025-03-13,Target,Spending,-20.00"
+        )],
+        "mappings": { "Spending": { "target": "acct-checking" } }
+    });
+    let plan = preview(&app, &input).await;
+    let rows = plan["rows"].as_array().unwrap();
+    assert_eq!(rows[0]["decision_eligible"], true, "locked 1-to-1 row: {}", rows[0]);
+    assert_ne!(rows[0]["bulk_eligible"], true, "locked row keeps bulk_eligible false: {}", rows[0]);
+    assert_ne!(rows[1]["decision_eligible"], true, "hidden row must not be decision_eligible: {}", rows[1]);
+    assert_ne!(rows[2]["decision_eligible"], true, "split parent must not be decision_eligible: {}", rows[2]);
+
+    // 2. Contended pair (2 incoming rows matching same bank entry) -> decision_eligible=false.
+    let contended = preview(
+        &app,
+        &json!({
+            "files": [csv(
+                "Date,Merchant,Account,Amount\n\
+                 2025-03-02,Beans,Spending,-2.25\n\
+                 2025-03-03,Beans,Spending,-2.25"
+            )],
+            "mappings": { "Spending": { "target": "acct-checking" } }
+        }),
+    )
+    .await;
+    assert!(
+        contended["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["decision_eligible"] != true),
+        "contended rows must never be decision_eligible: {contended}"
+    );
+
+    // 3. Decision endpoint advertises max_batch_size=24, accepts 24 questions, rejects 25.
+    let opts = call(&app, "import/monarch", None, StatusCode::OK).await;
+    assert_eq!(opts["decision_review"]["max_batch_size"], 24);
+    let consent = opts["decision_review"]["revision"].as_str().unwrap().to_string();
+    let q24: Vec<Value> = (0..24)
+        .map(|i| json!({ "kind": "pair", "monarch": format!("Shop {}", (b'a' + (i % 26) as u8) as char), "hearth": format!("Shop {}", (b'a' + (i % 26) as u8) as char), "days_apart": 1 }))
+        .collect();
+    let ok24 = call(
+        &app,
+        "import/monarch/decisions",
+        Some(json!({ "consent": consent, "questions": q24 })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(ok24.as_array().unwrap().len(), 24);
+
+    let mut q25 = q24;
+    q25.push(json!({ "kind": "pair", "monarch": "Extra", "hearth": "Extra", "days_apart": 1 }));
+    call(
+        &app,
+        "import/monarch/decisions",
+        Some(json!({ "consent": consent, "questions": q25 })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
 }

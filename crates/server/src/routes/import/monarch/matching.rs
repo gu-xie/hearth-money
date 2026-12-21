@@ -920,18 +920,25 @@ impl Plan {
             if found.is_none() {
                 match index.possible(&item, inc) {
                     Possible::Found(t, unique) => {
-                        row.bulk_eligible = unique
+                        let base_eligible = unique
                             && contenders.get(t.id.as_str()) == Some(&1)
                             && original.is_none()
                             && !t.is_pending
-                            && inc.amount_cents == t.amount_cents
-                            && !protected(t, ledger);
+                            && inc.amount_cents == t.amount_cents;
+                        row.bulk_eligible = base_eligible && !protected(t, ledger);
+                        // Reviewed, category-locked, or transfer-paired bank entries preserve
+                        // all existing ledger fields on match (`categories.rs:preserve`), so
+                        // 1-to-1 settled visible non-split pairs are safe for Decision API review.
+                        row.decision_eligible = base_eligible
+                            && !t.is_hidden
+                            && !ledger.split_totals.contains_key(&t.id);
                         found = Some(t);
                         reason = "possible";
                         review = true;
                     }
                     Possible::Dense => {
                         row.bulk_eligible = false;
+                        row.decision_eligible = false;
                         reason = "ambiguous";
                         review = true;
                     }

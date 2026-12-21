@@ -8,7 +8,9 @@ const size = 25;
 export function BulkDecisions({ pairs: incomingPairs, remaining, apply, close }: {
   pairs: BulkPair[]; remaining: number; apply: (changes: RowChange[]) => void; close: () => void;
 }) {
-  const pairs = incomingPairs.filter((pair) => pair.row.bulk_eligible === true);
+  const pairs = incomingPairs.filter(
+    (pair) => pair.row.bulk_eligible === true || pair.row.decision_eligible === true,
+  );
   const dialog = useRef<HTMLDialogElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const [page, setPage] = useState(0);
