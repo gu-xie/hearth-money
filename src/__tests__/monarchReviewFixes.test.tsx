@@ -322,7 +322,7 @@ describe("Monarch audit fixes — Drafts, conflict recovery & UX", () => {
         minimum: 0.7,
         demo: false,
       });
-      return <DecisionAssist advisor={advisor} questions={[q]} disabled={false} skippedStatementCount={1} onRefresh={onRefresh} />;
+      return <DecisionAssist advisor={advisor} questions={[q]} disabled={false} autoRun={false} skippedStatementCount={1} onRefresh={onRefresh} />;
     };
 
     const { rerender } = render(<Wrapper mode="fallback" />);
@@ -412,16 +412,18 @@ describe("Monarch audit fixes — Drafts, conflict recovery & UX", () => {
     expect(await screen.findByText(/reverse this by purging this import/)).toBeVisible();
   });
 
-  it("UX #4: AccountStep does not confirm when pressing Enter on page h2, only on confirm-scoped h3", async () => {
+  it("UX #4: AccountStep confirms on Enter outside interactive controls without hijacking Enter inside selects", async () => {
     render(<App initialRoute="import" />);
     fireEvent.change(await screen.findByLabelText("Monarch CSV files"), {
       target: { files: [file("Account,Date,Balance\nAlpha,2023-01-01,100\nBeta,2023-01-01,200\n")] },
     });
-    const pageH2 = await screen.findByRole("heading", { level: 2, name: "Match your accounts" });
+    const destSelect = await screen.findByLabelText("Destination for Alpha");
     await waitFor(() => expect(screen.getByRole("button", { name: /Confirm & next/i })).toBeEnabled());
-    fireEvent.keyDown(pageH2, { key: "Enter" });
+    // Plain Enter inside a select dropdown must not prematurely confirm & advance.
+    fireEvent.keyDown(destSelect, { key: "Enter" });
     expect(screen.getByLabelText("Destination for Alpha")).toBeVisible();
 
+    // Enter outside interactive controls confirms Alpha and advances cleanly to Beta.
     const scopedH3 = screen.getByText(/Monarch · Account 1 of 2/).closest("h3")!;
     fireEvent.keyDown(scopedH3, { key: "Enter" });
     expect(await screen.findByLabelText("Destination for Beta")).toBeVisible();

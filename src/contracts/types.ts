@@ -657,9 +657,13 @@ export interface DuplicateAccountSuggestion {
   primary_account_id: string;
   primary_account_name: string;
   primary_connection_id: string;
+  primary_institution_name?: string;
+  primary_balance_cents?: number;
   duplicate_account_id: string;
   duplicate_account_name: string;
   duplicate_connection_id: string;
+  duplicate_institution_name?: string;
+  duplicate_balance_cents?: number;
   institution_name: string;
   account_type: string;
   mask: string | null;
@@ -667,6 +671,8 @@ export interface DuplicateAccountSuggestion {
   overlapping_transactions: number;
   merge_revision: string;
   blockers: string[];
+  swap_merge_revision?: string;
+  swap_blockers?: string[];
 }
 
 export interface MergeDuplicateAccountResult {
@@ -749,6 +755,8 @@ export interface ConnectionWithSyncResponse {
   connection: Connection;
   sync?: SyncResult;
   sync_error?: string;
+  sync_queued?: boolean;
+  verified_message?: string;
   item_id?: string;
 }
 

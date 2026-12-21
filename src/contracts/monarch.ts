@@ -70,6 +70,9 @@ export interface MonarchAccount {
     suggested_closed_on?: string | null;
     closed_label: boolean;
     ended_early: boolean;
+    transactions_ended_early?: boolean;
+    inactivity_window?: "quarter" | "extended" | "over_year" | null;
+    last_transaction_date?: string | null;
     has_positive_balance?: boolean;
     has_negative_balance?: boolean;
   };
@@ -244,6 +247,7 @@ export interface DecisionReview {
   minimum: number;
   demo: boolean;
   structural_clues?: boolean;
+  closure_signals?: boolean;
 }
 export type ReviewQuestion =
   | {
@@ -258,6 +262,19 @@ export type ReviewQuestion =
     starts_with_year?: boolean;
     starts_with_number?: boolean;
   }
-  | { kind: "closure"; name: string; closed_label: boolean; ended_early: boolean; zero: boolean }
+  | {
+    kind: "closure";
+    name: string;
+    closed_label: boolean;
+    ended_early: boolean;
+    zero: boolean;
+    account_type?: string;
+    transactions_ended_early?: boolean;
+    inactivity_window?: string;
+    balance?: "positive" | "negative" | "zero" | "unknown";
+    balance_magnitude?: "zero" | "nominal" | "moderate" | "large" | "unknown";
+    has_transactions?: boolean;
+    has_balances?: boolean;
+  }
   | { kind: "pair"; monarch: string; hearth: string; days_apart: number };
 export interface ReviewAnswer { label: string; confidence: number }

@@ -1215,7 +1215,30 @@ pub struct SyncResult {
     pub warnings: Vec<String>,
 }
 
-fn normalize_institution_key(raw: &str) -> String {
+/// Strips parenthetical qualifiers like `(Login with App Password)` or `(Houston, TX)`
+/// when meaningful text remains outside the parentheses.
+fn strip_institution_parentheticals(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.chars().any(char::is_alphanumeric) {
+        trimmed.to_string()
+    } else {
+        raw.trim().to_string()
+    }
+}
+
+fn normalize_institution_key_core(raw: &str) -> String {
     let lower = raw.to_lowercase();
     let cleaned: String = lower
         .chars()
@@ -1323,6 +1346,31 @@ fn normalize_institution_key(raw: &str) -> String {
         "discover financial" | "discover" => "discover".to_string(),
         _ => joined,
     }
+}
+
+fn is_specific_institution_key(norm: &str) -> bool {
+    if norm.is_empty() {
+        return false;
+    }
+    let set: HashSet<&str> = norm.split_whitespace().collect();
+    set.len() >= 2 || set.iter().any(|t| !is_generic_institution_token(t))
+}
+
+fn normalize_institution_key(raw: &str) -> String {
+    let without_parens = strip_institution_parentheticals(raw);
+    // SimpleFIN Bridge lets household members suffix each bank login with ` - <Member>`
+    // (e.g. `Betterment (Login with App Password) - Alex`, `Chase Bank - Sam`).
+    // When a spaced dash is present and the prefix before it is itself a specific
+    // institution key, normalize to that canonical institution.
+    for delim in [" - ", " – ", " — "] {
+        if let Some((prefix, _)) = without_parens.split_once(delim) {
+            let prefix_norm = normalize_institution_key_core(prefix);
+            if is_specific_institution_key(&prefix_norm) {
+                return prefix_norm;
+            }
+        }
+    }
+    normalize_institution_key_core(&without_parens)
 }
 
 /// Compact alphanumeric institution key for domain-to-name privacy matching (H108):
@@ -1625,6 +1673,72 @@ fn count_overlapping_transactions(
     max_bipartite_matching(canonical_incoming.len(), existing.len(), &adj)
 }
 
+fn count_in_batch_tx_overlap(
+    txs_a: &[&ConnectorTransaction],
+    txs_b: &[&ConnectorTransaction],
+) -> usize {
+    if txs_a.is_empty() || txs_b.is_empty() {
+        return 0;
+    }
+    let mut b_by_bucket: HashMap<(&str, i64, String), Vec<usize>> = HashMap::new();
+    for (r_idx, b) in txs_b.iter().enumerate() {
+        b_by_bucket
+            .entry((b.posted_date.as_str(), b.amount_cents, b.currency.to_ascii_uppercase()))
+            .or_default()
+            .push(r_idx);
+    }
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); txs_a.len()];
+    for (l_idx, a) in txs_a.iter().enumerate() {
+        if let Some(bucket) = b_by_bucket.get(&(
+            a.posted_date.as_str(),
+            a.amount_cents,
+            a.currency.to_ascii_uppercase(),
+        )) {
+            for &r_idx in bucket {
+                let b = txs_b[r_idx];
+                let sim = merchant_similarity(&a.merchant_name, &b.merchant_name)
+                    .max(merchant_similarity(&a.raw_name, &b.raw_name))
+                    .max(merchant_similarity(&a.merchant_name, &b.raw_name))
+                    .max(merchant_similarity(&a.raw_name, &b.merchant_name));
+                if sim >= 0.70 {
+                    adj[l_idx].push(r_idx);
+                }
+            }
+        }
+    }
+    max_bipartite_matching(txs_a.len(), txs_b.len(), &adj)
+}
+
+/// Strict same-connection duplicate matching for multi-login aggregators (e.g. a single
+/// SimpleFIN Bridge containing two household partners' logins for the same bank).
+/// Requires either distinct provider login labels for the same canonical institution
+/// (e.g. `Betterment ... - Alex` vs `Betterment ... - Sam`) or matching mask + overlapping
+/// bank transactions so two identically-named accounts on a single login are never collapsed.
+fn same_connection_duplicate_reason(
+    inst_a: &str,
+    inst_b: &str,
+    mask_matches: bool,
+    name_matches: bool,
+    bal_close: bool,
+    tx_overlap: usize,
+) -> Option<&'static str> {
+    if !institutions_match(inst_a, inst_b) {
+        return None;
+    }
+    let distinct_org_login = !inst_a.trim().eq_ignore_ascii_case(inst_b.trim());
+    if mask_matches && tx_overlap >= 1 {
+        Some("mask+transactions")
+    } else if distinct_org_login && mask_matches && name_matches {
+        Some("mask+name")
+    } else if distinct_org_login && mask_matches && bal_close {
+        Some("mask+balance")
+    } else if distinct_org_login && tx_overlap >= 2 {
+        Some("transactions")
+    } else {
+        None
+    }
+}
+
 enum DedupLookupResult {
     Unique(Box<DedupCandidate>, &'static str),
     Ambiguous { any_private: bool },
@@ -1681,10 +1795,13 @@ fn find_cross_connection_duplicate(
     let mut private_matches = 0usize;
     for cand in candidates {
         let same_conn = cand.connection_id.as_deref() == Some(record.id.as_str());
+        let allow_same_conn_dedup =
+            same_conn && record.connector_kind == ConnectorKind::Simplefin && cand.is_hidden == 0;
         let is_own_private = cand.visibility == "private" && cand.owner_user_id == record.owner_user_id;
-        // Same-connection accounts are never eligible for cross-connection auto-linking,
-        // but same-connection private accounts still contribute privacy evidence (H41).
-        if same_conn && !is_own_private {
+        // Same-connection accounts are only eligible for auto-linking on multi-login SimpleFIN
+        // bridges (e.g. two partners' bank logins in one SimpleFIN Bridge); same-connection
+        // private accounts always contribute privacy evidence (H41).
+        if same_conn && !is_own_private && !allow_same_conn_dedup {
             continue;
         }
         if private_only && !is_own_private {
@@ -1778,6 +1895,19 @@ fn find_cross_connection_duplicate(
 
         let reason = if !inst_matches {
             None
+        } else if same_conn {
+            if allow_same_conn_dedup {
+                same_connection_duplicate_reason(
+                    &cand.institution_name,
+                    &acct.institution_name,
+                    mask_matches,
+                    name_matches,
+                    bal_close,
+                    tx_overlap,
+                )
+            } else {
+                None
+            }
         } else if mask_matches && tx_overlap >= 1 {
             Some("mask+transactions")
         } else if mask_matches && name_matches {
@@ -1795,7 +1925,7 @@ fn find_cross_connection_duplicate(
             if is_own_private {
                 any_matched_private = true;
             }
-            if type_matches && !same_conn && !claimed_targets.contains(&cand.id) {
+            if type_matches && (!same_conn || allow_same_conn_dedup) && !claimed_targets.contains(&cand.id) {
                 unclaimed_matches.push((cand, r));
             }
         }
@@ -2103,6 +2233,7 @@ async fn run_connection_sync(
                 let mut precomputed_dedup: HashMap<String, (DedupCandidate, &'static str)> =
                     HashMap::new();
                 let mut ambiguous_private_exts: HashSet<String> = HashSet::new();
+                let mut competing_ambiguous_exts: HashSet<String> = HashSet::new();
                 {
                     let mut saved_link_exts: HashSet<String> = HashSet::new();
                     let mut retained_private_exts: HashSet<String> = HashSet::new();
@@ -2200,6 +2331,7 @@ async fn run_connection_sync(
                                     .push((acct.external_id.clone(), *cand, reason));
                             }
                             DedupLookupResult::Ambiguous { any_private } => {
+                                competing_ambiguous_exts.insert(acct.external_id.clone());
                                 if any_private {
                                     ambiguous_private_exts.insert(acct.external_id.clone());
                                 }
@@ -2211,21 +2343,160 @@ async fn run_connection_sync(
                         if proposers.len() == 1 {
                             let (ext_id, cand, reason) = proposers.remove(0);
                             precomputed_dedup.insert(ext_id, (cand, reason));
-                        } else if proposers.iter().any(|(_, cand, _)| {
-                            cand.visibility == "private" && cand.owner_user_id == record.owner_user_id
-                        }) {
+                        } else {
+                            let any_priv = proposers.iter().any(|(_, cand, _)| {
+                                cand.visibility == "private" && cand.owner_user_id == record.owner_user_id
+                            });
                             for (ext_id, _, _) in proposers {
-                                ambiguous_private_exts.insert(ext_id);
+                                competing_ambiguous_exts.insert(ext_id.clone());
+                                if any_priv {
+                                    ambiguous_private_exts.insert(ext_id);
+                                }
                             }
                         }
                     }
                 }
 
+                // In-batch SimpleFIN deduplication: when one SimpleFIN Bridge connects multiple
+                // household logins (e.g. "Betterment - Alex" and "Betterment - Sam"), joint accounts
+                // arrive together in the same initial sync batch with distinct external_ids. Pick a
+                // deterministic winner and link the duplicate external_id to the winner automatically.
+                let mut in_batch_loser_to_winner: HashMap<String, (String, &'static str)> =
+                    HashMap::new();
+                if record.connector_kind == ConnectorKind::Simplefin {
+                    let mut saved_or_existing: HashSet<String> =
+                        ext_to_local_acct.keys().cloned().collect();
+                    if let Ok(mut stmt) = conn.prepare(
+                        "SELECT external_id FROM connection_account_links WHERE connection_id = ?1",
+                    ) {
+                        if let Ok(rows) = stmt.query_map([&record.id], |r| r.get::<_, String>(0)) {
+                            for ext in rows.flatten() {
+                                saved_or_existing.insert(ext);
+                            }
+                        }
+                    }
+                    let eligible_indices: Vec<usize> = batch
+                        .accounts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, a)| {
+                            !saved_or_existing.contains(&a.external_id)
+                                && !precomputed_dedup.contains_key(&a.external_id)
+                                && !ambiguous_private_exts.contains(&a.external_id)
+                                && !competing_ambiguous_exts.contains(&a.external_id)
+                        })
+                        .map(|(idx, _)| idx)
+                        .collect();
+
+                    let mut visited_in_batch: HashSet<usize> = HashSet::new();
+                    for &idx_a in &eligible_indices {
+                        if visited_in_batch.contains(&idx_a) {
+                            continue;
+                        }
+                        let acct_a = &batch.accounts[idx_a];
+                        let mask_a = extract_last4_mask(acct_a.mask.as_deref(), &acct_a.name);
+                        let label_a = normalize_account_label(&acct_a.name);
+                        let txs_a = txs_by_ext
+                            .get(acct_a.external_id.as_str())
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+
+                        let mut cluster: Vec<(usize, &'static str)> = vec![(idx_a, "")];
+                        for &idx_b in &eligible_indices {
+                            if idx_b <= idx_a || visited_in_batch.contains(&idx_b) {
+                                continue;
+                            }
+                            let acct_b = &batch.accounts[idx_b];
+                            if acct_a.external_id == acct_b.external_id
+                                || !acct_a.currency.eq_ignore_ascii_case(&acct_b.currency)
+                                || acct_a.account_type != acct_b.account_type
+                                || !institutions_match(
+                                    &acct_a.institution_name,
+                                    &acct_b.institution_name,
+                                )
+                            {
+                                continue;
+                            }
+                            let mask_b = extract_last4_mask(acct_b.mask.as_deref(), &acct_b.name);
+                            if let (Some(ma), Some(mb)) = (&mask_a, &mask_b) {
+                                if ma != mb {
+                                    continue;
+                                }
+                            }
+                            let mask_matches =
+                                matches!((&mask_a, &mask_b), (Some(ma), Some(mb)) if ma == mb);
+                            let label_b = normalize_account_label(&acct_b.name);
+                            let name_matches = !label_a.is_empty()
+                                && label_a.chars().count() >= 4
+                                && label_a == label_b;
+                            let bal_close = balances_close(
+                                acct_a.current_balance_cents,
+                                acct_b.current_balance_cents,
+                            );
+                            let txs_b = txs_by_ext
+                                .get(acct_b.external_id.as_str())
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            let tx_overlap = count_in_batch_tx_overlap(txs_a, txs_b);
+                            if let Some(reason) = same_connection_duplicate_reason(
+                                &acct_a.institution_name,
+                                &acct_b.institution_name,
+                                mask_matches,
+                                name_matches,
+                                bal_close,
+                                tx_overlap,
+                            ) {
+                                cluster.push((idx_b, reason));
+                            }
+                        }
+
+                        if cluster.len() == 2 {
+                            // Deterministic winner: most incoming transactions -> nonzero balance -> lowest external_id.
+                            let score = |idx: usize| -> (usize, u8, std::cmp::Reverse<&str>) {
+                                let a = &batch.accounts[idx];
+                                let tx_count = txs_by_ext
+                                    .get(a.external_id.as_str())
+                                    .map(Vec::len)
+                                    .unwrap_or(0);
+                                let nonzero = u8::from(a.current_balance_cents != 0);
+                                (tx_count, nonzero, std::cmp::Reverse(a.external_id.as_str()))
+                            };
+                            let (idx_0, _) = cluster[0];
+                            let (idx_1, reason_1) = cluster[1];
+                            let (winner_idx, loser_idx) = if score(idx_0) >= score(idx_1) {
+                                (idx_0, idx_1)
+                            } else {
+                                (idx_1, idx_0)
+                            };
+                            visited_in_batch.insert(idx_0);
+                            visited_in_batch.insert(idx_1);
+                            in_batch_loser_to_winner.insert(
+                                batch.accounts[loser_idx].external_id.clone(),
+                                (batch.accounts[winner_idx].external_id.clone(), reason_1),
+                            );
+                        }
+                    }
+                }
+
+                // Process primary/winner accounts before any in-batch losers so every loser can
+                // immediately resolve its winner's newly created local account ID.
+                let ordered_accounts: Vec<&ConnectorAccount> = batch
+                    .accounts
+                    .iter()
+                    .filter(|a| !in_batch_loser_to_winner.contains_key(&a.external_id))
+                    .chain(
+                        batch
+                            .accounts
+                            .iter()
+                            .filter(|a| in_batch_loser_to_winner.contains_key(&a.external_id)),
+                    )
+                    .collect();
+
                 let requester_can_see = |vis: &str, owner: &str| -> bool {
                     vis == "shared" || requesting_user_id == Some(owner)
                 };
 
-                for acct in &batch.accounts {
+                for acct in ordered_accounts {
                     let existing_row: Option<(String, String, String)> = conn
                         .query_row(
                             "SELECT id, visibility, owner_user_id FROM accounts
@@ -2344,9 +2615,17 @@ async fn run_connection_sync(
                             }
                             "linked" => {
                                 if let Some(target_id) = linked_acct_id {
-                                    let target_info: Option<(Option<String>, String, String, String, i64)> =
+                                    type LinkedTargetInfo = (
+                                        Option<String>,
+                                        Option<String>,
+                                        String,
+                                        String,
+                                        String,
+                                        i64,
+                                    );
+                                    let target_info: Option<LinkedTargetInfo> =
                                         conn.query_row(
-                                            "SELECT connection_id, name, visibility, owner_user_id, is_hidden
+                                            "SELECT connection_id, external_id, name, visibility, owner_user_id, is_hidden
                                              FROM accounts WHERE id = ?1",
                                             [&target_id],
                                             |r| {
@@ -2356,12 +2635,13 @@ async fn run_connection_sync(
                                                     r.get(2)?,
                                                     r.get(3)?,
                                                     r.get(4)?,
+                                                    r.get(5)?,
                                                 ))
                                             },
                                         )
                                         .optional()?;
                                     let still_accessible = target_info.as_ref().is_some_and(
-                                        |(_, _, vis, owner, _)| {
+                                        |(_, _, _, vis, owner, _)| {
                                             vis == "shared" || owner == &record.owner_user_id
                                         },
                                     );
@@ -2382,9 +2662,13 @@ async fn run_connection_sync(
                                         if record.cursor_json.is_some() {
                                             reset_cursor_for_backfill = true;
                                         }
-                                    } else if let Some((target_conn_id, target_name, target_vis, target_owner, target_hidden)) =
+                                    } else if let Some((target_conn_id, target_ext_id, target_name, target_vis, target_owner, target_hidden)) =
                                         target_info
                                     {
+                                        let same_conn_primary_still_active =
+                                            target_conn_id.as_deref() == Some(record.id.as_str())
+                                                && target_ext_id.as_deref()
+                                                    != Some(acct.external_id.as_str());
                                         if target_hidden != 0 {
                                             // Owner hid the linked target account (private or shared):
                                             // refresh the secondary link's provider metadata (H65) and
@@ -2425,7 +2709,8 @@ async fn run_connection_sync(
                                             }
                                             continue;
                                         } else if target_conn_id.is_some()
-                                            && target_conn_id.as_deref() != Some(record.id.as_str())
+                                            && (target_conn_id.as_deref() != Some(record.id.as_str())
+                                                || same_conn_primary_still_active)
                                         {
                                             // Primary feed on another connection is active — keep deduplicated
                                             // and skip ingesting duplicate balance/transactions.
@@ -2533,6 +2818,70 @@ async fn run_connection_sync(
                                 }
                             }
                             _ => {}
+                        }
+                    }
+
+                    // Automatic in-batch SimpleFIN duplicate linking (loser -> newly created winner).
+                    if !skip_auto_dedup {
+                        if let Some((winner_ext, reason)) =
+                            in_batch_loser_to_winner.remove(&acct.external_id)
+                        {
+                            if let Some(winner_id) = ext_to_local_acct.get(&winner_ext).cloned() {
+                                if !claimed_dedup_targets.contains(&winner_id) {
+                                    claimed_dedup_targets.insert(winner_id.clone());
+                                    let winner_meta: Option<(String, String, String)> = conn
+                                        .query_row(
+                                            "SELECT name, visibility, owner_user_id FROM accounts WHERE id = ?1",
+                                            [&winner_id],
+                                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                                        )
+                                        .optional()?;
+                                    if let Some((winner_name, winner_vis, winner_owner)) = winner_meta {
+                                        conn.execute(
+                                            "INSERT INTO connection_account_links (
+                                                connection_id, external_id, account_id, action, match_reason,
+                                                source_name, source_institution, source_mask, created_at, updated_at
+                                             ) VALUES (?1, ?2, ?3, 'linked', ?4, ?5, ?6, ?7, ?8, ?8)
+                                             ON CONFLICT(connection_id, external_id) DO UPDATE SET
+                                                account_id = excluded.account_id,
+                                                action = 'linked',
+                                                match_reason = excluded.match_reason,
+                                                source_name = excluded.source_name,
+                                                source_institution = excluded.source_institution,
+                                                source_mask = excluded.source_mask,
+                                                updated_at = excluded.updated_at",
+                                            rusqlite::params![
+                                                record.id,
+                                                acct.external_id,
+                                                winner_id,
+                                                reason,
+                                                acct.name,
+                                                acct.institution_name,
+                                                acct.mask,
+                                                now_str,
+                                            ],
+                                        )?;
+                                        record_account_provider_alias(
+                                            conn,
+                                            &winner_id,
+                                            &acct.name,
+                                            &record.id,
+                                            &acct.external_id,
+                                        )?;
+                                        result.deduplicated_accounts += 1;
+                                        if requester_can_see(&winner_vis, &winner_owner) {
+                                            result.deduplicated_details.push(DeduplicatedAccountInfo {
+                                                external_id: acct.external_id.clone(),
+                                                source_name: acct.name.clone(),
+                                                linked_account_id: winner_id,
+                                                linked_account_name: winner_name,
+                                                match_reason: reason.to_string(),
+                                            });
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -2848,9 +3197,13 @@ struct DuplicateAccountSuggestion {
     primary_account_id: String,
     primary_account_name: String,
     primary_connection_id: String,
+    primary_institution_name: String,
+    primary_balance_cents: i64,
     duplicate_account_id: String,
     duplicate_account_name: String,
     duplicate_connection_id: String,
+    duplicate_institution_name: String,
+    duplicate_balance_cents: i64,
     institution_name: String,
     account_type: String,
     mask: Option<String>,
@@ -2858,6 +3211,8 @@ struct DuplicateAccountSuggestion {
     overlapping_transactions: usize,
     merge_revision: String,
     blockers: Vec<String>,
+    swap_merge_revision: String,
+    swap_blockers: Vec<String>,
 }
 
 fn count_account_tx_overlap(
@@ -3509,7 +3864,6 @@ fn evaluate_duplicate_pair_evidence(
     if primary.id == dup.id
         || primary.connection_id.is_none()
         || dup.connection_id.is_none()
-        || primary.connection_id == dup.connection_id
         || primary.visibility != dup.visibility
         || !dup.currency.eq_ignore_ascii_case(&primary.currency)
         || dup.account_type != primary.account_type
@@ -3517,6 +3871,7 @@ fn evaluate_duplicate_pair_evidence(
     {
         return None;
     }
+    let same_conn = primary.connection_id == dup.connection_id;
     let (prim_mask, prim_provider_label) = candidate_provider_identity(primary);
     let (dup_mask, dup_provider_label) = candidate_provider_identity(dup);
     if let (Some(a), Some(b)) = (&prim_mask, &dup_mask) {
@@ -3530,7 +3885,16 @@ fn evaluate_duplicate_pair_evidence(
         && dup_provider_label == prim_provider_label;
     let bal_close = balances_close(primary.current_balance_cents, dup.current_balance_cents);
     let tx_overlap = count_account_tx_overlap(conn, &primary.id, &dup.id);
-    let reason = if mask_matches && tx_overlap >= 1 {
+    let reason = if same_conn {
+        same_connection_duplicate_reason(
+            &primary.institution_name,
+            &dup.institution_name,
+            mask_matches,
+            name_matches,
+            bal_close,
+            tx_overlap,
+        )
+    } else if mask_matches && tx_overlap >= 1 {
         Some("mask+transactions")
     } else if mask_matches && name_matches {
         Some("mask+name")
@@ -3626,6 +3990,7 @@ async fn list_duplicate_accounts(
         if matches_for_primary.len() == 1 {
             let (j, reason, mask, tx_overlap) = matches_for_primary[0].clone();
             let (ref dup, ref dup_ext) = rows[j];
+            let (_, ref prim_ext) = rows[i];
             let dup_conn = dup.connection_id.as_deref().unwrap_or("");
             let plan = plan_duplicate_merge(
                 conn,
@@ -3636,15 +4001,28 @@ async fn list_duplicate_accounts(
                 dup_ext.as_deref(),
             )?;
             let merge_revision = compute_merge_revision(conn, &primary.id, &dup.id)?;
+            let swap_plan = plan_duplicate_merge(
+                conn,
+                &dup.id,
+                &primary.id,
+                dup_conn,
+                prim_conn,
+                prim_ext.as_deref(),
+            )?;
+            let swap_merge_revision = compute_merge_revision(conn, &dup.id, &primary.id)?;
             claimed.insert(primary.id.clone());
             claimed.insert(dup.id.clone());
             suggestions.push(DuplicateAccountSuggestion {
                 primary_account_id: primary.id.clone(),
                 primary_account_name: primary.name.clone(),
                 primary_connection_id: prim_conn.clone(),
+                primary_institution_name: primary.institution_name.clone(),
+                primary_balance_cents: primary.current_balance_cents,
                 duplicate_account_id: dup.id.clone(),
                 duplicate_account_name: dup.name.clone(),
                 duplicate_connection_id: dup.connection_id.clone().unwrap_or_default(),
+                duplicate_institution_name: dup.institution_name.clone(),
+                duplicate_balance_cents: dup.current_balance_cents,
                 institution_name: primary.institution_name.clone(),
                 account_type: primary.account_type.clone(),
                 mask,
@@ -3652,6 +4030,8 @@ async fn list_duplicate_accounts(
                 overlapping_transactions: tx_overlap,
                 merge_revision,
                 blockers: plan.blockers,
+                swap_merge_revision,
+                swap_blockers: swap_plan.blockers,
             });
         }
     }
@@ -4187,6 +4567,8 @@ struct ClaimSimpleFinRequest {
     setup_token: String,
     display_name: Option<String>,
     sync_now: Option<bool>,
+    #[serde(default)]
+    sync_in_background: bool,
     replace_connection_id: Option<String>,
 }
 
@@ -4197,6 +4579,10 @@ struct ConnectionWithSyncResponse {
     sync: Option<SyncResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sync_error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sync_queued: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     item_id: Option<String>,
 }
@@ -4247,9 +4633,9 @@ async fn claim_simplefin(
     let access_url_key = format!("connector.{conn_id}.access_url");
 
     // Accept either a raw base64 SimpleFIN setup token or an already-claimed access URL.
-    // Stage into an ephemeral store and validate before touching the live vault so a failed
-    // reconnect never destroys existing working credentials.
-    let (claimed_host, staged_access_url) = if raw_token.starts_with("http://")
+    // Stage into an ephemeral store and validate connectivity before touching the live vault so
+    // a failed reconnect never destroys existing working credentials.
+    let (claimed_host, staged_access_url, verified_message) = if raw_token.starts_with("http://")
         || raw_token.starts_with("https://")
     {
         let (parsed, auth) =
@@ -4264,7 +4650,7 @@ async fn claim_simplefin(
                 "SimpleFIN access URL must include embedded credentials (or paste a base64 Setup Token)",
             ));
         }
-        if !state.demo_mode {
+        let verified_msg = if !state.demo_mode {
             let temp_vault = Arc::new(hearth_core::vault::InMemorySecretStore::new());
             temp_vault.set(&access_url_key, raw_token)?;
             let http = AuditedHttpClient::new(
@@ -4280,15 +4666,21 @@ async fn claim_simplefin(
                 temp_vault,
                 http,
             );
-            probe.health_check().await?;
-        }
-        (host, zeroize::Zeroizing::new(raw_token.to_string()))
+            let health = probe.health_check().await?;
+            health
+                .message
+                .or_else(|| Some("Verified SimpleFIN Bridge connectivity".to_string()))
+        } else {
+            Some("Verified SimpleFIN Bridge connectivity (demo mode)".to_string())
+        };
+        (host, zeroize::Zeroizing::new(raw_token.to_string()), verified_msg)
     } else if state.demo_mode {
         (
             "beta-bridge.simplefin.org".to_string(),
             zeroize::Zeroizing::new(
                 "https://demo:demo@beta-bridge.simplefin.org/simplefin".to_string(),
             ),
+            Some("Verified SimpleFIN Bridge connectivity (demo mode)".to_string()),
         )
     } else {
         let temp_vault: Arc<dyn hearth_core::vault::SecretStore> =
@@ -4299,26 +4691,45 @@ async fn claim_simplefin(
             Some(Arc::clone(&state.db)),
         )?;
         let host = claim_setup_token(raw_token, temp_vault.as_ref(), &access_url_key, &http).await?;
-        if replacing_existing.is_some() {
-            let probe_http = AuditedHttpClient::new(
-                format!("simplefin-validate-{conn_id}"),
-                state.local_only_mode(),
-                Some(Arc::clone(&state.db)),
-            )?;
-            let probe = SimpleFinConnector::new(
-                SimpleFinConfig {
-                    access_url_secret_key: access_url_key.clone(),
-                    default_lookback_days: 90,
-                },
-                Arc::clone(&temp_vault),
-                probe_http,
-            );
-            probe.health_check().await?;
-        }
+        let probe_http = AuditedHttpClient::new(
+            format!("simplefin-validate-{conn_id}"),
+            state.local_only_mode(),
+            Some(Arc::clone(&state.db)),
+        )?;
+        let probe = SimpleFinConnector::new(
+            SimpleFinConfig {
+                access_url_secret_key: access_url_key.clone(),
+                default_lookback_days: 90,
+            },
+            Arc::clone(&temp_vault),
+            probe_http,
+        );
+        let verified_msg = match probe.health_check().await {
+            Ok(health) => health
+                .message
+                .or_else(|| Some("Verified SimpleFIN Bridge connectivity".to_string())),
+            Err(err) => {
+                // When replacing an existing connection or when credentials are rejected,
+                // fail immediately so we never save broken credentials. For brand-new single-use
+                // setup tokens that hit a transient upstream/network hiccup after claim succeeded,
+                // keep the claimed access URL so the single-use token isn't lost.
+                if replacing_existing.is_some()
+                    || matches!(err, hearth_connectors::ConnectorError::NeedsReauth(_))
+                {
+                    return Err(ApiError::from(err));
+                }
+                tracing::warn!(
+                    connection_id = %conn_id,
+                    error = %err,
+                    "SimpleFIN health check after setup token claim hit transient error; persisting claimed access URL"
+                );
+                Some("Setup token claimed — background sync will retry connectivity".to_string())
+            }
+        };
         let claimed = temp_vault
             .get(&access_url_key)?
             .ok_or_else(|| ApiError::internal("claimed SimpleFIN access URL missing from staging store"))?;
-        (host, claimed)
+        (host, claimed, verified_msg)
     };
 
     let config_json = serde_json::json!({
@@ -4416,31 +4827,69 @@ async fn claim_simplefin(
     };
 
     // SimpleFIN setup tokens are single-use: keep the persisted connection even if the
-    // initial sync hits a transient error.
-    let (sync, sync_error) = if req.sync_now.unwrap_or(false) {
+    // initial sync hits a transient error. When `sync_in_background` is requested (and
+    // `sync_now` is not explicitly true), return immediately after connectivity verification
+    // and run the full initial sync + AI categorization pipeline asynchronously.
+    let (sync, sync_error, sync_queued) = if req.sync_now.unwrap_or(false) {
         match run_connection_sync(&state, &record, Some(&user.id)).await {
             Ok(res) => {
                 if let Ok(reloaded) = load_connection_by_id(&state, &record.id) {
                     record = reloaded;
                 }
-                (Some(res), None)
+                (Some(res), None, false)
             }
             Err(err) => {
                 let msg = err.message().to_string();
                 if let Ok(reloaded) = load_connection_by_id(&state, &record.id) {
                     record = reloaded;
                 }
-                (None, Some(msg))
+                (None, Some(msg), false)
             }
         }
+    } else if req.sync_in_background {
+        let bg_state = state.clone();
+        let bg_record = record.clone();
+        let bg_user_id = user.id.clone();
+        let bg_gen = start_gen;
+        let mut gen_rx = state.subscribe_vault_generation();
+        tokio::spawn(async move {
+            if bg_state.vault_generation() != bg_gen {
+                return;
+            }
+            let sync_fut = run_connection_sync(&bg_state, &bg_record, Some(&bg_user_id));
+            tokio::pin!(sync_fut);
+            let outcome = loop {
+                tokio::select! {
+                    res = &mut sync_fut => break Some(res),
+                    changed = gen_rx.changed() => {
+                        if changed.is_err() || *gen_rx.borrow() != bg_gen {
+                            break None;
+                        }
+                    }
+                }
+            };
+            if bg_state.vault_generation() != bg_gen {
+                return;
+            }
+            if let Some(Err(err)) = outcome {
+                tracing::warn!(
+                    connection_id = %bg_record.id,
+                    error = %err.message(),
+                    "Background SimpleFIN initial sync failed"
+                );
+            }
+        });
+        (None, None, true)
     } else {
-        (None, None)
+        (None, None, false)
     };
 
     Ok(Json(ConnectionWithSyncResponse {
         connection: record,
         sync,
         sync_error,
+        sync_queued,
+        verified_message,
         item_id: None,
     }))
 }
@@ -4797,6 +5246,8 @@ async fn exchange_plaid_token(
         connection: record,
         sync,
         sync_error,
+        sync_queued: false,
+        verified_message: None,
         item_id: Some(item_id),
     }))
 }

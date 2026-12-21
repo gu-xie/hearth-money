@@ -13604,3 +13604,205 @@ VERSION:102
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn simplefin_same_connection_in_batch_and_incremental_dedup_and_swap_merge() {
+    let state = AppState::new_in_memory_fresh().unwrap();
+    let app = build_router(state.clone());
+    let (st, headers, admin_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({
+            "email": "admin@hearthmoney.app",
+            "display_name": "Admin",
+            "password": "password123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{admin_body}");
+    let admin_id = admin_body["id"].as_str().unwrap().to_string();
+    let cookie_admin = extract_cookie(&headers);
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/privacy/local-only",
+        Some(&cookie_admin),
+        Some(json!({ "local_only_mode": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let feeds: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_fake_simplefin(Arc::clone(&feeds)).await;
+
+    // 1. Initial sync on ONE SimpleFIN Bridge with two partners' Betterment logins exposing the
+    //    same joint accounts in the same batch ("Betterment (Login with App Password) - Alex" vs "- Sam").
+    feeds.lock().unwrap().insert(
+        "bridge_joint".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [
+                {
+                    "id": "ACT-alex-5436",
+                    "name": "Joint Automated Investing (5436)",
+                    "currency": "USD",
+                    "balance": "0.00",
+                    "balance-date": 1765929600,
+                    "org": { "name": "Betterment (Login with App Password) - Alex", "domain": "betterment.com" },
+                    "transactions": []
+                },
+                {
+                    "id": "ACT-sam-5436",
+                    "name": "Joint Automated Investing (5436)",
+                    "currency": "USD",
+                    "balance": "0.00",
+                    "balance-date": 1765929600,
+                    "org": { "name": "Betterment (Login with App Password) - Sam", "domain": "betterment.com" },
+                    "transactions": []
+                },
+                {
+                    "id": "ACT-alex-6890",
+                    "name": "Education - Joint Automated Investing (6890)",
+                    "currency": "USD",
+                    "balance": "20326.65",
+                    "balance-date": 1765929600,
+                    "org": { "name": "Betterment (Login with App Password) - Alex", "domain": "betterment.com" },
+                    "transactions": [{
+                        "id": "tx-6890-1",
+                        "posted": 1765843200,
+                        "amount": "500.00",
+                        "description": "MONTHLY CONTRIBUTION"
+                    }]
+                },
+                {
+                    "id": "ACT-sam-6890",
+                    "name": "Education - Joint Automated Investing (6890)",
+                    "currency": "USD",
+                    "balance": "20326.65",
+                    "balance-date": 1765929600,
+                    "org": { "name": "Betterment (Login with App Password) - Sam", "domain": "betterment.com" },
+                    "transactions": []
+                },
+                {
+                    "id": "ACT-alex-4493",
+                    "name": "Chase Checking (4493)",
+                    "currency": "USD",
+                    "balance": "1200.00",
+                    "balance-date": 1765929600,
+                    "org": { "name": "Chase Bank - Alex", "domain": "chase.com" },
+                    "transactions": []
+                }
+            ]
+        }),
+    );
+
+    let (st, _, conn_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Household SimpleFIN Bridge",
+            "credentials": { "access_url": format!("{base_url}/feed/bridge_joint") }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{conn_res}");
+    let conn_id = conn_res["id"].as_str().unwrap().to_string();
+
+    let (st, _, sync1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{conn_id}/sync"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sync1}");
+    assert_eq!(sync1["updated_accounts"], 3, "5 incoming -> 3 unique accounts: {sync1}");
+    assert_eq!(sync1["deduplicated_accounts"], 2, "2 joint Betterment copies auto-deduped: {sync1}");
+
+    let (_, _, accts) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie_admin), None).await;
+    let acct_arr = accts.as_array().unwrap();
+    assert_eq!(acct_arr.len(), 3, "must create only 3 deduplicated accounts: {accts}");
+    // Verify Betterment "Automated Investing" is classified as investment, NOT loan!
+    for a in acct_arr {
+        if a["name"].as_str().unwrap().contains("Investing") {
+            assert_eq!(a["account_type"], "investment", "Automated Investing must be investment: {a}");
+        }
+    }
+
+    // 2. Later, partner adds their Chase login to the SAME SimpleFIN Bridge exposing Chase Checking (4493).
+    //    Re-syncing MUST deduplicate the newly added account against the existing account!
+    {
+        let mut guard = feeds.lock().unwrap();
+        let entry = guard.get_mut("bridge_joint").unwrap();
+        entry["accounts"].as_array_mut().unwrap().push(json!({
+            "id": "ACT-sam-4493",
+            "name": "Chase Checking (4493)",
+            "currency": "USD",
+            "balance": "1200.00",
+            "balance-date": 1765929600,
+            "org": { "name": "Chase Bank - Sam", "domain": "chase.com" },
+            "transactions": []
+        }));
+    }
+    let (st, _, sync2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{conn_id}/sync"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sync2}");
+    assert_eq!(sync2["updated_accounts"], 3, "re-sync must keep 3 active accounts: {sync2}");
+    assert_eq!(sync2["deduplicated_accounts"], 3, "all 3 secondary copies must stay deduplicated: {sync2}");
+
+    // 3. Existing same-connection duplicates already in DB (e.g. from prior syncs before this fix)
+    //    are detected by GET /api/v1/accounts/duplicates with swap_merge_revision and merge cleanly!
+    {
+        let db = state.lock_db().unwrap();
+        let now = "2026-12-20T00:00:00Z";
+        db.conn()
+            .execute(
+                "INSERT INTO accounts (id, connection_id, external_id, owner_user_id, visibility, name, provider_name, is_name_custom, institution_name, account_type, currency, mask, current_balance_cents, is_manual, is_hidden, created_at, updated_at)
+                 VALUES
+                 ('dup-old-1', ?1, 'ACT-alex-9999', ?3, 'shared', 'Joint Savings (9999)', 'Joint Savings (9999)', 0, 'Ally Bank - Alex', 'savings', 'USD', '9999', 500000, 0, 0, ?2, ?2),
+                 ('dup-old-2', ?1, 'ACT-sam-9999',  ?3, 'shared', 'Joint Savings (9999)', 'Joint Savings (9999)', 0, 'Ally Bank - Sam',  'savings', 'USD', '9999', 500000, 0, 0, ?2, ?2)",
+                rusqlite::params![&conn_id, now, &admin_id],
+            )
+            .unwrap();
+    }
+    let (st, _, dups) = send_json(&app, Method::GET, "/api/v1/accounts/duplicates", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK, "{dups}");
+    let dup_arr = dups.as_array().unwrap();
+    assert_eq!(dup_arr.len(), 1, "must detect existing same-connection duplicate pair: {dups}");
+    let sug = &dup_arr[0];
+    assert_eq!(sug["primary_institution_name"], "Ally Bank - Alex");
+    assert_eq!(sug["duplicate_institution_name"], "Ally Bank - Sam");
+    assert!(sug["swap_merge_revision"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // Merge with swapped direction (keeping Sam as winner!)
+    let (st, _, merged) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts/merge-duplicate",
+        Some(&cookie_admin),
+        Some(json!({
+            "primary_account_id": sug["duplicate_account_id"],
+            "duplicate_account_id": sug["primary_account_id"],
+            "merge_revision": sug["swap_merge_revision"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{merged}");
+    assert_eq!(merged["merged"], true);
+    assert_eq!(merged["primary_account_id"], "dup-old-2");
+    assert_eq!(merged["removed_account_id"], "dup-old-1");
+
+    server_handle.abort();
+}

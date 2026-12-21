@@ -30,9 +30,12 @@ export function BulkAccounts({
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const rowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const [filter, setFilter] = useState<FilterMode>("all");
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(0);
+  const [focusedRow, setFocusedRow] = useState(0);
 
   useEffect(() => {
     const el = dialog.current!;
@@ -79,6 +82,16 @@ export function BulkAccounts({
   const currentPage = Math.min(page, maxPage);
   const start = currentPage * PAGE_SIZE;
   const pageItems = filtered.slice(start, start + PAGE_SIZE);
+  const clampedFocusedRow = pageItems.length > 0 ? Math.min(focusedRow, pageItems.length - 1) : 0;
+
+  useEffect(() => {
+    setFocusedRow(0);
+  }, [filter, search, currentPage]);
+
+  useEffect(() => {
+    const rowEl = rowRefs.current.get(clampedFocusedRow);
+    rowEl?.scrollIntoView?.({ block: "nearest" });
+  }, [clampedFocusedRow]);
   const resolvedAutosaveMode: "saved" | "unsaved" | "preview" = autosaveMode ?? (
     w.previewOnly
       ? "preview"
@@ -107,7 +120,69 @@ export function BulkAccounts({
       aria-labelledby="bulk-accounts-heading"
       onCancel={(e) => { e.preventDefault(); close(); }}
       onKeyDown={(e) => {
-        if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); }
+        const target = e.target as HTMLElement | null;
+        const tag = target?.tagName ?? "";
+        const inTextInput =
+          Boolean(target) &&
+          (tag === "TEXTAREA" ||
+            target!.isContentEditable ||
+            (tag === "INPUT" &&
+              !["checkbox", "radio", "button", "submit"].includes(
+                (target as HTMLInputElement).type,
+              )));
+        const inSelect = tag === "SELECT";
+
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          if (inTextInput) {
+            target?.blur();
+            return;
+          }
+          close();
+          return;
+        }
+
+        if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.altKey) {
+          if (visibleReadyUnreviewed.length > 0 && !w.checking && !w.stale) {
+            e.preventDefault();
+            e.stopPropagation();
+            onConfirmReady(visibleReadyUnreviewed);
+          }
+          return;
+        }
+
+        if (e.metaKey || e.ctrlKey || e.altKey || inTextInput || inSelect) return;
+
+        const lower = e.key.toLowerCase();
+        if (e.key === "/" && !e.shiftKey) {
+          e.preventDefault();
+          searchRef.current?.focus();
+        } else if ((lower === "j" || e.key === "ArrowDown") && !e.shiftKey) {
+          if (pageItems.length > 0) {
+            e.preventDefault();
+            setFocusedRow((cur) => Math.min(pageItems.length - 1, cur + 1));
+          }
+        } else if ((lower === "k" || e.key === "ArrowUp") && !e.shiftKey) {
+          if (pageItems.length > 0) {
+            e.preventDefault();
+            setFocusedRow((cur) => Math.max(0, cur - 1));
+          }
+        } else if ((e.key === "]" || e.key === "PageDown") && currentPage < maxPage) {
+          e.preventDefault();
+          setPage(currentPage + 1);
+        } else if ((e.key === "[" || e.key === "PageUp") && currentPage > 0) {
+          e.preventDefault();
+          setPage(currentPage - 1);
+        } else if ((lower === "d" || lower === "t" || lower === "v") && !e.shiftKey) {
+          const rowEl = rowRefs.current.get(clampedFocusedRow);
+          const prefix = lower === "d" ? "Destination for " : lower === "t" ? "Type for " : "Sharing for ";
+          const field = rowEl?.querySelector<HTMLElement>(`select[aria-label^="${prefix}"]`);
+          if (field) {
+            e.preventDefault();
+            field.focus();
+          }
+        }
       }}
     >
       <header>
@@ -126,17 +201,18 @@ export function BulkAccounts({
             </button>
           </div>
           <input
+            ref={searchRef}
             type="search"
             className="input"
             aria-label="Search bulk accounts"
-            placeholder="Search accounts"
+            placeholder="Search accounts (/)"
             value={search}
             onChange={(e) => { setSearch(e.target.value); setPage(0); }}
           />
         </div>
       </header>
       <div className="bulk-scroll" key={filter + ":" + currentPage}>
-        {pageItems.map(({ a, status, reviewed }) => {
+        {pageItems.map(({ a, status, reviewed }, rowIdx) => {
           const local = Object.hasOwn(w.input.mappings, a.name) ? w.input.mappings[a.name] : undefined;
           const target = (!w.stale && !w.checking ? a.target : local?.target ?? a.target) ?? "";
           const selected = w.options.accounts.find((item) => item.id === target);
@@ -148,8 +224,20 @@ export function BulkAccounts({
           const effectiveVisibility: AccountVisibility = selected
             ? (a.target === selected.id ? a.visibility : selected.visibility)
             : (local?.visibility ?? a.visibility);
+          const isRowFocused = rowIdx === clampedFocusedRow;
           return (
-            <div className="bulk-account-row" key={a.name} data-attention={!status.ready || undefined}>
+            <div
+              ref={(el) => {
+                if (el) rowRefs.current.set(rowIdx, el);
+                else rowRefs.current.delete(rowIdx);
+              }}
+              className="bulk-account-row"
+              key={a.name}
+              data-attention={!status.ready || undefined}
+              data-focused={isRowFocused ? "true" : undefined}
+              onClick={() => setFocusedRow(rowIdx)}
+              style={isRowFocused ? { outline: "2px solid var(--accent)", outlineOffset: -2 } : undefined}
+            >
               <div>
                 <div className="bulk-account-name">
                   <strong>{a.name}{a.source_mask && !a.name.includes(a.source_mask) && " · ••" + a.source_mask}</strong>
@@ -319,6 +407,10 @@ export function BulkAccounts({
               readyScopeLabel,
               attentionCount > 0 && attentionCount + " need" + (attentionCount === 1 ? "s" : "") + " individual review",
             ].filter(Boolean).join(" · ")}
+          {" · "}
+          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+            ↑↓/J K row · [ ] page · / search · ⌘↵ confirm
+          </span>
         </span>
         <button
           type="button"

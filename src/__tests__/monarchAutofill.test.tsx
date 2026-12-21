@@ -271,8 +271,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     };
 
     render(<Wrapper />);
-    fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Classify & prefill 10 questions/i }));
 
     await waitFor(() => expect(reviewSpy).toHaveBeenCalledTimes(2));
     expect(reviewSpy.mock.calls[0][1]).toHaveLength(8);
@@ -510,8 +508,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
         }}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
 
     await waitFor(() => expect(reviewSpy).toHaveBeenCalled());
     await waitFor(() => expect(live.appliedPatches).toHaveLength(1));
@@ -887,8 +883,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
         }}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
 
     // While classification is in flight, manually change type to Savings and visibility to Only me.
     fireEvent.change(screen.getByLabelText("Type for Mystery Account"), { target: { value: "savings" } });
@@ -948,8 +942,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
       const live = makeLiveEdit(baseInput(), plan);
       const w = makeWizard({ preview: plan, edit: live.edit, getLatestState: live.getLatestState, options: makeOpts("rev-stop") });
       const { unmount } = render(<AppProvider><AccountStep w={w} plan={plan} connect={vi.fn()} /></AppProvider>);
-      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill 10 questions/i }));
       await waitFor(() => expect(reviewSpy).toHaveBeenCalledTimes(2));
       fireEvent.click(screen.getByRole("button", { name: "Stop" }));
       await act(async () => { batch2.resolve([{ label: "savings", confidence: 0.95 }, { label: "loan", confidence: 0.95 }]); });
@@ -967,8 +959,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
       const live = makeLiveEdit(baseInput(), plan);
       const w = makeWizard({ preview: plan, edit: live.edit, getLatestState: live.getLatestState, options: makeOpts("rev-unmount") });
       const { unmount } = render(<AppProvider><AccountStep w={w} plan={plan} connect={vi.fn()} /></AppProvider>);
-      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill 10 questions/i }));
       await waitFor(() => expect(reviewSpy).toHaveBeenCalledTimes(2));
       unmount();
       await act(async () => { batch2.resolve([{ label: "savings", confidence: 0.95 }, { label: "loan", confidence: 0.95 }]); });
@@ -985,8 +975,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
       const live = makeLiveEdit(baseInput(), plan);
       const w = makeWizard({ preview: plan, edit: live.edit, getLatestState: live.getLatestState, options: makeOpts("rev-409") });
       const { unmount } = render(<AppProvider><AccountStep w={w} plan={plan} connect={vi.fn()} /></AppProvider>);
-      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill 10 questions/i }));
       await waitFor(() => expect(reviewSpy).toHaveBeenCalledTimes(2));
       await act(async () => { batch2.reject(new ApiError(409, "Provider config changed")); });
       expect(await screen.findByText("Provider config changed")).toBeVisible();
@@ -1003,12 +991,11 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
       const batch2 = deferred<(ReviewAnswer | null)[]>();
       const reviewSpy = vi.spyOn(api, "reviewMonarch")
         .mockResolvedValueOnce(batch1Answers)
-        .mockReturnValueOnce(batch2.promise);
+        .mockReturnValueOnce(batch2.promise)
+        .mockReturnValue(new Promise(() => {}));
       const live = makeLiveEdit(baseInput(), plan);
       const w1 = makeWizard({ preview: plan, edit: live.edit, getLatestState: live.getLatestState, options: makeOpts("rev-old") });
       const { rerender, unmount } = render(<AppProvider><AccountStep w={w1} plan={plan} connect={vi.fn()} /></AppProvider>);
-      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill 10 questions/i }));
       await waitFor(() => expect(reviewSpy).toHaveBeenCalledTimes(2));
       const w2 = makeWizard({ preview: plan, edit: live.edit, getLatestState: live.getLatestState, options: makeOpts("rev-new") });
       rerender(<AppProvider><AccountStep w={w2} plan={plan} connect={vi.fn()} /></AppProvider>);
@@ -1171,8 +1158,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
       const live = makeLiveEdit(baseInput({ mappings: {} }), plan);
       vi.spyOn(api, "reviewMonarch").mockResolvedValueOnce([{ label: "loan", confidence: 0.96 }]);
       const { unmount } = render(<LiveAccountStep live={live} plan={plan} wizardOverrides={{ options: makeOpts() }} />);
-      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
       await waitFor(() => expect(live.getInput().mappings["Auto Loan"]?.invert_balances).toBe(true));
 
       fireEvent.change(screen.getByLabelText("Sharing for Auto Loan"), { target: { value: "private" } });
@@ -1187,8 +1172,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
       const live = makeLiveEdit(baseInput({ mappings: {} }), plan);
       vi.spyOn(api, "reviewMonarch").mockResolvedValueOnce([{ label: "loan", confidence: 0.96 }]);
       const { unmount } = render(<LiveAccountStep live={live} plan={plan} wizardOverrides={{ options: makeOpts() }} />);
-      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
       await waitFor(() => expect(live.getInput().mappings["Auto Loan"]?.invert_balances).toBe(true));
 
       fireEvent.change(screen.getByLabelText("Type for Auto Loan"), { target: { value: "savings" } });
@@ -1207,8 +1190,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
         { label: "loan", confidence: 0.94 },
       ]);
       render(<LiveAccountStep live={live} plan={bulkPlan} wizardOverrides={{ options: makeOpts() }} />);
-      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
       await waitFor(() => expect(live.getInput().mappings["Auto Loan"]?.invert_balances).toBe(true));
 
       fireEvent.click(screen.getByRole("button", { name: /Review in bulk/i }));
@@ -1280,8 +1261,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
         }}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
     await waitFor(() => expect(live.appliedPatches).toHaveLength(1));
     expect(live.getInput().mappings["Old Loan No Suggestion"]?.closed_on).toBeUndefined();
   });
@@ -1431,8 +1410,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     };
 
     render(<Wrapper />);
-    fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Classify & prefill 20 questions/i }));
 
     await waitFor(() => expect(screen.getByText(/The Decision provider isn't responding/)).toBeVisible());
     expect(reviewSpy).toHaveBeenCalledTimes(2);
@@ -1564,8 +1541,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     // (a) Navigate Accounts -> Files -> Accounts, then change Loan -> Savings (individual & bulk)
     const { unmount } = render(<AppProvider><NavHarness initialFiles={[file(csv)]} /></AppProvider>);
     await waitFor(() => expect(screen.getByTestId("step")).toHaveTextContent("accounts"));
-    fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
     await waitFor(() => expect(screen.getByTestId("loan-invert")).toHaveTextContent("true"));
     await waitFor(() => expect(screen.getByTestId("loan-balance")).toHaveTextContent("-50000"));
 
@@ -1697,8 +1672,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
       const live = makeLiveEdit(baseInput({ mappings: {} }), plan);
       const { unmount } = render(<LiveAccountStep live={live} plan={plan} wizardOverrides={{ options: makeOpts("rev-stop-retry") }} />);
 
-      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill 10 questions/i }));
       await waitFor(() => expect(callSizes).toEqual([8, 2]));
       fireEvent.click(screen.getByRole("button", { name: "Stop" }));
       await act(async () => {
@@ -1707,8 +1680,7 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
       expect(live.getInput().mappings).toEqual({});
 
       // Retry: server now returns only nulls -> must re-ask all 10 (8, 2) and apply 0 mappings!
-      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill 10 questions/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Run Decision API/i }));
       await waitFor(() => expect(callSizes).toEqual([8, 2, 8, 2]));
       await waitFor(() => expect(screen.getByText(/Suggestions were unavailable/)).toBeVisible());
       expect(live.getInput().mappings).toEqual({});
@@ -1731,14 +1703,11 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
       const live = makeLiveEdit(baseInput({ mappings: {} }), cbPlan);
       render(<LiveAccountStep live={live} plan={cbPlan} wizardOverrides={{ options: makeOpts("rev-cb-retry") }} />);
 
-      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill 20 questions/i }));
       await waitFor(() => expect(screen.getByText(/The Decision provider isn't responding/)).toBeVisible());
       expect(callSizes).toEqual([8, 8, 4]);
       expect(live.getInput().mappings).toEqual({});
 
-      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill 20 questions/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Retry Decision API/i }));
       await waitFor(() => expect(callSizes).toEqual([8, 8, 4, 8, 8, 4]));
       await waitFor(() => expect(screen.getByText(/Suggestions were unavailable/)).toBeVisible());
       expect(live.getInput().mappings).toEqual({});
@@ -1795,8 +1764,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
         }}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
     await waitFor(() => expect(live.getInput().mappings["Ambiguous Loan"]?.account_type).toBe("loan"));
     expect(live.getAutoFilled()["Ambiguous Loan"]?.created_mapping).toBe(false);
 
@@ -1869,8 +1836,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
       );
       vi.spyOn(api, "reviewMonarch").mockResolvedValueOnce([{ label: "loan", confidence: 0.94 }]);
       const { unmount } = render(<LiveAccountStep live={live} plan={plan} wizardOverrides={{ options: makeOpts() }} />);
-      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
       await waitFor(() => expect(live.getInput().mappings["Closed Loan"]).toMatchObject({
         target: "new",
         visibility: "private",
@@ -1900,8 +1865,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
       );
       vi.spyOn(api, "reviewMonarch").mockResolvedValueOnce([{ label: "loan", confidence: 0.94 }]);
       render(<LiveAccountStep live={live} plan={plan} wizardOverrides={{ options: makeOpts() }} />);
-      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
       await waitFor(() => expect(live.getInput().mappings["Closed Loan"]?.account_type).toBe("loan"));
       expect(live.getInput().mappings["Closed Loan"]?.invert_balances).toBe(false);
       expect(live.getInput().mappings["Closed Loan"]?.closed_on).toBeNull();
@@ -2274,8 +2237,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     expect(Object.hasOwn(live.getInput().mappings, "Restored Auto")).toBe(false);
 
     // Account named "constructor" must classify without throwing TypeError on clearedFields lookup.
-    fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
     await waitFor(() => expect(reviewSpy).toHaveBeenCalled());
     await waitFor(() => expect(live.getInput().mappings["constructor"]?.closed_on).toBe("2024-06-01"));
   });
@@ -2352,8 +2313,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
 
     // Account literally named "__proto__" retains own-property mapping & auto-fill ownership in JSON serialization.
-    fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
     await waitFor(() => expect(reviewSpy).toHaveBeenCalled());
     await waitFor(() => expect(Object.hasOwn(live.getInput().mappings, protoName)).toBe(true));
     expect(JSON.stringify(live.getInput().mappings)).toContain('"__proto__":');
@@ -2570,8 +2529,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     );
 
     // Start classification while Closed Alias is combined into Primary Checking.
-    fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
     await waitFor(() => expect(reviewSpy).toHaveBeenCalledTimes(1));
 
     // Before refreshed preview returns, uncombine Closed Alias by changing it to Skip via BulkAccounts.
@@ -2697,8 +2654,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
         </AppProvider>,
       );
 
-      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
       await waitFor(() => expect(reviewSpy).toHaveBeenCalledTimes(1));
 
       // Skip Leaf Alias (chained C -> B -> A) while classification is pending.
@@ -2789,8 +2744,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
         </AppProvider>,
       );
 
-      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
       await waitFor(() => expect(screen.getByRole("button", { name: "Stop" })).toBeVisible());
 
       // Toggle "Include balance history for Middle Alias" on (re-enabling nonzero balances) while pending.
@@ -2920,8 +2873,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
         </AppProvider>,
       );
 
-      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
       await waitFor(() => expect(screen.getByRole("button", { name: "Stop" })).toBeVisible());
 
       fireEvent.click(screen.getByRole("button", { name: /Review in bulk/i }));
@@ -3108,8 +3059,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
 
     // Auto-fill applies alias-supplied explicit closing date ("2024-03-01") onto Ordinary Checking.
-    fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
     await waitFor(() => expect(reviewSpy).toHaveBeenCalled());
     await waitFor(() => expect(live.getInput().mappings["Ordinary Checking"]?.closed_on).toBe("2024-03-01"));
     unmount();
@@ -3287,8 +3236,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
           />
         </AppProvider>,
       );
-      fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-      fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
       await waitFor(() => expect(reviewSpy).toHaveBeenCalled());
       await waitFor(() => expect(live.getInput().mappings["Overpaid Card"]?.account_type).toBe("credit"));
       expect(live.getInput().mappings["Overpaid Card"]?.invert_balances).toBeUndefined();
@@ -3599,8 +3546,6 @@ describe("Monarch account autofill, bulk review, auto-drafts & session tags", ()
       );
     };
     const { unmount } = render(<StatefulLegacyStep />);
-    fireEvent.click(screen.getByRole("button", { name: /Ask Decision API/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Classify & prefill/i }));
     await waitFor(() => expect(reviewSpy).toHaveBeenCalled());
     await waitFor(() => expect(live.getInput().mappings["Legacy Overpaid Card"]?.account_type).toBe("credit"));
     expect(live.getInput().mappings["Legacy Overpaid Card"]?.invert_balances).toBeUndefined();

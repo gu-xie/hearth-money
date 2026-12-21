@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { api, ApiError } from "../../contracts/api";
 import type {
   Account,
+  AiStatus,
   CashFlowReport,
   Connection,
   NetWorthPoint,
@@ -19,6 +20,12 @@ import { MoneyCell } from "../shared/MoneyCell";
 import { NetWorthChart, type NetWorthTimeframe } from "../shared/NetWorthChart";
 import { OTHER_NODE_ID, SankeyChart } from "../shared/SankeyChart";
 import { VariancePill } from "../shared/VariancePill";
+import {
+  AiInferenceConfigSection,
+  hasValidAiStatus,
+  isAiInferenceConfigured,
+  summarizeAiInference,
+} from "../settings/AiInferenceConfigSection";
 
 type VaultConnectionState = "ready" | "not_paired" | "offline";
 type DashboardTab = "overview" | "board";
@@ -96,6 +103,15 @@ export const DashboardPage: React.FC = () => {
   });
   const [showAllSankeyGroups, setShowAllSankeyGroups] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
+  const [aiStepSkipped, setAiStepSkipped] = useState<boolean>(() => {
+    try {
+      return window.sessionStorage.getItem("hearth_onboarding_ai_skipped") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [editingAiInOnboarding, setEditingAiInOnboarding] = useState(false);
 
   useEffect(() => {
     try {
@@ -145,6 +161,16 @@ export const DashboardPage: React.FC = () => {
         setVaultState("ready");
         setVaultMessage(null);
         setLoaded(true);
+
+        // Non-blocking AI status fetch for onboarding workflow guidance.
+        api
+          .getAiStatus()
+          .then((status) => {
+            if (!cancelled) setAiStatus(hasValidAiStatus(status) ? status : null);
+          })
+          .catch(() => {
+            if (!cancelled) setAiStatus(null);
+          });
 
         // Non-blocking enrichment for 6-month income sparkline & Household Board columns.
         if (accts.length > 0) {
@@ -276,8 +302,26 @@ export const DashboardPage: React.FC = () => {
   const isVaultConnecting = !demoMode && vaultConnectionPhase === "connecting" && vaultState !== "ready";
   const isVaultUnavailable = loaded && !demoMode && vaultState !== "ready";
   const isEmptyVault = loaded && vaultState === "ready" && accounts.length === 0;
-  const canSeedSample = demoMode || currentUser?.role === "admin";
+  const isAdmin = currentUser?.role === "admin";
+  const aiConfigured = isAiInferenceConfigured(aiStatus);
+  const showOnboardingAiForm =
+    isEmptyVault &&
+    isAdmin &&
+    !demoMode &&
+    aiStatus !== null &&
+    ((!aiConfigured && !aiStepSkipped) || editingAiInOnboarding);
+  const canSeedSample = demoMode || isAdmin;
   const needsAttention = connections.some((connection) => connection.status !== "healthy");
+
+  const handleSkipOnboardingAi = () => {
+    setAiStepSkipped(true);
+    setEditingAiInOnboarding(false);
+    try {
+      window.sessionStorage.setItem("hearth_onboarding_ai_skipped", "1");
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   const connectionHealth = (
     <div className="card">
@@ -959,7 +1003,7 @@ export const DashboardPage: React.FC = () => {
                 {isVaultConnecting
                   ? "Connecting to your computer…"
                   : vaultState === "not_paired"
-                    ? "Step 1 of 2 · Link your computer"
+                    ? "Step 1 of 3 · Link your computer"
                     : "Hearth Vault offline"}
               </span>
               <h2 className="card-title" style={{ fontSize: 18, marginTop: 4 }}>
@@ -1040,20 +1084,20 @@ export const DashboardPage: React.FC = () => {
             <li className="setup-checklist-item">
               <div className="setup-checklist-head">
                 <span className="vault-step-badge">3</span>
-                <span>Add accounts</span>
+                <span>Set up AI inference</span>
               </div>
               <p className="setup-checklist-desc">
-                Connect your banks automatically, drop in a Monarch/CSV export, or track manually.
+                Choose a local model or provider for automatic categorization and Ask Hearth Q&amp;A.
               </p>
             </li>
 
             <li className="setup-checklist-item">
               <div className="setup-checklist-head">
                 <span className="vault-step-badge">4</span>
-                <span>Review overview</span>
+                <span>Add accounts &amp; import</span>
               </div>
               <p className="setup-checklist-desc">
-                Track net worth, cash flow, upcoming bills, and shared household spending.
+                Connect your banks automatically, drop in a Monarch/CSV export, or track manually.
               </p>
             </li>
           </ol>
@@ -1067,15 +1111,19 @@ export const DashboardPage: React.FC = () => {
             <div>
               <span className="badge badge-local" style={{ marginBottom: 8 }}>
                 <Icon name="shield" size={11} />{" "}
-                {edition === "saas" && !demoMode
-                  ? "Computer linked · Ready for accounts"
-                  : "Encrypted vault ready"}
+                {showOnboardingAiForm
+                  ? "Step 2 of 3 · Set up AI inference"
+                  : edition === "saas" && !demoMode
+                    ? "Computer linked · Ready for accounts"
+                    : "Encrypted vault ready"}
               </span>
               <h2 className="card-title" style={{ fontSize: 19, marginTop: 4 }}>
                 Welcome to Hearth Money — Get Started
               </h2>
               <p style={{ margin: "6px 0 0", fontSize: 13, color: "var(--text-secondary)", maxWidth: 620, lineHeight: 1.5 }}>
-                Bring in your accounts to see net worth, cash flow, and upcoming bills. Everything stays encrypted on your own device.
+                {showOnboardingAiForm
+                  ? "Your Privacy Vault is connected. Set up AI inference first so accounts and transactions are categorized automatically as soon as you import or connect your banks."
+                  : "Bring in your accounts to see net worth, cash flow, and upcoming bills. Everything stays encrypted on your own device."}
               </p>
             </div>
             {canSeedSample && (
@@ -1091,10 +1139,118 @@ export const DashboardPage: React.FC = () => {
             )}
           </div>
 
+          {!demoMode && (
+            <ol className="setup-checklist" data-testid="onboarding-checklist">
+              <li className="setup-checklist-item done">
+                <div className="setup-checklist-head">
+                  <span className="vault-step-badge"><Icon name="check" size={11} /></span>
+                  <span>Sign in</span>
+                </div>
+                <p className="setup-checklist-desc">
+                  Signed in as {currentUser?.display_name ?? "household member"}.
+                </p>
+              </li>
+
+              <li className="setup-checklist-item done">
+                <div className="setup-checklist-head">
+                  <span className="vault-step-badge"><Icon name="check" size={11} /></span>
+                  <span>Privacy Vault ready</span>
+                </div>
+                <p className="setup-checklist-desc">
+                  Your encrypted ledger is online and ready on your device.
+                </p>
+              </li>
+
+              <li className={`setup-checklist-item ${aiConfigured ? "done" : showOnboardingAiForm ? "active" : ""}`}>
+                <div className="setup-checklist-head">
+                  <span className="vault-step-badge">
+                    {aiConfigured ? <Icon name="check" size={11} /> : "3"}
+                  </span>
+                  <span>Set up AI inference</span>
+                </div>
+                <p className="setup-checklist-desc">
+                  {aiConfigured
+                    ? summarizeAiInference(aiStatus)
+                    : aiStepSkipped
+                      ? "Skipped for now — you can enable AI anytime."
+                      : "Configure Auto-Categorization & Ask Hearth before importing."}
+                </p>
+              </li>
+
+              <li className={`setup-checklist-item ${!showOnboardingAiForm ? "active" : ""}`}>
+                <div className="setup-checklist-head">
+                  <span className="vault-step-badge">4</span>
+                  <span>Add accounts &amp; import</span>
+                </div>
+                <p className="setup-checklist-desc">
+                  Connect banks, import Monarch/CSV history, or add manual accounts.
+                </p>
+              </li>
+            </ol>
+          )}
+
+          {showOnboardingAiForm && (
+            <div style={{ marginTop: 14 }} data-testid="onboarding-ai-step">
+              <AiInferenceConfigSection
+                variant="onboarding"
+                aiStatus={aiStatus}
+                onAiStatusChange={setAiStatus}
+                saveLabel="Save AI & Continue →"
+                onSaved={(updated) => {
+                  setAiStatus(updated);
+                  setAiStepSkipped(false);
+                  setEditingAiInOnboarding(false);
+                }}
+                onSkip={handleSkipOnboardingAi}
+              />
+            </div>
+          )}
+
+          {isEmptyVault && isAdmin && !demoMode && aiStatus !== null && !showOnboardingAiForm && (
+            <div
+              style={{
+                marginTop: 12,
+                padding: "10px 14px",
+                borderRadius: "var(--radius-md)",
+                border: "1px solid var(--border)",
+                background: "var(--surface-2)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                flexWrap: "wrap",
+              }}
+              data-testid="onboarding-ai-summary"
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
+                <Icon name="sparkles" size={14} />
+                <span>
+                  {aiConfigured ? (
+                    <>
+                      <strong>AI inference ready:</strong> {summarizeAiInference(aiStatus)}
+                    </>
+                  ) : (
+                    <>
+                      <strong>AI inference not configured yet.</strong> Set it up now for automatic
+                      account and transaction categorization.
+                    </>
+                  )}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setEditingAiInOnboarding(true)}
+              >
+                {aiConfigured ? "Edit AI Settings" : "Set up AI Inference"}
+              </button>
+            </div>
+          )}
+
           <div className="onboarding-grid onboarding-grid-3">
             <button
               type="button"
-              className="onboarding-tile featured"
+              className={`onboarding-tile ${showOnboardingAiForm ? "" : "featured"}`}
               disabled={!isWritable}
               onClick={openConnectionModal}
             >

@@ -2603,6 +2603,7 @@ export const demoApi = {
     setup_token: string;
     display_name?: string;
     sync_now?: boolean;
+    sync_in_background?: boolean;
     replace_connection_id?: string;
   }): Promise<ConnectionWithSyncResponse> {
     if (!input.setup_token.trim()) {
@@ -2634,7 +2635,13 @@ export const demoApi = {
     const sync = input.sync_now
       ? { added: 0, promoted_pending: 0, updated_accounts: 1, connection_id: conn.id, synced_connections: 1, failed: 0, skipped_local_only: false }
       : undefined;
-    return { connection: conn, sync };
+    const sync_queued = Boolean(!input.sync_now && input.sync_in_background);
+    return {
+      connection: conn,
+      sync,
+      sync_queued: sync_queued || undefined,
+      verified_message: "Verified SimpleFIN Bridge connectivity (demo mode)",
+    };
   },
 
   async getVaultPlaidConfig(): Promise<VaultPlaidConfig> {

@@ -13,6 +13,7 @@ struct SourceSummary {
     name: String,
     first: String,
     last: String,
+    last_tx: Option<String>,
     transactions: usize,
     balances: usize,
     latest: Option<(String, i64)>,
@@ -32,15 +33,34 @@ pub(super) struct Metadata {
     closed_label: bool,
     ended_early: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    transactions_ended_early: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inactivity_window: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_transaction_date: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     has_positive_balance: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     has_negative_balance: bool,
+}
+
+fn classify_inactivity_window(days: i64) -> Option<&'static str> {
+    if days >= 365 {
+        Some("over_year")
+    } else if days >= 180 {
+        Some("extended")
+    } else if days >= 90 {
+        Some("quarter")
+    } else {
+        None
+    }
 }
 
 fn metadata(
     group: &SourceSummary,
     details: Option<&BTreeSet<AccountDetails>>,
     horizon: &str,
+    tx_horizon: &str,
 ) -> Metadata {
     let rows = || details.into_iter().flatten();
     let one = |field: fn(&AccountDetails) -> Option<&str>| {
@@ -77,11 +97,26 @@ fn metadata(
     };
     // Compare against the export coverage, not the wall clock. An old
     // download by itself says nothing about whether the account is closed.
-    let ended_early = horizon
+    let ended_days = horizon
         .parse::<NaiveDate>()
         .ok()
         .zip(group.last.parse::<NaiveDate>().ok())
-        .is_some_and(|(end, last)| (end - last).num_days() >= 90);
+        .map(|(end, last)| (end - last).num_days().max(0))
+        .unwrap_or(0);
+    let ended_early = ended_days >= 90;
+    let tx_inactive_days = group
+        .last_tx
+        .as_deref()
+        .and_then(|d| d.parse::<NaiveDate>().ok())
+        .zip(tx_horizon.parse::<NaiveDate>().ok())
+        .map(|(last_tx, end)| (end - last_tx).num_days().max(0))
+        .unwrap_or(0);
+    let transactions_ended_early = group.last_tx.is_some() && tx_inactive_days >= 180;
+    let effective_gap_days = ended_days.max(if group.last_tx.is_some() {
+        tx_inactive_days
+    } else {
+        0
+    });
     Metadata {
         institution: one(|d| d.institution.as_deref()),
         kind: one(|d| d.kind.as_deref()),
@@ -91,6 +126,9 @@ fn metadata(
         status,
         closed_label,
         ended_early,
+        transactions_ended_early,
+        inactivity_window: classify_inactivity_window(effective_gap_days),
+        last_transaction_date: group.last_tx.clone(),
         has_positive_balance: group.has_positive_balance,
         has_negative_balance: group.has_negative_balance,
     }
@@ -103,6 +141,7 @@ fn summarize(sources: &Sources) -> BTreeMap<String, SourceSummary> {
             name: name.into(),
             first: date.into(),
             last: date.into(),
+            last_tx: None,
             transactions: 0,
             balances: 0,
             latest: None,
@@ -127,6 +166,9 @@ fn summarize(sources: &Sources) -> BTreeMap<String, SourceSummary> {
             }
         } else {
             group.transactions += 1;
+            if group.last_tx.as_deref().is_none_or(|d| date > d) {
+                group.last_tx = Some(date.into());
+            }
         }
     };
     for row in &sources.transactions {
@@ -255,6 +297,12 @@ impl Plan {
             .map(|g| g.last.as_str())
             .max()
             .unwrap_or_default()
+            .to_string();
+        let tx_horizon = groups
+            .values()
+            .filter_map(|g| g.last_tx.as_deref())
+            .max()
+            .unwrap_or(horizon.as_str())
             .to_string();
         for (label, group) in groups {
             let saved_name = ledger
@@ -410,7 +458,7 @@ impl Plan {
                         .is_some_and(|target| target != previous && target != "skip")
             });
             let mut info = AccountPlan {
-                metadata: metadata(&group, sources.details.get(&label), &horizon),
+                metadata: metadata(&group, sources.details.get(&label), &horizon, &tx_horizon),
                 name: group.name.clone(),
                 source_mask: source_mask.clone(),
                 target: selected.clone(),
@@ -781,13 +829,35 @@ impl Plan {
         // net worth. Only a user-provided date can establish an ending zero.
         let today = Utc::now().date_naive();
         let mut last_activity: HashMap<&String, String> = HashMap::new();
+        let mut last_tx_by_dest: HashMap<&String, String> = HashMap::new();
         for (i, id) in self.destinations.values() {
             let date = &self.preview.accounts[*i].to;
             let last = last_activity.entry(id).or_default();
             if date > last {
                 last.clone_from(date);
             }
+            if let Some(tx_date) = self.preview.accounts[*i].metadata.last_transaction_date.as_ref() {
+                let last_tx = last_tx_by_dest.entry(id).or_default();
+                if tx_date > last_tx {
+                    last_tx.clone_from(tx_date);
+                }
+            }
         }
+        let export_horizon = self
+            .preview
+            .accounts
+            .iter()
+            .map(|a| a.to.as_str())
+            .max()
+            .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
+        let export_tx_horizon = self
+            .preview
+            .accounts
+            .iter()
+            .filter_map(|a| a.metadata.last_transaction_date.as_deref())
+            .max()
+            .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+            .or(export_horizon);
         let mut combined_latest: HashMap<String, (String, i64)> = HashMap::new();
         let mut combined_signs: HashMap<String, (bool, bool)> = HashMap::new();
         for ((acct_id, date), (balance, _)) in &seen {
@@ -920,6 +990,27 @@ impl Plan {
                 .get(id)
                 .map(String::as_str)
                 .unwrap_or(info.to.as_str());
+            let combined_last_tx = last_tx_by_dest
+                .get(id)
+                .map(String::as_str)
+                .or(info.metadata.last_transaction_date.as_deref());
+            let combined_ended_days = export_horizon
+                .zip(NaiveDate::parse_from_str(combined_last, "%Y-%m-%d").ok())
+                .map(|(end, last)| (end - last).num_days().max(0))
+                .unwrap_or(0);
+            let combined_tx_days = export_tx_horizon
+                .zip(combined_last_tx.and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()))
+                .map(|(end, last_tx)| (end - last_tx).num_days().max(0))
+                .unwrap_or(0);
+            info.metadata.ended_early = combined_ended_days >= 90;
+            info.metadata.transactions_ended_early =
+                combined_last_tx.is_some() && combined_tx_days >= 180;
+            let combined_gap_days = combined_ended_days.max(if combined_last_tx.is_some() {
+                combined_tx_days
+            } else {
+                0
+            });
+            info.metadata.inactivity_window = classify_inactivity_window(combined_gap_days);
             let latest_balance = combined_latest.get(id).map(|(_, v)| *v);
             let explicit_closed_on = dest_explicit_closed_on
                 .get(id)
@@ -937,7 +1028,9 @@ impl Plan {
                 Some(d.to_string())
             } else if explicit_closed_on.is_none()
                 && (info.metadata.closed_label
-                    || (info.metadata.ended_early && latest_balance == Some(0)))
+                    || info.metadata.status == "closed"
+                    || info.metadata.ended_early
+                    || info.metadata.transactions_ended_early)
             {
                 NaiveDate::parse_from_str(combined_last, "%Y-%m-%d")
                     .ok()

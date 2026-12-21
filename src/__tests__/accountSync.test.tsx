@@ -218,14 +218,15 @@ describe("Streamlined financial account syncing UX", () => {
               connector_kind: "simplefin",
               display_name: "SimpleFIN Bridge",
               status: "healthy",
-              last_sync_at: "2026-12-18T00:00:00Z",
+              last_sync_at: null,
               last_error: null,
               cursor_json: null,
               config_json: "{}",
               created_at: "2026-12-18T00:00:00Z",
               updated_at: "2026-12-18T00:00:00Z",
             },
-            sync: { added: 8, promoted_pending: 0, updated_accounts: 4, synced_connections: 1, failed: 0, skipped_local_only: false },
+            sync_queued: true,
+            verified_message: "SimpleFIN Bridge reachable (4 accounts visible)",
           });
         }
         return null;
@@ -243,14 +244,16 @@ describe("Streamlined financial account syncing UX", () => {
 
     const tokenInput = await within(dialog).findByLabelText(/Paste Setup Token/i);
     fireEvent.change(tokenInput, { target: { value: "aHR0cHM6Ly9leGFtcGxlLmNvbS9jbGFpbQ==" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: /Connect & Sync/i }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /Verify & Save Connection/i }));
 
     await within(dialog).findByText("SimpleFIN Bridge is connected");
+    expect(within(dialog).getByTestId("background-sync-queued")).toBeInTheDocument();
     expect(within(dialog).getByRole("button", { name: /Review transactions in Inbox/i })).toBeInTheDocument();
     expect(claimBodies[0]).toEqual({
       setup_token: "aHR0cHM6Ly9leGFtcGxlLmNvbS9jbGFpbQ==",
       display_name: "SimpleFIN Bridge",
-      sync_now: true,
+      sync_now: false,
+      sync_in_background: true,
     });
   });
 
@@ -522,14 +525,8 @@ describe("Streamlined financial account syncing UX", () => {
           claimBodies.push(body);
           return jsonResponse({
             connection: { ...failedSimpleFin, status: "healthy", last_error: null },
-            sync: {
-              added: 4,
-              promoted_pending: 0,
-              updated_accounts: 2,
-              synced_connections: 1,
-              failed: 0,
-              skipped_local_only: false,
-            },
+            sync_queued: true,
+            verified_message: "SimpleFIN Bridge reachable (2 accounts visible)",
           });
         }
         return null;
@@ -545,13 +542,15 @@ describe("Streamlined financial account syncing UX", () => {
     fireEvent.change(within(dialog).getByLabelText(/Paste Setup Token/i), {
       target: { value: "aHR0cHM6Ly9iZXRhLWJyaWRnZS5zaW1wbGVmaW4ub3JnL3NpbXBsZWZpbi9jbGFpbS9mcmVzaA==" },
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: /Connect & Sync/i }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /Verify & Save Connection/i }));
 
     await within(dialog).findByText("SimpleFIN Bridge is connected");
+    expect(within(dialog).getByTestId("background-sync-queued")).toBeInTheDocument();
     expect(claimBodies[0]).toEqual({
       setup_token: "aHR0cHM6Ly9iZXRhLWJyaWRnZS5zaW1wbGVmaW4ub3JnL3NpbXBsZWZpbi9jbGFpbS9mcmVzaA==",
       display_name: "SimpleFIN Bridge",
-      sync_now: true,
+      sync_now: false,
+      sync_in_background: true,
       replace_connection_id: "conn-sfin-err",
     });
   });

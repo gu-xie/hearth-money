@@ -3800,3 +3800,116 @@ async fn astra_m9_monarch_import_detects_duplicates_in_hidden_accounts() {
     );
     assert_eq!(plan["summary"]["new_rows"], 0, "{plan}");
 }
+
+#[tokio::test]
+async fn closure_decision_evaluates_extended_inactivity_and_residual_balance() {
+    let (_state, app) = fixture();
+    // Reproduce Citi Double Cash Card: neutral name, last transaction & balance over 1 year
+    // before the export horizon, tiny residual balance (-$3.30), alongside an active card,
+    // an active savings account, and an explicitly closed neutral-named card.
+    let transactions = csv(
+        "Id,Date,Merchant,Category,Account,Amount,Original Statement,Notes,Tags\n\
+         t-old-1,2024-06-28,Coffee Roaster,Dining,Citi Double Cash Card,-3.30,COFFEE,,\n\
+         t-act-1,2026-06-15,Grocery Market,Groceries,Active Checking,-42.10,GROCERY,,\n\
+         t-sav-1,2024-05-01,Initial Deposit,Transfer,Active HYSA,25000.00,DEPOSIT,,\n\
+         t-comb-old,2024-03-01,Old Charge,Shopping,Old Renamed Card,-10.00,OLD,,\n\
+         t-comb-new,2026-06-10,New Charge,Shopping,Successor Card,-15.00,NEW,,",
+    );
+    let balances = csv(
+        "Date,Account,Balance,Account Status,Closed On\n\
+         2024-06-28,Citi Double Cash Card,-3.30,,\n\
+         2026-06-15,Active Checking,1200.00,,\n\
+         2026-06-15,Active HYSA,25000.00,,\n\
+         2024-03-01,Old Renamed Card,0.00,,\n\
+         2026-06-10,Successor Card,-15.00,,\n\
+         2024-08-10,Travel Card,-25.00,Closed,",
+    );
+    let input = json!({
+        "files": [transactions, balances],
+        "mappings": {
+            "Citi Double Cash Card": { "target": "new" },
+            "Active Checking": { "target": "new" },
+            "Active HYSA": { "target": "new" },
+            "Old Renamed Card": { "target": "source:Successor Card" },
+            "Successor Card": { "target": "new" },
+            "Travel Card": { "target": "new" }
+        }
+    });
+    let plan = preview(&app, &input).await;
+    let find = |name: &str| {
+        plan["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap_or_else(|| panic!("missing account {name}"))
+            .clone()
+    };
+
+    // 1. Citi Double Cash Card: extended inactivity (>1 yr) + residual -$3.30 balance.
+    let citi = find("Citi Double Cash Card");
+    assert_eq!(citi["metadata"]["ended_early"], true, "{citi}");
+    assert_eq!(citi["metadata"]["transactions_ended_early"], true, "{citi}");
+    assert_eq!(citi["metadata"]["inactivity_window"], "over_year", "{citi}");
+    assert_eq!(citi["metadata"]["last_transaction_date"], "2024-06-28", "{citi}");
+    assert_eq!(citi["metadata"]["suggested_closed_on"], "2024-06-29", "{citi}");
+
+    // 2. Neutral-named account with explicit Account Status=Closed gets suggested_closed_on.
+    let travel = find("Travel Card");
+    assert_eq!(travel["metadata"]["status"], "closed", "{travel}");
+    assert_eq!(travel["metadata"]["suggested_closed_on"], "2024-08-11", "{travel}");
+
+    // 3. Combining an old alias into an active successor clears combined inactivity signals.
+    let successor = find("Successor Card");
+    assert_eq!(successor["metadata"]["ended_early"], false, "{successor}");
+    assert!(successor["metadata"].get("transactions_ended_early").is_none(), "{successor}");
+    assert!(successor["metadata"].get("suggested_closed_on").is_none(), "{successor}");
+
+    // 4. Decision API disclosure advertises closure_signals: true and evaluates enriched Closure questions.
+    let options = call(&app, "import/monarch", None, StatusCode::OK).await;
+    assert_eq!(options["decision_review"]["closure_signals"], true, "{options}");
+    let rev = options["decision_review"]["revision"].clone();
+
+    let decisions = call(
+        &app,
+        "import/monarch/decisions",
+        Some(json!({
+            "consent": rev,
+            "questions": [
+                {
+                    "kind": "closure",
+                    "name": "Citi Double Cash Card",
+                    "closed_label": false,
+                    "ended_early": true,
+                    "zero": false,
+                    "account_type": "credit",
+                    "transactions_ended_early": true,
+                    "inactivity_window": "over_year",
+                    "balance": "negative",
+                    "balance_magnitude": "nominal",
+                    "has_transactions": true,
+                    "has_balances": true
+                },
+                {
+                    "kind": "closure",
+                    "name": "Active HYSA",
+                    "closed_label": false,
+                    "ended_early": false,
+                    "zero": false,
+                    "account_type": "savings",
+                    "transactions_ended_early": true,
+                    "inactivity_window": "over_year",
+                    "balance": "positive",
+                    "balance_magnitude": "large",
+                    "has_transactions": true,
+                    "has_balances": true
+                }
+            ]
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(decisions[0]["label"], "closed", "stale residual credit card must classify closed: {decisions}");
+    assert!(decisions[0]["confidence"].as_f64().unwrap() >= 0.9, "{decisions}");
+    assert_eq!(decisions[1]["label"], "unsure", "active high-balance savings must not auto-close: {decisions}");
+}

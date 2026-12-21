@@ -324,8 +324,21 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
     const institution = group.find((e) => e.institution)?.institution || null;
     const declaredKind = group.find((e) => e.kind)?.kind || null;
     const closedLabel = /\b(closed|canceled|cancelled|retired)\b/i.test(name);
-    const endedEarly = balances.length > 0 && Boolean(maxEntryDate) &&
-      (Date.parse(maxEntryDate) - Date.parse(balances[0].date)) >= 90 * 86400000;
+    const txDates = group.filter((e) => e.payee).map((e) => e.date).sort();
+    const lastTxDate = txDates.at(-1) ?? null;
+    const lastActivityDate = dates.at(-1) ?? "";
+    const endedDays = maxEntryDate && lastActivityDate
+      ? Math.max(0, Math.floor((Date.parse(maxEntryDate) - Date.parse(lastActivityDate)) / 86400000))
+      : 0;
+    const endedEarly = endedDays >= 90;
+    const maxTxDate = entries.filter((e) => e.payee).reduce((max, e) => e.date > max ? e.date : max, "") || maxEntryDate;
+    const txInactiveDays = lastTxDate && maxTxDate
+      ? Math.max(0, Math.floor((Date.parse(maxTxDate) - Date.parse(lastTxDate)) / 86400000))
+      : 0;
+    const transactionsEndedEarly = Boolean(lastTxDate) && txInactiveDays >= 180;
+    const gapDays = Math.max(endedDays, lastTxDate ? txInactiveDays : 0);
+    const inactivityWindow: "quarter" | "extended" | "over_year" | null =
+      gapDays >= 365 ? "over_year" : gapDays >= 180 ? "extended" : gapDays >= 90 ? "quarter" : null;
     const latestBal = balances.length ? balances[0].cents * sign : null;
     const hasPositiveBalance = balances.some((b) => b.cents > 0);
     const hasNegativeBalance = balances.some((b) => b.cents < 0);
@@ -335,7 +348,7 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
     if (
       balances.length > 0 &&
       !skipBalances &&
-      (closedLabel || (endedEarly && latestBal === 0))
+      (closedLabel || endedEarly || transactionsEndedEarly)
     ) {
       const lastDate = dates.at(-1)!;
       if (latestBal !== 0 && lastDate < todayIso) {
@@ -344,8 +357,8 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
           const nextDay = new Date(parsed + 86400000).toISOString().slice(0, 10);
           suggestedClosedOn = nextDay > todayIso ? todayIso : nextDay;
         }
-      } else {
-        suggestedClosedOn = lastDate <= todayIso ? lastDate : todayIso;
+      } else if (latestBal === 0 && lastDate <= todayIso) {
+        suggestedClosedOn = lastDate;
       }
     }
     const info: MonarchAccount = {
@@ -360,8 +373,11 @@ export function demoMigration(state: Ledger, input: MonarchInput, matchesRule: (
         suggested_closed_on: suggestedClosedOn,
         closed_label: closedLabel,
         ended_early: endedEarly,
-        ...(hasPositiveBalance ? { has_positive_balance: true } : {}),
-        ...(hasNegativeBalance ? { has_negative_balance: true } : {}),
+        transactions_ended_early: transactionsEndedEarly,
+        inactivity_window: inactivityWindow,
+        last_transaction_date: lastTxDate,
+        has_positive_balance: hasPositiveBalance,
+        has_negative_balance: hasNegativeBalance,
       },
       same_source_as: firstName && firstName !== name ? firstName : null, issues: plan.blockers.slice(blockerStart),
       visibility: choice?.visibility ?? "shared", before: choice?.before ?? null, invert_balances: sign < 0,

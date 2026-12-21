@@ -20,6 +20,7 @@ pub(super) struct Disclosure {
     demo: bool,
     mode: &'static str,
     structural_clues: bool,
+    closure_signals: bool,
 }
 
 fn describe(
@@ -75,6 +76,7 @@ fn describe(
         demo: mock,
         mode,
         structural_clues: true,
+        closure_signals: true,
     }))
 }
 
@@ -113,6 +115,20 @@ enum Question {
         closed_label: bool,
         ended_early: bool,
         zero: bool,
+        #[serde(default)]
+        account_type: String,
+        #[serde(default)]
+        transactions_ended_early: bool,
+        #[serde(default)]
+        inactivity_window: String,
+        #[serde(default)]
+        balance: Balance,
+        #[serde(default)]
+        balance_magnitude: BalanceMagnitude,
+        #[serde(default)]
+        has_transactions: bool,
+        #[serde(default)]
+        has_balances: bool,
     },
     Pair {
         monarch: String,
@@ -121,12 +137,24 @@ enum Question {
     },
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 enum Balance {
     Positive,
     Negative,
     Zero,
+    #[default]
+    Unknown,
+}
+
+#[derive(Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+enum BalanceMagnitude {
+    Zero,
+    Nominal,
+    Moderate,
+    Large,
+    #[default]
     Unknown,
 }
 
@@ -348,7 +376,14 @@ impl Question {
             } => [name, institution, declared_type, subtype]
                 .iter()
                 .all(|s| s.len() <= MAX_QUESTION_FIELD_BYTES),
-            Self::Closure { name, .. } => name.len() <= MAX_QUESTION_FIELD_BYTES,
+            Self::Closure {
+                name,
+                account_type,
+                inactivity_window,
+                ..
+            } => [name, account_type, inactivity_window]
+                .iter()
+                .all(|s| s.len() <= MAX_QUESTION_FIELD_BYTES),
             Self::Pair {
                 monarch, hearth, ..
             } => {
@@ -404,28 +439,64 @@ impl Question {
                     &["checking","savings","credit","investment","loan","mortgage","cash","real_estate","vehicle","valuable","other_asset","other","unsure"]
                 )
             }
-            Self::Closure{name,closed_label,ended_early,zero} => {
-                if !closed_label && !(ended_early && zero) {return None;}
+            Self::Closure {
+                name,
+                closed_label,
+                ended_early,
+                zero,
+                account_type,
+                transactions_ended_early,
+                inactivity_window,
+                balance,
+                balance_magnitude,
+                has_transactions,
+                has_balances,
+            } => {
+                if !closed_label && !ended_early && !transactions_ended_early {
+                    return None;
+                }
+                let window = match inactivity_window.as_str() {
+                    "quarter" | "extended" | "over_year" => inactivity_window.as_str(),
+                    _ if ended_early => "quarter",
+                    _ if transactions_ended_early => "extended",
+                    _ => "recent",
+                };
                 let (is_address_like, has_street_suffix) = address_clues(&name, false, false);
                 let product = if is_address_like {
                     String::new()
                 } else {
                     words(&name)
                 };
+                let safe_type = words(&account_type);
+                let effective_balance = if zero { Balance::Zero } else { balance };
+                let effective_magnitude = if zero {
+                    BalanceMagnitude::Zero
+                } else {
+                    balance_magnitude
+                };
                 let mut ctx = json!({
                     "product": product,
+                    "account_type": safe_type,
                     "closure_in_label": closed_label,
                     "ends_early_in_export": ended_early,
+                    "transactions_inactive": transactions_ended_early,
+                    "inactivity_window": window,
                     "ends_at_zero": zero,
+                    "balance_sign": effective_balance,
+                    "balance_magnitude": effective_magnitude,
+                    "has_transactions": has_transactions,
+                    "has_balances": has_balances,
                 });
                 if is_address_like {
                     ctx["starts_with_street_number"] = json!(true);
                     ctx["has_street_suffix"] = json!(has_street_suffix);
                 }
-                ("monarch_account_status",
-                 "Is this likely a closed account? A paid-off card can still be active. A zero or a lack of activity alone is insufficient. Prefer unsure when in doubt.",
-                 ctx,
-                 &["closed","open","unsure"])
+                (
+                    "monarch_account_status",
+                    "Decide if this account is likely closed based on its name, account type, whether transactions or balances stopped well before the rest of the export, and its final balance sign and magnitude. An account with no transactions or balance updates for an extended period (especially over a year, or ending at zero or a nominal residual balance on a credit card, checking, or loan account) is likely closed. A paid-off card used recently or an active savings, investment, or asset account with ongoing balances is likely open. Prefer unsure only when signals genuinely conflict.",
+                    ctx,
+                    &["closed", "open", "unsure"],
+                )
             }
             Self::Pair{monarch,hearth,days_apart} => {
                 let a = words(&monarch);
@@ -590,7 +661,14 @@ mod tests {
             name: "Checking".into(),
             closed_label: false,
             ended_early: false,
-            zero: true
+            zero: true,
+            account_type: String::new(),
+            transactions_ended_early: false,
+            inactivity_window: String::new(),
+            balance: Balance::Zero,
+            balance_magnitude: BalanceMagnitude::Zero,
+            has_transactions: false,
+            has_balances: true,
         }
         .request()
         .is_none());

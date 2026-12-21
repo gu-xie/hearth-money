@@ -2263,3 +2263,151 @@ async fn estimate_credentials_are_member_scoped_and_local_only_blocks_quotes() {
         .iter()
         .all(|k| !k.starts_with("assets.")));
 }
+
+#[tokio::test]
+async fn simplefin_claim_verifies_connectivity_and_syncs_in_background() {
+    use axum::{routing::get, routing::post, Json, Router};
+    use tokio::net::TcpListener;
+
+    let state = AppState::new_in_memory_fresh().unwrap();
+    let app = build_router(state.clone());
+    let (st, headers, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        None,
+        Some(json!({
+            "email": "admin@hearthmoney.app",
+            "display_name": "Admin",
+            "password": "password123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cookie = extract_session_cookie(&headers);
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/privacy/local-only",
+        Some(&cookie),
+        Some(json!({ "local_only_mode": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Spin up a local stub SimpleFIN bridge server with a slow full-sync endpoint
+    // and fast balances-only health check.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let access_url = format!("http://sfinuser:sfinpass@{addr}/simplefin");
+    let access_url_claim = access_url.clone();
+
+    let mock_sfin = Router::new()
+        .route(
+            "/simplefin/claim/token-bg",
+            post(move || {
+                let url = access_url_claim.clone();
+                async move { url }
+            }),
+        )
+        .route(
+            "/simplefin/accounts",
+            get(|axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                let balances_only = params.get("balances-only").map(|v| v == "1").unwrap_or(false);
+                if balances_only {
+                    Json(json!({
+                        "errors": [],
+                        "accounts": [
+                            {
+                                "org": { "name": "Chase Bank", "domain": "chase.com" },
+                                "id": "ACT-bg-1",
+                                "name": "Chase Checking (...1234)",
+                                "currency": "USD",
+                                "balance": "1500.00",
+                                "balance-date": 1765929600,
+                                "transactions": []
+                            }
+                        ]
+                    }))
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    Json(json!({
+                        "errors": [],
+                        "accounts": [
+                            {
+                                "org": { "name": "Chase Bank", "domain": "chase.com" },
+                                "id": "ACT-bg-1",
+                                "name": "Chase Checking (...1234)",
+                                "currency": "USD",
+                                "balance": "1500.00",
+                                "balance-date": 1765929600,
+                                "transactions": [
+                                    {
+                                        "id": "TRN-bg-1",
+                                        "posted": 1765843200,
+                                        "amount": "-12.50",
+                                        "description": "SQ *BLUE BOTTLE COFFEE",
+                                        "payee": "Blue Bottle Coffee",
+                                        "pending": false
+                                    }
+                                ]
+                            }
+                        ]
+                    }))
+                }
+            }),
+        );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, mock_sfin).await.unwrap();
+    });
+
+    // Subscribe to SSE events BEFORE claiming so we observe sync_completed asynchronously.
+    let mut events_rx = state.events_tx.subscribe();
+
+    let setup_token = encode_base64_std(format!("{base_url}/simplefin/claim/token-bg").as_bytes());
+    let (status, _, claim_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections/simplefin/claim",
+        Some(&cookie),
+        Some(json!({
+            "setup_token": setup_token,
+            "display_name": "Async SimpleFIN",
+            "sync_now": false,
+            "sync_in_background": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{claim_body}");
+    assert_eq!(claim_body["sync_queued"], true, "{claim_body}");
+    assert!(claim_body.get("sync").is_none(), "must return without blocking for sync: {claim_body}");
+    assert!(
+        claim_body["verified_message"].as_str().is_some_and(|s| !s.is_empty()),
+        "must confirm connectivity verification: {claim_body}"
+    );
+    assert!(!claim_body.to_string().contains("sfinpass"));
+
+    // Wait for background sync + categorization to complete and emit sync_completed.
+    let completed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok(evt) = events_rx.recv().await {
+                if evt.event == "sync_completed" {
+                    return evt;
+                }
+            }
+        }
+    })
+    .await
+    .expect("background SimpleFIN sync must emit sync_completed");
+    assert_eq!(completed.data["added"], 1);
+    assert_eq!(completed.data["updated_accounts"], 1);
+
+    // Verify account & transaction landed in the DB asynchronously.
+    let (_, _, accounts) = send_json(&app, Method::GET, "/api/v1/accounts", Some(&cookie), None).await;
+    assert_eq!(accounts.as_array().unwrap().len(), 1);
+    let (_, _, txs) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie), None).await;
+    assert_eq!(txs.as_array().unwrap().len(), 1);
+
+    server.abort();
+}

@@ -66,6 +66,7 @@ export interface LedgerFilterBarProps {
   isWritable: boolean;
   onBulkReview: () => void;
   onBulkCategorize: (categoryId: string | null) => void;
+  onSelectAll?: () => void;
   onClearSelection: () => void;
   openPopover: FilterFacetId | null;
   onOpenPopoverChange: (next: FilterFacetId | null) => void;
@@ -100,6 +101,7 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
   isWritable,
   onBulkReview,
   onBulkCategorize,
+  onSelectAll,
   onClearSelection,
   openPopover,
   onOpenPopoverChange,
@@ -405,6 +407,15 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
                   </option>
                 ))}
               </select>
+              {onSelectAll && selectedIds.size < transactions.length && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={onSelectAll}
+                >
+                  Select all ({transactions.length})
+                </button>
+              )}
               <button type="button" className="btn btn-sm btn-ghost" onClick={onClearSelection}>
                 Clear
               </button>

@@ -97,6 +97,8 @@ interface SuccessSummary {
   providerLabel: string;
   sync?: SyncResult;
   syncError?: string;
+  syncQueued?: boolean;
+  verifiedMessage?: string;
 }
 
 export interface ConnectAccountModalProps {
@@ -444,12 +446,13 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
     setError(null);
     setBusy(true);
     setStep("linking");
-    setStatusMessage("Claiming SimpleFIN token and syncing accounts in your Privacy Vault...");
+    setStatusMessage("Verifying SimpleFIN credentials and saving to your Privacy Vault...");
     try {
       const res = await api.claimSimpleFinToken({
         setup_token: token,
         display_name: sfinName.trim() || "SimpleFIN Bridge",
-        sync_now: true,
+        sync_now: false,
+        sync_in_background: true,
         ...(activeReplaceId ? { replace_connection_id: activeReplaceId } : {}),
       });
       setSuccess({
@@ -457,12 +460,18 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
         providerLabel: "SimpleFIN Bridge",
         sync: res.sync,
         syncError: res.sync_error ?? (res.sync?.warnings?.length ? res.sync.warnings.join("; ") : undefined),
+        syncQueued: res.sync_queued,
+        verifiedMessage: res.verified_message,
       });
       setStep("success");
       onConnected();
-      pushToast(`Connected ${res.connection.display_name}`);
+      pushToast(
+        res.sync_queued
+          ? `Saved ${res.connection.display_name} — importing & classifying in the background`
+          : `Connected ${res.connection.display_name}`,
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to claim SimpleFIN token.");
+      setError(err instanceof Error ? err.message : "Failed to verify SimpleFIN credentials.");
       setStep("simplefin");
     } finally {
       setBusy(false);
@@ -1250,7 +1259,7 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
                 Cancel
               </button>
               <button type="submit" className="btn btn-primary" disabled={busy || !sfinToken.trim()}>
-                {busy ? "Claiming & Syncing..." : "Connect & Sync"}
+                {busy ? "Verifying & Saving..." : "Verify & Save Connection"}
               </button>
             </div>
           </form>
@@ -1461,9 +1470,35 @@ export const ConnectAccountModal: React.FC<ConnectAccountModalProps> = ({
                           ? ` · ${success.sync.deduplicated_accounts} joint ${success.sync.deduplicated_accounts === 1 ? "account" : "accounts"} deduplicated`
                           : ""
                       }`
-                  : ""}
+                  : success.verifiedMessage
+                    ? ` · ${success.verifiedMessage}`
+                    : ""}
               </div>
             </div>
+            {success.syncQueued && (
+              <div
+                style={{
+                  width: "100%",
+                  textAlign: "left",
+                  padding: "10px 12px",
+                  borderRadius: "var(--radius-md)",
+                  border: "1px solid var(--border-subtle)",
+                  background: "var(--bg-well)",
+                  fontSize: 12,
+                }}
+                data-testid="background-sync-queued"
+              >
+                <div style={{ fontWeight: 600, marginBottom: 4, display: "flex", alignItems: "center", gap: 6 }}>
+                  <Icon name="refresh" size={12} className="icon-spin" />
+                  <span>Importing &amp; classifying transactions in the background</span>
+                </div>
+                <div style={{ color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                  Credentials are verified and saved. Accounts, balances, and AI categorization are
+                  running asynchronously — your dashboard and ledger will update automatically as
+                  they finish.
+                </div>
+              </div>
+            )}
             {(success.sync?.deduplicated_accounts ?? 0) > 0 && (
               <div
                 style={{
