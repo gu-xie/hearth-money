@@ -158,6 +158,8 @@ const makeWizard = (overrides: Partial<Wizard> = {}): Wizard => ({
   setAutoMappedCategories: vi.fn(),
   clearedCategories: [],
   setClearedCategories: vi.fn(),
+  clearedAutoTxRows: [],
+  setClearedAutoTxRows: vi.fn(),
   continueWithoutDraft: vi.fn(),
   getLatestState: () => ({ input: baseInput(), reviewed: new Map(), preview: null, autoFilled: {}, clearedFields: {} }),
   openDraft: vi.fn(),

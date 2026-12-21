@@ -125,6 +125,7 @@ export interface MonarchRow {
   reason: "new" | "account" | "cutoff" | "file" | "saved" | "exact" | "possible" | "identical" | "ambiguous" | "saved_changed" | "protected_source" | "bank_category" | "reviewed_source" | "split_source" | "transfer_source" | "omitted" | "picked" | "unavailable";
   matched?: MonarchComparison;
   bulk_eligible?: boolean;
+  decision_eligible?: boolean;
   nearby?: MonarchComparison[];
   resolution?: Resolution;
   tags?: string[];
@@ -226,6 +227,7 @@ export interface ImportProgress {
   cleared_fields?: Record<string, ClearedField[]>;
   auto_mapped_categories?: Record<string, AutoMappedCategoryEntry>;
   cleared_categories?: string[];
+  cleared_auto_tx_rows?: number[];
 }
 export interface DraftStamp { id: string; version: number; source_token?: string }
 export interface ImportHistoryItem extends DraftStamp {
@@ -259,6 +261,7 @@ export interface DecisionReview {
   structural_clues?: boolean;
   closure_signals?: boolean;
   category_mapping?: boolean;
+  max_batch_size?: number;
 }
 export type ReviewQuestion =
   | {

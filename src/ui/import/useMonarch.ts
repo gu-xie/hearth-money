@@ -26,6 +26,9 @@ type ResumeSnapshot = {
   example: boolean;
   autoFilled: Record<string, AutoFillAccountEntry>;
   clearedFields: Record<string, ClearedField[]>;
+  autoMappedCategories: Record<string, AutoMappedCategoryEntry>;
+  clearedCategories: string[];
+  clearedAutoTxRows: number[];
   reviewed: Map<string, string>;
 };
 type CategoryChoices = Pick<MonarchInput, "category_mode" | "category_mappings" | "skip_tags">;
@@ -98,12 +101,14 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
   const [clearedFields, setClearedFields] = useState<Record<string, ClearedField[]>>({});
   const [autoMappedCategories, setAutoMappedCategories] = useState<Record<string, AutoMappedCategoryEntry>>({});
   const [clearedCategories, setClearedCategories] = useState<string[]>([]);
+  const [clearedAutoTxRows, setClearedAutoTxRows] = useState<number[]>([]);
   const inputRef = useRef<MonarchInput>(input);
   const reviewedRef = useRef<Map<string, string>>(reviewed);
   const autoFilledRef = useRef<Record<string, AutoFillAccountEntry>>(autoFilled);
   const clearedFieldsRef = useRef<Record<string, ClearedField[]>>(clearedFields);
   const autoMappedCategoriesRef = useRef<Record<string, AutoMappedCategoryEntry>>(autoMappedCategories);
   const clearedCategoriesRef = useRef<string[]>(clearedCategories);
+  const clearedAutoTxRowsRef = useRef<number[]>(clearedAutoTxRows);
   const previewRef = useRef<MonarchPreview | null>(preview);
   const exampleRef = useRef<boolean>(example);
   const setInputSync = useCallback((next: MonarchInput) => {
@@ -148,6 +153,13 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     const next = typeof updater === "function" ? updater(clearedCategoriesRef.current) : updater;
     clearedCategoriesRef.current = next;
     setClearedCategories(next);
+  }, []);
+  const setClearedAutoTxRowsSync = useCallback((
+    updater: number[] | ((prev: number[]) => number[]),
+  ) => {
+    const next = typeof updater === "function" ? updater(clearedAutoTxRowsRef.current) : updater;
+    clearedAutoTxRowsRef.current = next;
+    setClearedAutoTxRows(next);
   }, []);
   const setPreviewSync = useCallback((next: MonarchPreview | null) => {
     previewRef.current = next;
@@ -203,7 +215,8 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     ...(Object.keys(clearedFields).length ? { cleared_fields: clearedFields } : {}),
     ...(Object.keys(autoMappedCategories).length ? { auto_mapped_categories: autoMappedCategories } : {}),
     ...(clearedCategories.length ? { cleared_categories: clearedCategories } : {}),
-  }), [step, reviewed, input.mappings, preview, currentAccount, queue, autoFilled, clearedFields, autoMappedCategories, clearedCategories]);
+    ...(clearedAutoTxRows.length ? { cleared_auto_tx_rows: clearedAutoTxRows } : {}),
+  }), [step, reviewed, input.mappings, preview, currentAccount, queue, autoFilled, clearedFields, autoMappedCategories, clearedCategories, clearedAutoTxRows]);
   const draft = useImportDraft(input, progress,
     Boolean(options.saved_imports && !example && !draftOptOut && isWritable && input.files.length && !input.attach && step !== "done"),
     !checking && !stale && !saving && !!preview,
@@ -343,6 +356,9 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
       if (!base.files.length) {
         setAutoFilledSync({});
         setClearedFieldsSync({});
+        setAutoMappedCategoriesSync({});
+        setClearedCategoriesSync([]);
+        setClearedAutoTxRowsSync([]);
       } else if (stripped?.changed) {
         setAutoFilledSync(stripped.autoFilled);
       }
@@ -384,6 +400,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     setClearedFieldsSync({});
     setAutoMappedCategoriesSync({});
     setClearedCategoriesSync([]);
+    setClearedAutoTxRowsSync([]);
     setResume(null);
     setError("");
     setReceipt(null);
@@ -485,6 +502,9 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     const restoredClearedCategories = Array.isArray(cursor.cleared_categories)
       ? [...cursor.cleared_categories]
       : [];
+    const restoredClearedAutoTxRows = Array.isArray(cursor.cleared_auto_tx_rows)
+      ? cursor.cleared_auto_tx_rows.filter((n): n is number => Number.isInteger(n) && n >= 0)
+      : [];
     const restoredProgress: ImportProgress = {
       ...cursor,
       step: orphaned ? "accounts" : cursor.step,
@@ -502,6 +522,9 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     if (restoredClearedCategories.length) {
       restoredProgress.cleared_categories = restoredClearedCategories;
     } else delete restoredProgress.cleared_categories;
+    if (restoredClearedAutoTxRows.length) {
+      restoredProgress.cleared_auto_tx_rows = restoredClearedAutoTxRows;
+    } else delete restoredProgress.cleared_auto_tx_rows;
     // Establish semantic baseline on restore when nothing was orphaned so
     // reopening an unchanged draft triggers zero writes and zero 409 conflicts.
     draft.reset(saved.draft, restored.files, orphaned ? undefined : { input: restored, progress: restoredProgress });
@@ -510,6 +533,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     setClearedFieldsSync(restoredClearedFields);
     setAutoMappedCategoriesSync(restoredAutoMappedCategories);
     setClearedCategoriesSync(restoredClearedCategories);
+    setClearedAutoTxRowsSync(restoredClearedAutoTxRows);
     if (changed) setNotice(changed);
     for (const name of cursor.automatic ?? []) {
       if (Object.hasOwn(restored.mappings, name)) automatic.current.add(restored.mappings[name]);
@@ -525,6 +549,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     setCurrentAccount(null);
     setQueue(null);
     setPreviewSync(null);
+    setClearedAutoTxRowsSync([]);
     if (inputRef.current.omitted_rows.length || Object.keys(inputRef.current.resolutions).length) {
       setNotice("The source rows changed. Review transaction choices again.");
     }
@@ -588,6 +613,9 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
       setInputSync(blank());
       setAutoFilledSync({});
       setClearedFieldsSync({});
+      setAutoMappedCategoriesSync({});
+      setClearedCategoriesSync([]);
+      setClearedAutoTxRowsSync([]);
       // Drop transaction details when the user has finished the review.
       setPreviewSync({ ...preview, rows: [], files: [], balance_conflicts: [], warnings: [] });
       clearDataCache();
@@ -611,6 +639,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     clearedFields, setClearedFields: setClearedFieldsSync,
     autoMappedCategories, setAutoMappedCategories: setAutoMappedCategoriesSync,
     clearedCategories, setClearedCategories: setClearedCategoriesSync,
+    clearedAutoTxRows, setClearedAutoTxRows: setClearedAutoTxRowsSync,
     continueWithoutDraft: () => {
       if (draft.stamp) return;
       setDraftOptOut(true);
@@ -626,6 +655,9 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
       setExampleSync(target.example);
       setAutoFilledSync(target.autoFilled);
       setClearedFieldsSync(target.clearedFields);
+      setAutoMappedCategoriesSync(target.autoMappedCategories);
+      setClearedCategoriesSync(target.clearedCategories);
+      setClearedAutoTxRowsSync(target.clearedAutoTxRows);
       setReviewedSync(new Map(target.reviewed));
       setResume(null);
       setStep("files");
@@ -641,6 +673,9 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
       if (!base.files.length) {
         setAutoFilledSync({});
         setClearedFieldsSync({});
+        setAutoMappedCategoriesSync({});
+        setClearedCategoriesSync([]);
+        setClearedAutoTxRowsSync([]);
       } else {
         const stripped = stripAutoFilledEvidence(base.mappings, autoFilledRef.current, ["closed_on", "invert_balances"]);
         if (stripped.changed) {
@@ -663,12 +698,18 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
           example: wasExample,
           autoFilled: autoFilledRef.current,
           clearedFields: clearedFieldsRef.current,
+          autoMappedCategories: autoMappedCategoriesRef.current,
+          clearedCategories: clearedCategoriesRef.current,
+          clearedAutoTxRows: clearedAutoTxRowsRef.current,
           reviewed: new Map(reviewedRef.current),
         }
         : null;
       setReviewedSync(new Map());
       setAutoFilledSync({});
       setClearedFieldsSync({});
+      setAutoMappedCategoriesSync({});
+      setClearedCategoriesSync([]);
+      setClearedAutoTxRowsSync([]);
       setQueue(null);
       setResume(savedResume);
       setExampleSync(wasExample);

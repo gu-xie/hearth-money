@@ -22,6 +22,7 @@ pub(super) struct Disclosure {
     structural_clues: bool,
     closure_signals: bool,
     category_mapping: bool,
+    max_batch_size: usize,
 }
 
 fn describe(
@@ -79,6 +80,7 @@ fn describe(
         structural_clues: true,
         closure_signals: true,
         category_mapping: true,
+        max_batch_size: 24,
     }))
 }
 
@@ -559,7 +561,7 @@ impl Question {
                 let b = words(&hearth);
                 if days_apart > 3 || a.is_empty() || b.is_empty() {return None;}
                 ("monarch_duplicate",
-                 "Two settled entries in one account have the same signed value. Decide if their merchant descriptions and posting offset indicate the same payment or separate purchases. Different descriptions may indicate separate payments. Prefer unsure for ambiguous cases.",
+                 "Two settled entries in one account have the same signed amount and are within three days of each other. Monarch CSV exports often record the purchase/authorization date while bank feeds record the posting date 1-3 days later, and merchant formatting may differ slightly (e.g. abbreviated vs full name). Decide if they are the same payment (same), clearly distinct payees/purchases (separate), or genuinely ambiguous (unsure).",
                  json!({"source_merchant":a,"bank_merchant":b,"days_apart":days_apart}),
                  &["same","separate","unsure"])
             }
@@ -713,9 +715,9 @@ pub(super) async fn review(
     AuthUser(_): AuthUser,
     Json(req): Json<Request>,
 ) -> ApiResult<Response> {
-    if req.questions.is_empty() || req.questions.len() > 8 {
+    if req.questions.is_empty() || req.questions.len() > 24 {
         return Err(ApiError::bad_request(
-            "Ask about one to eight comparisons at a time.",
+            "Ask about one to twenty-four comparisons at a time.",
         ));
     }
     if req.questions.iter().any(|q| !q.fields_within_limit()) {
