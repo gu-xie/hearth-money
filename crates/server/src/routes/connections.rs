@@ -1439,6 +1439,24 @@ fn candidate_provider_identity(cand: &DedupCandidate) -> (Option<String>, String
     (mask, label)
 }
 
+/// Records a provider-reported account name into `account_provider_aliases` for statement
+/// resolution and conservative same-owner privacy preservation (H130/H131).
+fn record_account_provider_alias(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+    raw_name: &str,
+) -> rusqlite::Result<()> {
+    let normalized = raw_name.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name) VALUES (?1, ?2)",
+        rusqlite::params![account_id, normalized],
+    )?;
+    Ok(())
+}
+
 /// Order-independent maximum-cardinality bipartite matching (Kuhn's augmenting-path algorithm).
 fn max_bipartite_matching(left_n: usize, right_n: usize, adj: &[Vec<usize>]) -> usize {
     fn dfs(
@@ -1655,9 +1673,28 @@ fn find_cross_connection_duplicate(
         let name_matches = !inc_label.is_empty()
             && inc_label.chars().count() >= 4
             && inc_label == cand_provider_label;
-        // H55: Conservative privacy preservation also matches short legitimate provider labels
-        // (e.g. `HSA`, `IRA`, `CD`) while keeping the 4-character floor for automatic linking.
-        let privacy_name_matches = !inc_label.is_empty() && inc_label == cand_provider_label;
+        // H55/H131: Conservative privacy preservation also matches short legitimate provider labels
+        // (e.g. `HSA`, `IRA`, `CD`) AND historical provider aliases in `account_provider_aliases`
+        // for same-owner private accounts without broadening automatic linkage eligibility.
+        let privacy_alias_matches = if is_own_private && !inc_label.is_empty() && inc_label != cand_provider_label {
+            conn.prepare_cached(
+                "SELECT alias_name FROM account_provider_aliases WHERE account_id = ?1",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([&cand.id], |r| r.get::<_, String>(0))
+                    .ok()
+                    .map(|rows| {
+                        rows.flatten()
+                            .any(|alias| normalize_account_label(&alias) == inc_label)
+                    })
+            })
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        let privacy_name_matches = !inc_label.is_empty()
+            && (inc_label == cand_provider_label || privacy_alias_matches);
 
         let mask_matches = matches!((&inc_mask, &cand_mask), (Some(a), Some(b)) if a == b);
         let bal_close = balances_close(acct.current_balance_cents, cand.current_balance_cents);
@@ -2266,6 +2303,7 @@ async fn run_connection_sync(
                                                     acct.external_id,
                                                 ],
                                             )?;
+                                            record_account_provider_alias(conn, &target_id, &acct.name)?;
                                             claimed_dedup_targets.insert(target_id.clone());
                                             result.deduplicated_accounts += 1;
                                             if requester_can_see(&target_vis, &target_owner) {
@@ -2298,6 +2336,7 @@ async fn run_connection_sync(
                                                     acct.external_id,
                                                 ],
                                             )?;
+                                            record_account_provider_alias(conn, &target_id, &acct.name)?;
                                             claimed_dedup_targets.insert(target_id.clone());
                                             result.deduplicated_accounts += 1;
                                             if requester_can_see(&target_vis, &target_owner) {
@@ -2408,6 +2447,7 @@ async fn run_connection_sync(
                                             now_str,
                                         ],
                                     )?;
+                                    record_account_provider_alias(conn, &cand.id, &acct.name)?;
                                     result.deduplicated_accounts += 1;
                                     if requester_can_see(&cand.visibility, &cand.owner_user_id) {
                                         result.deduplicated_details.push(DeduplicatedAccountInfo {
@@ -3866,12 +3906,18 @@ async fn merge_duplicate_account(
             ));
         }
 
-        // Preserve historical provider aliases from the merged duplicate on the surviving primary (H123).
+        // Preserve historical provider aliases from the merged duplicate on the surviving primary (H123/H130).
         tx.execute(
             "INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name)
              SELECT ?1, alias_name FROM account_provider_aliases WHERE account_id = ?2",
             rusqlite::params![&primary_id, &dup_id],
         )?;
+        let dup_alias_source = if dup.cand.is_name_custom != 0 {
+            dup.cand.provider_name.as_deref().unwrap_or("")
+        } else {
+            dup.cand.provider_name.as_deref().unwrap_or(&dup.cand.name)
+        };
+        record_account_provider_alias(&tx, &primary_id, dup_alias_source)?;
 
         tx.execute("DELETE FROM accounts WHERE id = ?1", [&dup_id])?;
         tx.commit()?;

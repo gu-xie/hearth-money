@@ -8,6 +8,7 @@ import {
   clearPendingPairCode,
   clearUrlPairCode,
   isPairCodeManualOnly,
+  isValidPairCode,
   markPairCodeManualOnly,
   readPendingPairCode,
   readUrlPairCode,
@@ -403,28 +404,29 @@ export const VaultPage: React.FC = () => {
     };
   }, [isManagedCloudVault]);
 
-  // H106/H113: Once an incoming pairing code is observed while an active primary exists,
-  // persist its manual-confirm-only status across remounts/reloads so revoking the primary
-  // (in this tab or another tab) never auto-pairs it.
+  // H106/H113/H135: Once a valid incoming pairing code is observed while an active primary
+  // exists, persist its expiry-aware manual-confirm-only status across tabs and reloads so
+  // revoking the primary never auto-pairs it (while ignoring malformed URL values).
   useEffect(() => {
     if (incomingCode && activePrimary) {
       const canonical = canonicalizePairCode(incomingCode);
-      if (canonical) {
+      if (isValidPairCode(canonical)) {
         manualConfirmOnlyCodesRef.current.add(canonical);
         markPairCodeManualOnly(canonical);
       }
     }
   }, [incomingCode, activePrimary]);
 
-  // H93/H106/H113/H120: Streamlined one-click automatic pairing ONLY for unpaired Privacy Vault
-  // households after authoritative vault status has loaded. Replacing an existing primary vault
-  // (or any Managed Cloud Vault household, or a code previously seen alongside an active primary
-  // under any equivalent formatting) must never auto-confirm without explicit admin approval.
+  // H93/H106/H113/H120/H135: Streamlined one-click automatic pairing ONLY for unpaired
+  // Privacy Vault households with a structurally valid pairing code after authoritative
+  // vault status has loaded. Replacing an existing primary vault (or any Managed Cloud Vault
+  // household, or a code previously seen alongside an active primary under any equivalent
+  // formatting) must never auto-confirm without explicit admin approval.
   useEffect(() => {
     const canonical = canonicalizePairCode(incomingCode);
     if (
       !isAdmin ||
-      !canonical ||
+      !isValidPairCode(canonical) ||
       isManagedCloudVault ||
       !hasAuthoritativeLoad ||
       loading ||

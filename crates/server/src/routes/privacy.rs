@@ -221,7 +221,7 @@ async fn reset_vault(
              DELETE FROM asset_links;
              DELETE FROM connection_account_links;
              DELETE FROM account_provider_aliases;
-             DELETE FROM retired_pending_promotions;
+             DELETE FROM statement_promoted_pending;
              DELETE FROM transaction_tags;
              UPDATE transactions SET transfer_pair_id = NULL, parent_transaction_id = NULL;
              DELETE FROM transactions;

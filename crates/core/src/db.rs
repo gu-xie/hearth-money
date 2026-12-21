@@ -262,6 +262,16 @@ impl Database {
                  INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name)
                  VALUES (NEW.id, LOWER(TRIM(NEW.provider_name)));
              END;
+             CREATE TRIGGER IF NOT EXISTS trg_accounts_record_legacy_provider_alias_upd
+             BEFORE UPDATE OF provider_name ON accounts
+             WHEN OLD.provider_name IS NULL
+               AND OLD.is_name_custom = 0
+               AND (OLD.connection_id IS NOT NULL OR OLD.is_manual = 0)
+               AND TRIM(OLD.name) != ''
+             BEGIN
+                 INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name)
+                 VALUES (OLD.id, LOWER(TRIM(OLD.name)));
+             END;
              CREATE TRIGGER IF NOT EXISTS trg_accounts_record_provider_alias_upd
              AFTER UPDATE OF provider_name ON accounts
              WHEN NEW.provider_name IS NOT NULL AND TRIM(NEW.provider_name) != ''
@@ -273,8 +283,25 @@ impl Database {
              SELECT id, LOWER(TRIM(provider_name))
              FROM accounts
              WHERE provider_name IS NOT NULL AND TRIM(provider_name) != '';
-             CREATE TABLE IF NOT EXISTS retired_pending_promotions (
-                 transaction_id TEXT PRIMARY KEY REFERENCES transactions(id) ON DELETE CASCADE
+             INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name)
+             SELECT id, LOWER(TRIM(name))
+             FROM accounts
+             WHERE provider_name IS NULL
+               AND is_name_custom = 0
+               AND (connection_id IS NOT NULL OR is_manual = 0)
+               AND TRIM(name) != '';
+             INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name)
+             SELECT l.account_id, LOWER(TRIM(l.source_name))
+             FROM connection_account_links l
+             JOIN accounts a ON a.id = l.account_id
+             JOIN connections c ON c.id = l.connection_id
+             WHERE l.action = 'linked'
+               AND l.account_id IS NOT NULL
+               AND TRIM(COALESCE(l.source_name, '')) != ''
+               AND (a.visibility = 'shared' OR a.owner_user_id = c.owner_user_id);
+             CREATE TABLE IF NOT EXISTS statement_promoted_pending (
+                 transaction_id TEXT PRIMARY KEY REFERENCES transactions(id) ON DELETE CASCADE,
+                 retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1))
              );",
         )?;
 

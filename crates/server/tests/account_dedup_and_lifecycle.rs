@@ -11854,6 +11854,39 @@ VERSION:102
         StatusCode::CONFLICT,
         "Preview must reject name vs provider_alias ambiguity with 409 Conflict"
     );
+    // Also exercise stale commit rejection when an account becomes ambiguous after preview
+    let (st_ambig_commit, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/import/commit",
+        Some(&cookie_admin),
+        Some(json!({
+            "format": "ofx",
+            "rows": [{
+                "row_index": 0,
+                "posted_date": "2026-04-15",
+                "merchant_name": "H123 STALE AMBIGUOUS",
+                "category_name": "Uncategorized",
+                "account_name": "H123 Checking 9494",
+                "account_id": h123_acct_id,
+                "account_visibility": "private",
+                "amount_cents": -1200,
+                "currency": "USD",
+                "status": "new",
+                "tags": []
+            }],
+            "missing_categories": [],
+            "total_rows": 1,
+            "new_rows": 1,
+            "duplicate_rows": 0
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_ambig_commit,
+        StatusCode::CONFLICT,
+        "Commit must also reject name vs provider_alias ambiguity with 409 Conflict"
+    );
 
     // --- H124: OFX with <DTUSER> authorized_date commits cleanly without false 409;
     // stripping matched_transaction_id from a duplicate/pending_match row fails with 409 ---
@@ -12034,9 +12067,15 @@ VERSION:102
             .unwrap();
         assert_eq!(h125_rows, vec![(Some("plaid-h125-S".to_string()), 0, -2500)]);
         let remaining_retired: i64 = conn
-            .query_row("SELECT COUNT(*) FROM retired_pending_promotions", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM statement_promoted_pending spp
+                 JOIN transactions t ON t.id = spp.transaction_id
+                 WHERE t.account_id = 'a-h125'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(remaining_retired, 0, "H125: retired_pending_promotions marker must clean up once S binds");
+        assert_eq!(remaining_retired, 0, "H125: statement_promoted_pending marker must clean up once S binds");
 
         // H126 (case A: exact $50 -> $0 -> $50 same-ID settlement; case B: proportional $50 -> $0 -> $60)
         for (acct, prefix, settle_cents, expected_c1, expected_c2) in [
@@ -12218,6 +12257,775 @@ VERSION:102
         Some(0),
         "H128: Springfield Bank and Springfield FCU must never auto-deduplicate: {sync_h128_fcu}"
     );
+    // Also verify Springfield FSB never auto-deduplicates with Springfield Bank
+    feeds.lock().unwrap().insert(
+        "h128_fsb".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h128-fsb",
+                "name": "Checking 4321",
+                "currency": "USD",
+                "balance": "4400.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Springfield FSB", "domain": "" },
+                "transactions": [
+                    { "id": "h128-tx-fsb", "posted": 1739491200, "amount": "-33.00", "description": "H128 FSB TX" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h128_fsb) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Springfield FSB",
+            "credentials": { "access_url": format!("{base_url}/feed/h128_fsb") }
+        })),
+    )
+    .await;
+    let h128_fsb_conn = c_h128_fsb["id"].as_str().unwrap().to_string();
+    let (st, _, sync_h128_fsb) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h128_fsb_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        sync_h128_fsb["deduplicated_accounts"].as_u64(),
+        Some(0),
+        "H128: Springfield Bank and Springfield FSB must never auto-deduplicate: {sync_h128_fsb}"
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_astra_round24_h129_to_h134_and_m55() {
+    use hearth_connectors::reconcile::{apply_reconciliation_to_db, ReconcileConfig};
+    use hearth_connectors::ConnectorTransaction;
+
+    let (state, app, cookie_admin, cookie_member) = setup_household_with_two_users().await;
+    let feeds: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_fake_simplefin(Arc::clone(&feeds)).await;
+
+    // --- H129: Upgrading a legacy v7 Private connected account (provider_name = NULL)
+    // preserves its historical bank name even if the first post-upgrade sync renames it ---
+    let h129_conn_id: String = {
+        let (_, _, c_h129) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/connections",
+            Some(&cookie_admin),
+            Some(json!({
+                "connector_kind": "simplefin",
+                "display_name": "H129 Legacy Bank",
+                "credentials": { "access_url": format!("{base_url}/feed/h129_feed") }
+            })),
+        )
+        .await;
+        c_h129["id"].as_str().unwrap().to_string()
+    };
+    {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let admin_id: String = conn.query_row("SELECT id FROM users WHERE role = 'admin' LIMIT 1", [], |r| r.get(0)).unwrap();
+        let now = "2026-04-01T00:00:00Z";
+        // Simulate a legacy v7 account upgraded with provider_name = NULL and no aliases yet
+        conn.execute(
+            "INSERT INTO accounts (id, connection_id, external_id, owner_user_id, visibility, name, provider_name, is_name_custom, account_type, institution_name, mask, currency, current_balance_cents, is_manual, is_hidden, created_at, updated_at)
+             VALUES ('a-h129-legacy', ?1, 'sf-h129-ext', ?2, 'private', 'H129 Legacy Checking 9191', NULL, 0, 'checking', 'H129Bank', '9191', 'USD', 200000, 0, 0, ?3, ?3)",
+            rusqlite::params![&h129_conn_id, &admin_id, now],
+        )
+        .unwrap();
+        // Run migrate() to exercise the idempotent post-migration backfill (leaving accounts.provider_name untouched!)
+        db.migrate().unwrap();
+        let prov_still_null: Option<String> = conn
+            .query_row("SELECT provider_name FROM accounts WHERE id = 'a-h129-legacy'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(prov_still_null, None, "H129: backfill must not mutate accounts.provider_name (Monarch digest safety)");
+    }
+    // First post-upgrade sync changes bank product name to "H129 Modern Checking 9191"
+    feeds.lock().unwrap().insert(
+        "h129_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h129-ext",
+                "name": "H129 Modern Checking 9191",
+                "currency": "USD",
+                "balance": "2000.00",
+                "balance-date": 1739664000,
+                "org": { "name": "H129Bank", "domain": "h129bank.example" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h129_conn_id}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    // Older OFX statement naming "H129 Legacy Checking 9191" MUST still resolve to Private a-h129-legacy!
+    let ofx_h129 = r#"OFXHEADER:100
+DATA:OFXSGML
+VERSION:102
+<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>USD
+<BANKACCTFROM><ACCTID>H129 Legacy Checking 9191</BANKACCTFROM>
+<BANKTRANLIST>
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20260415<TRNAMT>-88.00<FITID>H129-1<NAME>H129 LEGACY PRIVATE TX</STMTTRN>
+</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"#;
+    let (st, _, preview_h129) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/import/preview",
+        Some(&cookie_admin),
+        Some(json!({ "format": "ofx", "content": ofx_h129 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "H129 preview failed: {preview_h129}");
+    assert_eq!(preview_h129["rows"][0]["account_id"].as_str(), Some("a-h129-legacy"));
+    assert_eq!(preview_h129["rows"][0]["account_visibility"].as_str(), Some("private"));
+    let (st, _, _) = send_json(&app, Method::POST, "/api/v1/import/commit", Some(&cookie_admin), Some(preview_h129)).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, member_txs_h129) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_member), None).await;
+    assert!(!member_txs_h129.to_string().contains("H129 LEGACY PRIVATE TX"));
+
+    // --- H130: Secondary-feed provider names (including before a secondary rename) resolve Private statements ---
+    feeds.lock().unwrap().insert(
+        "h130_primary".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h130-p",
+                "name": "H130 Primary 3030",
+                "currency": "USD",
+                "balance": "3100.00",
+                "balance-date": 1739577600,
+                "org": { "name": "H130Bank", "domain": "h130bank.example" },
+                "transactions": [
+                    { "id": "h130-p1", "posted": 1739404800, "amount": "-14.00", "description": "H130 CAFE" },
+                    { "id": "h130-p2", "posted": 1739491200, "amount": "-22.00", "description": "H130 MARKET" }
+                ]
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "h130_secondary".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h130-s",
+                "name": "H130 Secondary Product 3030",
+                "currency": "USD",
+                "balance": "3100.00",
+                "balance-date": 1739577600,
+                "org": { "name": "H130Bank", "domain": "h130bank.example" },
+                "transactions": [
+                    { "id": "h130-s1", "posted": 1739404800, "amount": "-14.00", "description": "H130 CAFE" },
+                    { "id": "h130-s2", "posted": 1739491200, "amount": "-22.00", "description": "H130 MARKET" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h130_p) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H130 Primary",
+            "credentials": { "access_url": format!("{base_url}/feed/h130_primary") }
+        })),
+    )
+    .await;
+    let h130_p_conn = c_h130_p["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h130_p_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h130_p_acct: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h130_p_conn], |r| r.get(0))
+        .unwrap();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h130_p_acct}"),
+        Some(&cookie_admin),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, c_h130_s) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H130 Secondary",
+            "credentials": { "access_url": format!("{base_url}/feed/h130_secondary") }
+        })),
+    )
+    .await;
+    let h130_s_conn = c_h130_s["id"].as_str().unwrap().to_string();
+    let (st, _, res_h130_s) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h130_s_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res_h130_s["deduplicated_accounts"].as_u64(), Some(1));
+
+    // Secondary feed later renames its label too; BOTH old and new secondary labels must resolve Private primary!
+    feeds.lock().unwrap().insert(
+        "h130_secondary".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h130-s",
+                "name": "H130 Secondary Renamed 3030",
+                "currency": "USD",
+                "balance": "3100.00",
+                "balance-date": 1739664000,
+                "org": { "name": "H130Bank", "domain": "h130bank.example" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h130_s_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    for label in ["H130 Secondary Product 3030", "H130 Secondary Renamed 3030"] {
+        let ofx = format!(
+            "OFXHEADER:100\nDATA:OFXSGML\nVERSION:102\n<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>USD\n<BANKACCTFROM><ACCTID>{label}</BANKACCTFROM>\n<BANKTRANLIST>\n<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20260416<TRNAMT>-19.00<FITID>H130-{label}<NAME>H130 SECRET {label}</STMTTRN>\n</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"
+        );
+        let (st, _, prev) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/import/preview",
+            Some(&cookie_admin),
+            Some(json!({ "format": "ofx", "content": ofx })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "H130 preview failed for {label}: {prev}");
+        assert_eq!(prev["rows"][0]["account_id"].as_str(), Some(h130_p_acct.as_str()));
+        assert_eq!(prev["rows"][0]["account_visibility"].as_str(), Some("private"));
+    }
+
+    // --- H131: Historical provider aliases protect maskless Private account across bank rename during sync ---
+    feeds.lock().unwrap().insert(
+        "h131_feed_1".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h131-1",
+                "name": "Checking",
+                "currency": "USD",
+                "balance": "1000.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Second Bank", "domain": "" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (_, _, c_h131_1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H131 Second Bank 1",
+            "credentials": { "access_url": format!("{base_url}/feed/h131_feed_1") }
+        })),
+    )
+    .await;
+    let h131_conn1 = c_h131_1["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h131_conn1}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h131_acct1: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h131_conn1], |r| r.get(0))
+        .unwrap();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h131_acct1}"),
+        Some(&cookie_admin),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Bank renames the maskless Private account from "Checking" to "Everyday Checking"
+    feeds.lock().unwrap().insert(
+        "h131_feed_1".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h131-1",
+                "name": "Everyday Checking",
+                "currency": "USD",
+                "balance": "1000.00",
+                "balance-date": 1739664000,
+                "org": { "name": "Second Bank", "domain": "" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h131_conn1}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Another same-owner connection later reports old label "Checking" with 0 overlapping txs -> MUST stay Private!
+    feeds.lock().unwrap().insert(
+        "h131_feed_2".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h131-2",
+                "name": "Checking",
+                "currency": "USD",
+                "balance": "920.00",
+                "balance-date": 1739664000,
+                "org": { "name": "Second Bank", "domain": "" },
+                "transactions": [
+                    { "id": "h131-secret", "posted": 1739664000, "amount": "-80.00", "description": "H131 PRIVATE PHARMACY" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_h131_2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H131 Second Bank 2",
+            "credentials": { "access_url": format!("{base_url}/feed/h131_feed_2") }
+        })),
+    )
+    .await;
+    let h131_conn2 = c_h131_2["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h131_conn2}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h131_vis2: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT visibility FROM accounts WHERE connection_id = ?1", [&h131_conn2], |r| r.get(0))
+        .unwrap();
+    assert_eq!(h131_vis2, "private", "H131: historical provider alias must keep renamed maskless account Private");
+    let (_, _, member_txs_h131) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_member), None).await;
+    assert!(!member_txs_h131.to_string().contains("H131 PRIVATE PHARMACY"));
+
+    // --- H132, H133, H134: Reconciliation provenance, consistent retired scoring, zeroed Monarch diff-ID settlement ---
+    {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let admin_id: String = conn.query_row("SELECT id FROM users WHERE role = 'admin' LIMIT 1", [], |r| r.get(0)).unwrap();
+        let now = "2026-04-20T00:00:00Z";
+        conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, created_at, updated_at)
+             VALUES ('a-h132',    ?1, 'shared', 'H132 Card',  'Chase', 'credit', 'USD', -2500, 0, 0, 0, ?2, ?2),
+                    ('a-h133-ab', ?1, 'shared', 'H133AB Card','Chase', 'credit', 'USD', -2500, 0, 0, 0, ?2, ?2),
+                    ('a-h133-ba', ?1, 'shared', 'H133BA Card','Chase', 'credit', 'USD', -2500, 0, 0, 0, ?2, ?2),
+                    ('a-h134',    ?1, 'shared', 'H134 Card',  'Chase', 'credit', 'USD', -5000, 0, 0, 0, ?2, ?2)",
+            rusqlite::params![&admin_id, now],
+        )
+        .unwrap();
+
+        // H132: Ordinary bank-posted transaction reported in `removed_external_ids` MUST NOT become
+        // a settlement candidate that gets overwritten by a different purchase within 5 days!
+        apply_reconciliation_to_db(
+            conn,
+            "a-h132",
+            &[ConnectorTransaction {
+                external_id: Some("bank-h132-posted1".to_string()),
+                account_external_id: "a-h132".to_string(),
+                posted_date: "2026-04-20".to_string(),
+                authorized_date: None,
+                amount_cents: -2500,
+                currency: "USD".to_string(),
+                raw_name: "HARBOR GRILL".to_string(),
+                merchant_name: "Harbor Grill".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: Some("original posted dinner".to_string()),
+                tags: vec![],
+            }],
+            &[],
+            &ReconcileConfig::default(),
+        )
+        .unwrap();
+        // Bank reports removed=[bank-h132-posted1], then a different $30 purchase 2 days later
+        apply_reconciliation_to_db(
+            conn,
+            "a-h132",
+            &[],
+            &["bank-h132-posted1".to_string()],
+            &ReconcileConfig::default(),
+        )
+        .unwrap();
+        let s_h132 = apply_reconciliation_to_db(
+            conn,
+            "a-h132",
+            &[ConnectorTransaction {
+                external_id: Some("bank-h132-posted2".to_string()),
+                account_external_id: "a-h132".to_string(),
+                posted_date: "2026-04-22".to_string(),
+                authorized_date: None,
+                amount_cents: -3000,
+                currency: "USD".to_string(),
+                raw_name: "HARBOR GRILL".to_string(),
+                merchant_name: "Harbor Grill".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            }],
+            &[],
+            &ReconcileConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(s_h132.inserted, 1, "H132: different purchase after ordinary posted removal must insert separately: {s_h132:?}");
+        assert_eq!(s_h132.promoted_pending, 0, "H132: ordinary removed posted row must not be overwritten");
+        let h132_rows: Vec<(Option<String>, i64, String)> = conn
+            .prepare("SELECT external_id, amount_cents, notes FROM transactions WHERE account_id = 'a-h132' ORDER BY posted_date ASC")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            h132_rows,
+            vec![
+                (Some("bank-h132-posted1".to_string()), -2500, "original posted dinner".to_string()),
+                (Some("bank-h132-posted2".to_string()), -3000, "".to_string()),
+            ]
+        );
+
+        // H133: On a retired $25 statement-promoted pending row, an exact same-day $25 settlement
+        // MUST beat a weaker shifted-date $30 purchase in BOTH incoming orders!
+        for (acct, exact_first) in [("a-h133-ab", true), ("a-h133-ba", false)] {
+            // 1. Pending $25 -> 2. Statement promotion -> 3. Bank removes P
+            apply_reconciliation_to_db(
+                conn,
+                acct,
+                &[ConnectorTransaction {
+                    external_id: Some("plaid-h133-P".to_string()),
+                    account_external_id: acct.to_string(),
+                    posted_date: "2026-04-20".to_string(),
+                    authorized_date: None,
+                    amount_cents: -2500,
+                    currency: "USD".to_string(),
+                    raw_name: "NOODLE HOUSE".to_string(),
+                    merchant_name: "Noodle House".to_string(),
+                    is_pending: true,
+                    category_hint: None,
+                    notes: Some("exact dinner note".to_string()),
+                    tags: vec![],
+                }],
+                &[],
+                &ReconcileConfig::default(),
+            )
+            .unwrap();
+            apply_reconciliation_to_db(
+                conn,
+                acct,
+                &[ConnectorTransaction {
+                    external_id: None,
+                    account_external_id: acct.to_string(),
+                    posted_date: "2026-04-20".to_string(),
+                    authorized_date: None,
+                    amount_cents: -2500,
+                    currency: "USD".to_string(),
+                    raw_name: "NOODLE HOUSE".to_string(),
+                    merchant_name: "Noodle House".to_string(),
+                    is_pending: false,
+                    category_hint: None,
+                    notes: None,
+                    tags: vec![],
+                }],
+                &[],
+                &ReconcileConfig::default(),
+            )
+            .unwrap();
+            apply_reconciliation_to_db(conn, acct, &[], &["plaid-h133-P".to_string()], &ReconcileConfig::default()).unwrap();
+
+            // 4. Sync delivers BOTH exact same-day $25 settlement AND next-day $30 purchase
+            let exact_25 = ConnectorTransaction {
+                external_id: Some("plaid-h133-S25".to_string()),
+                account_external_id: acct.to_string(),
+                posted_date: "2026-04-20".to_string(),
+                authorized_date: None,
+                amount_cents: -2500,
+                currency: "USD".to_string(),
+                raw_name: "NOODLE HOUSE".to_string(),
+                merchant_name: "Noodle House".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            };
+            let shifted_30 = ConnectorTransaction {
+                external_id: Some("plaid-h133-S30".to_string()),
+                account_external_id: acct.to_string(),
+                posted_date: "2026-04-21".to_string(),
+                authorized_date: None,
+                amount_cents: -3000,
+                currency: "USD".to_string(),
+                raw_name: "NOODLE HOUSE".to_string(),
+                merchant_name: "Noodle House".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            };
+            let batch = if exact_first {
+                vec![exact_25, shifted_30]
+            } else {
+                vec![shifted_30, exact_25]
+            };
+            let s_h133 = apply_reconciliation_to_db(conn, acct, &batch, &[], &ReconcileConfig::default()).unwrap();
+            assert_eq!(s_h133.promoted_pending, 1, "H133 ({acct}): exact settlement must claim retired row: {s_h133:?}");
+            assert_eq!(s_h133.inserted, 1, "H133 ({acct}): next-day $30 must insert separately: {s_h133:?}");
+            let rows: Vec<(Option<String>, i64, String)> = conn
+                .prepare("SELECT external_id, amount_cents, notes FROM transactions WHERE account_id = ?1 ORDER BY external_id ASC")
+                .unwrap()
+                .query_map([acct], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                rows,
+                vec![
+                    (Some("plaid-h133-S25".to_string()), -2500, "exact dinner note".to_string()),
+                    (Some("plaid-h133-S30".to_string()), -3000, "".to_string()),
+                ],
+                "H133 ({acct}): exact $25 must inherit user note regardless of order: {rows:?}"
+            );
+        }
+
+        // H134: $50 Monarch split ($30/$20) -> bind pending P -> modify P to $0 ->
+        // settle under DIFFERENT external_id S with removed=[P] -> 1 parent (ext=S) + exact $30/$20!
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, external_id, fingerprint, posted_date, amount_cents, currency, raw_name, merchant_name, notes, is_pending, is_reviewed, is_hidden, is_transfer, parent_transaction_id, user_locked_category, created_at, updated_at)
+             VALUES ('p-h134',  'a-h134', NULL, 'fp-h134',   '2026-04-20', -5000, 'USD', 'MONARCH BISTRO', 'Monarch Bistro', '', 0, 1, 1, 0, NULL,     0, ?1, ?1),
+                    ('c1-h134', 'a-h134', NULL, 'fp-h134-1', '2026-04-20', -3000, 'USD', 'MONARCH BISTRO', 'Monarch Bistro', 'entree', 0, 1, 0, 0, 'p-h134', 0, ?1, ?1),
+                    ('c2-h134', 'a-h134', NULL, 'fp-h134-2', '2026-04-20', -2000, 'USD', 'MONARCH BISTRO', 'Monarch Bistro', 'dessert', 0, 1, 0, 0, 'p-h134', 0, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO monarch_transaction_links (account_id, source_key, transaction_id) VALUES ('a-h134', 'm-h134', 'p-h134')",
+            [],
+        )
+        .unwrap();
+        apply_reconciliation_to_db(
+            conn,
+            "a-h134",
+            &[ConnectorTransaction {
+                external_id: Some("plaid-h134-P".to_string()),
+                account_external_id: "a-h134".to_string(),
+                posted_date: "2026-04-20".to_string(),
+                authorized_date: None,
+                amount_cents: -5000,
+                currency: "USD".to_string(),
+                raw_name: "MONARCH BISTRO".to_string(),
+                merchant_name: "Monarch Bistro".to_string(),
+                is_pending: true,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            }],
+            &[],
+            &ReconcileConfig::default(),
+        )
+        .unwrap();
+        apply_reconciliation_to_db(
+            conn,
+            "a-h134",
+            &[ConnectorTransaction {
+                external_id: Some("plaid-h134-P".to_string()),
+                account_external_id: "a-h134".to_string(),
+                posted_date: "2026-04-20".to_string(),
+                authorized_date: None,
+                amount_cents: 0,
+                currency: "USD".to_string(),
+                raw_name: "MONARCH BISTRO".to_string(),
+                merchant_name: "Monarch Bistro".to_string(),
+                is_pending: true,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            }],
+            &[],
+            &ReconcileConfig::default(),
+        )
+        .unwrap();
+        let s_h134 = apply_reconciliation_to_db(
+            conn,
+            "a-h134",
+            &[ConnectorTransaction {
+                external_id: Some("plaid-h134-S".to_string()),
+                account_external_id: "a-h134".to_string(),
+                posted_date: "2026-04-21".to_string(),
+                authorized_date: Some("2026-04-20".to_string()),
+                amount_cents: -5000,
+                currency: "USD".to_string(),
+                raw_name: "MONARCH BISTRO".to_string(),
+                merchant_name: "Monarch Bistro".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            }],
+            &["plaid-h134-P".to_string()],
+            &ReconcileConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(s_h134.inserted, 0, "H134: different-ID settlement after $0 auth must not duplicate: {s_h134:?}");
+        assert_eq!(s_h134.promoted_pending, 1, "H134: must promote zeroed Monarch pending row to S");
+        let root_rows_h134: Vec<(String, Option<String>, i64, i32)> = conn
+            .prepare("SELECT id, external_id, amount_cents, is_pending FROM transactions WHERE account_id = 'a-h134' AND parent_transaction_id IS NULL")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(root_rows_h134, vec![("p-h134".to_string(), Some("plaid-h134-S".to_string()), -5000, 0)]);
+        let child_rows_h134: Vec<(String, i64, i32)> = conn
+            .prepare("SELECT id, amount_cents, is_pending FROM transactions WHERE parent_transaction_id = 'p-h134' ORDER BY id ASC")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            child_rows_h134,
+            vec![("c1-h134".to_string(), -3000, 0), ("c2-h134".to_string(), -2000, 0)],
+            "H134: split children must restore exact $30/$20 on different-ID settlement"
+        );
+    }
+
+    // --- M55: Commit strictly rejects unbound duplicate/pending_match rows, duplicate missing matched_transaction_id,
+    // and resolved rows missing account_visibility ---
+    let (st_dup_unbound, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/import/commit",
+        Some(&cookie_admin),
+        Some(json!({
+            "format": "ofx",
+            "rows": [{
+                "row_index": 0,
+                "posted_date": "2026-04-20",
+                "merchant_name": "M55 UNBOUND DUP",
+                "category_name": "Uncategorized",
+                "account_name": "M55 Ghost Account",
+                "amount_cents": -1000,
+                "currency": "USD",
+                "status": "duplicate",
+                "tags": []
+            }],
+            "missing_categories": [],
+            "total_rows": 1,
+            "new_rows": 0,
+            "duplicate_rows": 1
+        })),
+    )
+    .await;
+    assert_eq!(st_dup_unbound, StatusCode::CONFLICT, "M55: unbound duplicate row must return 409");
+
+    let (st_pend_unbound, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/import/commit",
+        Some(&cookie_admin),
+        Some(json!({
+            "format": "ofx",
+            "rows": [{
+                "row_index": 0,
+                "posted_date": "2026-04-20",
+                "merchant_name": "M55 UNBOUND PEND",
+                "category_name": "Uncategorized",
+                "account_name": "M55 Ghost Pending Account",
+                "amount_cents": -1500,
+                "currency": "USD",
+                "status": "pending_match",
+                "tags": []
+            }],
+            "missing_categories": [],
+            "total_rows": 1,
+            "new_rows": 1,
+            "duplicate_rows": 0
+        })),
+    )
+    .await;
+    assert_eq!(st_pend_unbound, StatusCode::CONFLICT, "M55: unbound pending_match row must return 409 instead of creating Shared account");
+    let ghost_acct_count: i64 = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT COUNT(*) FROM accounts WHERE name = 'M55 Ghost Pending Account'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ghost_acct_count, 0);
+
+    // Resolved duplicate missing matched_transaction_id AND resolved new row missing account_visibility
+    let (st_dup_noid, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/import/commit",
+        Some(&cookie_admin),
+        Some(json!({
+            "format": "ofx",
+            "rows": [{
+                "row_index": 0,
+                "posted_date": "2026-04-20",
+                "merchant_name": "M55 NO MATCH ID",
+                "category_name": "Uncategorized",
+                "account_name": "H132 Card",
+                "account_id": "a-h132",
+                "account_visibility": "shared",
+                "amount_cents": -2500,
+                "currency": "USD",
+                "status": "duplicate",
+                "tags": []
+            }],
+            "missing_categories": [],
+            "total_rows": 1,
+            "new_rows": 0,
+            "duplicate_rows": 1
+        })),
+    )
+    .await;
+    assert_eq!(st_dup_noid, StatusCode::CONFLICT, "M55: duplicate row missing matched_transaction_id must return 409");
+
+    let (st_novis, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/import/commit",
+        Some(&cookie_admin),
+        Some(json!({
+            "format": "ofx",
+            "rows": [{
+                "row_index": 0,
+                "posted_date": "2026-04-20",
+                "merchant_name": "M55 NO VIS",
+                "category_name": "Uncategorized",
+                "account_name": "H132 Card",
+                "account_id": "a-h132",
+                "amount_cents": -1100,
+                "currency": "USD",
+                "status": "new",
+                "tags": []
+            }],
+            "missing_categories": [],
+            "total_rows": 1,
+            "new_rows": 1,
+            "duplicate_rows": 0
+        })),
+    )
+    .await;
+    assert_eq!(st_novis, StatusCode::CONFLICT, "M55: resolved account row missing account_visibility must return 409");
 
     server_handle.abort();
 }

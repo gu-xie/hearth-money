@@ -301,6 +301,13 @@ pub fn amount_matches_pending(
     false
 }
 
+struct ReconcileContext<'a> {
+    imported: &'a HashSet<String>,
+    removed_external_ids: &'a HashSet<&'a str>,
+    promoted_pending: &'a HashMap<String, bool>,
+    monarch_snapshots: &'a HashMap<String, (String, i64)>,
+}
+
 /// Plans multi-stage reconciliation for a batch of incoming transactions against existing
 /// transactions on `account_id` without mutating any database state.
 pub fn plan_reconciliation(
@@ -309,15 +316,17 @@ pub fn plan_reconciliation(
     incoming: &[ConnectorTransaction],
     config: &ReconcileConfig,
 ) -> ReconcilePlan {
-    plan_with_imports(
-        account_id,
-        existing,
-        incoming,
-        config,
-        &HashSet::new(),
-        &HashSet::new(),
-        &HashSet::new(),
-    )
+    let empty_imported = HashSet::new();
+    let empty_removed = HashSet::new();
+    let empty_promoted = HashMap::new();
+    let empty_snapshots = HashMap::new();
+    let ctx = ReconcileContext {
+        imported: &empty_imported,
+        removed_external_ids: &empty_removed,
+        promoted_pending: &empty_promoted,
+        monarch_snapshots: &empty_snapshots,
+    };
+    plan_with_imports(account_id, existing, incoming, config, &ctx)
 }
 
 fn plan_with_imports(
@@ -325,10 +334,12 @@ fn plan_with_imports(
     existing: &[Transaction],
     incoming: &[ConnectorTransaction],
     config: &ReconcileConfig,
-    imported: &HashSet<String>,
-    removed_external_ids: &HashSet<&str>,
-    retired_promotions: &HashSet<String>,
+    ctx: &ReconcileContext<'_>,
 ) -> ReconcilePlan {
+    let imported = ctx.imported;
+    let removed_external_ids = ctx.removed_external_ids;
+    let promoted_pending = ctx.promoted_pending;
+    let monarch_snapshots = ctx.monarch_snapshots;
     // Index once. A bank refresh after importing years of history must not
     // fingerprint the whole ledger again for every new charge.
     let mut by_date_amount: HashMap<_, Vec<&Transaction>> = HashMap::new();
@@ -584,15 +595,21 @@ fn plan_with_imports(
                     .external_id
                     .as_deref()
                     .is_some_and(|id| removed_external_ids.contains(id));
-                let is_retired_promo = !ex.is_pending
+                // H132: Only rows with proven ID-less statement-promotion provenance in
+                // `statement_promoted_pending` are eligible for posted-row settlement handoff
+                // (never ordinary bank-posted transactions reported in `removed`).
+                let is_same_batch_promoted_handoff =
+                    !ex.is_pending && ext_in_removed && promoted_pending.contains_key(&ex.id);
+                let is_prior_batch_retired_handoff = !ex.is_pending
                     && ex.external_id.is_none()
-                    && retired_promotions.contains(&ex.id);
-                // H118/H125: Also treat a statement-promoted posted row whose retained pending
-                // `external_id` was removed (either in this batch or a prior sync batch) as
-                // eligible for provider-settlement handoff (`PromotePending` -> binds `S`).
-                let is_rem = ext_in_removed || is_retired_promo;
+                    && promoted_pending.get(&ex.id) == Some(&true);
+                let is_rem = (ex.is_pending && ext_in_removed)
+                    || is_same_batch_promoted_handoff
+                    || is_prior_batch_retired_handoff;
                 right_is_removed.push(is_rem);
-                right_ext_in_removed.push(ext_in_removed);
+                right_ext_in_removed.push(
+                    (ex.is_pending && ext_in_removed) || is_same_batch_promoted_handoff,
+                );
                 right_same_state_idx
                     .entry((
                         ex.is_pending,
@@ -607,6 +624,18 @@ fn plan_with_imports(
                         .entry((ex.currency.as_str(), ex.posted_date.as_str()))
                         .or_default()
                         .push(j);
+                    // H134: Also index zeroed Monarch pending rows under their original
+                    // snapshotted posted_date so a different-ID settlement within window finds them.
+                    if ex.is_pending && ex.amount_cents == 0 {
+                        if let Some((snap_date, snap_amt)) = monarch_snapshots.get(&ex.id) {
+                            if *snap_amt != 0 && snap_date.as_str() != ex.posted_date.as_str() {
+                                right_pending_by_curr_date
+                                    .entry((ex.currency.as_str(), snap_date.as_str()))
+                                    .or_default()
+                                    .push(j);
+                            }
+                        }
+                    }
                     right_pending_by_curr
                         .entry(ex.currency.as_str())
                         .or_default()
@@ -639,6 +668,7 @@ fn plan_with_imports(
                 let inc = &incoming[*row];
 
                 // 1. Same-state edges (pending<->pending non-removed, posted<->unbound posted).
+                let inc_has_ext = inc.external_id.as_deref().is_some_and(|s| !s.is_empty());
                 if let Some(cands) = right_same_state_idx.get(&(
                     inc.is_pending,
                     inc.posted_date.as_str(),
@@ -647,7 +677,13 @@ fn plan_with_imports(
                 )) {
                     for &j in cands {
                         let ex = right_rows[j];
-                        if right_ext_in_removed[j] {
+                        // H133: For retired/removed settlement handoff rows receiving an
+                        // identified bank settlement, score ALL candidates (same-day and
+                        // shifted-date) consistently in the PromotePending tier below so an
+                        // exact same-day settlement always beats a weaker shifted-date purchase.
+                        if right_ext_in_removed[j]
+                            || (!inc.is_pending && inc_has_ext && right_is_removed[j])
+                        {
                             continue;
                         }
                         // Never collapse two distinct active provider IDs (H85/H88).
@@ -727,22 +763,44 @@ fn plan_with_imports(
                         cand_indices.extend_from_slice(js);
                     }
 
-                    let inc_has_ext = inc.external_id.as_deref().is_some_and(|s| !s.is_empty());
                     for j in cand_indices {
                         let ex = right_rows[j];
-                        // H125: Only a provider-identified bank settlement may claim an already-posted
-                        // retired pending promotion via cross-day promotion; an ID-less statement import
-                        // should match same-day via SameStateSkip instead.
+                        // H125/H132: Only a provider-identified bank settlement may claim an
+                        // already-posted retired pending promotion via cross-day promotion; an
+                        // ID-less statement import matches same-day via SameStateSkip instead.
                         if !ex.is_pending && !inc_has_ext {
                             continue;
                         }
-                        let Some(day_diff) = days_between(&ex.posted_date, &inc.posted_date) else {
-                            continue;
+                        // H134: When a Monarch pending transaction was temporarily modified to $0,
+                        // evaluate an identified bank settlement against its snapshotted historical
+                        // amount and date from `monarch_pending_history` so settling under a new ID
+                        // rebinds cleanly instead of inserting a duplicate alongside restoration.
+                        let zero_monarch_snap = if ex.is_pending && ex.amount_cents == 0 && inc_has_ext {
+                            monarch_snapshots
+                                .get(&ex.id)
+                                .filter(|(_, snap_amt)| *snap_amt != 0)
+                        } else {
+                            None
+                        };
+                        let eff_date: &str = zero_monarch_snap
+                            .map(|(d, _)| d.as_str())
+                            .unwrap_or(ex.posted_date.as_str());
+                        let eff_amount: i64 = zero_monarch_snap
+                            .map(|(_, a)| *a)
+                            .unwrap_or(ex.amount_cents);
+                        let day_diff = match (
+                            days_between(&ex.posted_date, &inc.posted_date),
+                            days_between(eff_date, &inc.posted_date),
+                        ) {
+                            (Some(a), Some(b)) => a.min(b),
+                            (Some(a), None) => a,
+                            (None, Some(b)) => b,
+                            (None, None) => continue,
                         };
                         if day_diff > config.pending_date_window_days {
                             continue;
                         }
-                        if !amount_matches_pending(ex.amount_cents, inc.amount_cents, config) {
+                        if !amount_matches_pending(eff_amount, inc.amount_cents, config) {
                             continue;
                         }
                         let sim = merchant_similarity(&ex.merchant_name, &inc.merchant_name)
@@ -753,13 +811,14 @@ fn plan_with_imports(
                             continue;
                         }
                         let is_removed = right_is_removed[j];
-                        let exact_amount_match = ex.amount_cents == inc.amount_cents;
+                        let exact_amount_match = eff_amount == inc.amount_cents;
                         let auth_date_matches = inc.authorized_date.as_deref().is_some_and(|a| {
                             a == ex.posted_date.as_str()
+                                || a == eff_date
                                 || ex.authorized_date.as_deref().is_some_and(|ea| a == ea)
                         });
-                        let posted_on_or_after =
-                            inc.posted_date.as_str() >= ex.posted_date.as_str();
+                        let posted_on_or_after = inc.posted_date.as_str() >= ex.posted_date.as_str()
+                            || inc.posted_date.as_str() >= eff_date;
                         let base: i128 = if is_removed {
                             250_000_000_000
                         } else {
@@ -1100,29 +1159,38 @@ pub fn apply_reconciliation_to_db(
         )?
         .query_map([account_id], |r| r.get(0))?
         .collect::<Result<HashSet<String>, _>>()?;
-    let retired_promotions: HashSet<String> = conn
+    let promoted_pending: HashMap<String, bool> = conn
         .prepare_cached(
-            "SELECT r.transaction_id
-             FROM retired_pending_promotions r
-             JOIN transactions t ON t.id = r.transaction_id
-             WHERE t.account_id = ?1 AND t.external_id IS NULL",
+            "SELECT spp.transaction_id, spp.retired
+             FROM statement_promoted_pending spp
+             JOIN transactions t ON t.id = spp.transaction_id
+             WHERE t.account_id = ?1",
         )?
-        .query_map([account_id], |r| r.get(0))?
-        .collect::<Result<HashSet<String>, _>>()?;
+        .query_map([account_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)? != 0)))?
+        .collect::<Result<HashMap<String, bool>, _>>()?;
+    let monarch_snapshots: HashMap<String, (String, i64)> = conn
+        .prepare_cached(
+            "SELECT h.transaction_id, h.posted_date, h.amount_cents
+             FROM monarch_pending_history h
+             JOIN transactions t ON t.id = h.transaction_id
+             WHERE t.account_id = ?1",
+        )?
+        .query_map([account_id], |r| {
+            Ok((r.get::<_, String>(0)?, (r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))
+        })?
+        .collect::<Result<HashMap<String, (String, i64)>, _>>()?;
     let removed_set: HashSet<&str> = removed_external_ids
         .iter()
         .map(String::as_str)
         .filter(|s| !s.is_empty())
         .collect();
-    let plan = plan_with_imports(
-        account_id,
-        &existing,
-        incoming,
-        config,
-        &imported,
-        &removed_set,
-        &retired_promotions,
-    );
+    let ctx = ReconcileContext {
+        imported: &imported,
+        removed_external_ids: &removed_set,
+        promoted_pending: &promoted_pending,
+        monarch_snapshots: &monarch_snapshots,
+    };
+    let plan = plan_with_imports(account_id, &existing, incoming, config, &ctx);
     let mut summary = plan.summary;
     let now = Utc::now().to_rfc3339();
 
@@ -1457,7 +1525,7 @@ pub fn apply_reconciliation_to_db(
                     .is_some_and(|s| !s.is_empty())
                 {
                     conn.prepare_cached(
-                        "DELETE FROM retired_pending_promotions WHERE transaction_id = ?1",
+                        "DELETE FROM statement_promoted_pending WHERE transaction_id = ?1",
                     )?
                     .execute([existing_id])?;
                     conn.prepare_cached(
@@ -1472,6 +1540,23 @@ pub fn apply_reconciliation_to_db(
                 existing_id,
                 fingerprint,
             } => {
+                // H132: Record explicit provenance when an ID-less statement import promotes
+                // a bank-backed pending row (`is_pending = 1` with non-empty `external_id`)
+                // so only proven statement promotions qualify for later settlement handoff.
+                let is_statement_promotion = decision
+                    .incoming
+                    .external_id
+                    .as_deref()
+                    .is_none_or(|s| s.is_empty())
+                    && conn
+                        .query_row(
+                            "SELECT is_pending = 1 AND external_id IS NOT NULL AND TRIM(external_id) != ''
+                             FROM transactions WHERE id = ?1",
+                            [existing_id],
+                            |r| r.get::<_, bool>(0),
+                        )
+                        .optional()?
+                        .unwrap_or(false);
                 // Promote pending -> posted while strictly preserving user category_id,
                 // notes, tag_ids, splits (parent_transaction_id children), is_reviewed,
                 // and user_locked_category!
@@ -1499,6 +1584,13 @@ pub fn apply_reconciliation_to_db(
                         existing_id,
                     ],
                 )?;
+                if is_statement_promotion {
+                    conn.prepare_cached(
+                        "INSERT OR IGNORE INTO statement_promoted_pending (transaction_id, retired)
+                         VALUES (?1, 0)",
+                    )?
+                    .execute([existing_id])?;
+                }
                 let mut visited = HashSet::new();
                 rebalance_split_tree(
                     conn,
@@ -1509,8 +1601,8 @@ pub fn apply_reconciliation_to_db(
                     &now,
                     &mut visited,
                 )?;
-                // H87/H125: Invalidate any manual `create` op and clear any retired pending
-                // handoff marker once a provider ID is bound via pending promotion.
+                // H87/H125/H132: Invalidate any manual `create` op and clear any statement
+                // promotion handoff marker once a provider ID is bound via pending promotion.
                 if decision
                     .incoming
                     .external_id
@@ -1518,7 +1610,7 @@ pub fn apply_reconciliation_to_db(
                     .is_some_and(|s| !s.is_empty())
                 {
                     conn.prepare_cached(
-                        "DELETE FROM retired_pending_promotions WHERE transaction_id = ?1",
+                        "DELETE FROM statement_promoted_pending WHERE transaction_id = ?1",
                     )?
                     .execute([existing_id])?;
                     conn.prepare_cached(
@@ -1567,7 +1659,7 @@ pub fn apply_reconciliation_to_db(
                         )?.execute(rusqlite::params![bank_id, now, existing_id, account_id, decision.incoming.is_pending, decision.incoming.authorized_date])?;
                         if bound_rows > 0 {
                             conn.prepare_cached(
-                                "DELETE FROM retired_pending_promotions WHERE transaction_id = ?1",
+                                "DELETE FROM statement_promoted_pending WHERE transaction_id = ?1",
                             )?
                             .execute([existing_id])?;
                             // H119: Propagate `is_pending` immediately to split descendants too.
@@ -1626,7 +1718,7 @@ pub fn apply_reconciliation_to_db(
                         ])?;
                         if bound_rows > 0 {
                             conn.prepare_cached(
-                                "DELETE FROM retired_pending_promotions WHERE transaction_id = ?1",
+                                "DELETE FROM statement_promoted_pending WHERE transaction_id = ?1",
                             )?
                             .execute([existing_id])?;
                             conn.prepare_cached(
@@ -1688,16 +1780,18 @@ pub fn apply_reconciliation_to_db(
             rusqlite::params![account_id, rem_ext_id],
         )?;
         summary.removed += deleted;
-        // H125: If `rem_ext_id` belonged to a pending authorization that a statement import
-        // already promoted to posted (`is_pending = 0`), detach the retired pending ID and
-        // mark the row in `retired_pending_promotions` so a subsequent sync batch carrying
-        // the posted settlement `S` (even on a shifted settlement date without `authorized_date`)
-        // matches and rebinds cleanly.
+        // H125/H132: ONLY if `rem_ext_id` belonged to a PROVEN statement-promoted pending
+        // authorization (`statement_promoted_pending`), detach the retired pending ID and mark
+        // `retired = 1` so a subsequent sync batch carrying the posted settlement `S` matches
+        // and rebinds cleanly. Ordinary removed posted transactions are never detached or turned
+        // into settlement candidates.
         if deleted == 0 && !incoming_ext_ids.contains(rem_ext_id.as_str()) {
             let detached_ids: Vec<String> = {
                 let mut stmt = conn.prepare_cached(
-                    "SELECT id FROM transactions
-                     WHERE account_id = ?1 AND external_id = ?2 AND is_pending = 0",
+                    "SELECT t.id
+                     FROM transactions t
+                     JOIN statement_promoted_pending spp ON spp.transaction_id = t.id
+                     WHERE t.account_id = ?1 AND t.external_id = ?2 AND t.is_pending = 0",
                 )?;
                 let rows = stmt
                     .query_map(rusqlite::params![account_id, rem_ext_id], |r| r.get(0))?
@@ -1712,7 +1806,7 @@ pub fn apply_reconciliation_to_db(
                 )?
                 .execute(rusqlite::params![&tx_id, now])?;
                 conn.prepare_cached(
-                    "INSERT OR IGNORE INTO retired_pending_promotions (transaction_id) VALUES (?1)",
+                    "UPDATE statement_promoted_pending SET retired = 1 WHERE transaction_id = ?1",
                 )?
                 .execute([&tx_id])?;
             }

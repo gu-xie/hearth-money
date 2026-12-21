@@ -397,6 +397,22 @@ async fn commit_import(
     // accounts, or transactions so renamed/swapped Private->Shared accounts fail closed (409).
     let mut validated_targets: Vec<Option<String>> = Vec::with_capacity(preview.rows.len());
     for row in &preview.rows {
+        // M55: Strictly validate row status and required account/transaction bindings upfront
+        // before grouping so unbound `duplicate` / `pending_match` rows can never silently skip
+        // or create a Shared account, and resolved rows always carry a visibility binding.
+        if !matches!(row.status.as_str(), "new" | "duplicate" | "pending_match") {
+            return Err(ApiError::bad_request(format!(
+                "Invalid import preview row status '{}'.",
+                row.status
+            )));
+        }
+        if (row.status == "duplicate" || row.status == "pending_match")
+            && (row.account_id.is_none() || row.matched_transaction_id.is_none())
+        {
+            return Err(ApiError::conflict(
+                "Import preview is missing required account or matched transaction bindings. Preview again before committing.",
+            ));
+        }
         let acct_name = if row.account_name.trim().is_empty() {
             "Imported Account".to_string()
         } else {
@@ -443,13 +459,17 @@ async fn commit_import(
                     "Import preview targets an account that is no longer accessible.",
                 ));
             }
-            // H109: Reject if the target account's visibility changed since preview (e.g. Private -> Shared).
-            if let Some(ref expected_vis) = row.account_visibility {
-                if vis != *expected_vis {
-                    return Err(ApiError::conflict(
-                        "Import preview is stale because a target account's visibility changed. Preview again before committing.",
-                    ));
-                }
+            // H109/M55: Require the visibility binding for resolved target accounts and reject
+            // if the target account's visibility changed since preview (e.g. Private -> Shared).
+            let Some(ref expected_vis) = row.account_visibility else {
+                return Err(ApiError::conflict(
+                    "Import preview is missing target account visibility binding. Preview again before committing.",
+                ));
+            };
+            if vis != *expected_vis {
+                return Err(ApiError::conflict(
+                    "Import preview is stale because a target account's visibility changed. Preview again before committing.",
+                ));
             }
             let has_historical_alias: bool = conn.query_row(
                 "SELECT EXISTS(
@@ -617,10 +637,12 @@ async fn commit_import(
 
         let acct_id = if let Some(id) = target_id_opt {
             id
-        } else if is_preview_dup {
-            skipped_duplicates += 1;
-            continue;
         } else {
+            if row.status != "new" {
+                return Err(ApiError::conflict(
+                    "Import preview row cannot create a new account without status 'new'. Preview again before committing.",
+                ));
+            }
             let acct_lower = acct_name.to_ascii_lowercase();
             if let Some(id) = created_acct_by_lower.get(&acct_lower) {
                 id.clone()

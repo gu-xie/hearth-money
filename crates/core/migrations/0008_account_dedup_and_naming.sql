@@ -42,6 +42,17 @@ BEGIN
     VALUES (NEW.id, LOWER(TRIM(NEW.provider_name)));
 END;
 
+CREATE TRIGGER IF NOT EXISTS trg_accounts_record_legacy_provider_alias_upd
+BEFORE UPDATE OF provider_name ON accounts
+WHEN OLD.provider_name IS NULL
+  AND OLD.is_name_custom = 0
+  AND (OLD.connection_id IS NOT NULL OR OLD.is_manual = 0)
+  AND TRIM(OLD.name) != ''
+BEGIN
+    INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name)
+    VALUES (OLD.id, LOWER(TRIM(OLD.name)));
+END;
+
 CREATE TRIGGER IF NOT EXISTS trg_accounts_record_provider_alias_upd
 AFTER UPDATE OF provider_name ON accounts
 WHEN NEW.provider_name IS NOT NULL AND TRIM(NEW.provider_name) != ''
@@ -55,8 +66,31 @@ SELECT id, LOWER(TRIM(provider_name))
 FROM accounts
 WHERE provider_name IS NOT NULL AND TRIM(provider_name) != '';
 
--- Tracks statement-promoted posted rows whose pending external_id was explicitly
--- removed by a prior bank sync so a subsequent settlement batch rebinds cleanly (H125).
-CREATE TABLE IF NOT EXISTS retired_pending_promotions (
-    transaction_id TEXT PRIMARY KEY REFERENCES transactions(id) ON DELETE CASCADE
+-- Backfill legacy pre-v8 connected account names without mutating `accounts`
+-- so Monarch rollback digests over `accounts` remain intact (H129).
+INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name)
+SELECT id, LOWER(TRIM(name))
+FROM accounts
+WHERE provider_name IS NULL
+  AND is_name_custom = 0
+  AND (connection_id IS NOT NULL OR is_manual = 0)
+  AND TRIM(name) != '';
+
+-- Backfill eligible linked secondary-feed provider names (H130).
+INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name)
+SELECT l.account_id, LOWER(TRIM(l.source_name))
+FROM connection_account_links l
+JOIN accounts a ON a.id = l.account_id
+JOIN connections c ON c.id = l.connection_id
+WHERE l.action = 'linked'
+  AND l.account_id IS NOT NULL
+  AND TRIM(COALESCE(l.source_name, '')) != ''
+  AND (a.visibility = 'shared' OR a.owner_user_id = c.owner_user_id);
+
+-- Tracks proven ID-less statement promotions of pending bank transactions (`retired = 0`
+-- while still holding pending external_id `P`; `retired = 1` once a bank sync removes `P`
+-- and detaches external_id so a subsequent settlement `S` rebinds cleanly — H125/H132).
+CREATE TABLE IF NOT EXISTS statement_promoted_pending (
+    transaction_id TEXT PRIMARY KEY REFERENCES transactions(id) ON DELETE CASCADE,
+    retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1))
 );
