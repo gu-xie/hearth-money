@@ -219,6 +219,7 @@ async fn reset_vault(
              DELETE FROM monarch_transaction_links;
              DELETE FROM monarch_account_links;
              DELETE FROM asset_links;
+             DELETE FROM privacy_marker_aliases;
              DELETE FROM connection_account_links;
              DELETE FROM account_provider_aliases;
              DELETE FROM statement_promoted_pending;

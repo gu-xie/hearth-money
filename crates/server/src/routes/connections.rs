@@ -610,6 +610,24 @@ async fn separate_connection_link(
         } else {
             "user_separated"
         };
+        if next_reason == "user_separated_private" {
+            // H136/M57: Preserve this link's own historical provider aliases on the separated
+            // privacy marker before removing them from the former primary account.
+            tx.execute(
+                "INSERT OR IGNORE INTO privacy_marker_aliases (connection_id, external_id, alias_name)
+                 SELECT source_connection_id, source_external_id, alias_name
+                 FROM account_provider_aliases
+                 WHERE source_connection_id = ?1 AND source_external_id = ?2",
+                rusqlite::params![&id, ext_id],
+            )?;
+        }
+        // M57: Remove secondary-link aliases from the former primary so materializing the
+        // separated secondary account never creates permanent statement-import ambiguity.
+        tx.execute(
+            "DELETE FROM account_provider_aliases
+             WHERE source_connection_id = ?1 AND source_external_id = ?2",
+            rusqlite::params![&id, ext_id],
+        )?;
         let n = tx.execute(
             "UPDATE connection_account_links
              SET action = 'separate', account_id = NULL, match_reason = ?1, updated_at = ?2
@@ -753,6 +771,22 @@ async fn delete_connection(
                    WHERE a.connection_id = ?2 AND l.action = 'linked'
                )",
             rusqlite::params![&now, &id],
+        )?;
+        // H136: Copy historical provider aliases of purged Private accounts onto surviving
+        // same-owner secondary markers before ON DELETE CASCADE removes them.
+        tx.execute(
+            "INSERT OR IGNORE INTO privacy_marker_aliases (connection_id, external_id, alias_name)
+             SELECT l.connection_id, l.external_id, apa.alias_name
+             FROM connection_account_links l
+             JOIN accounts a ON a.id = l.account_id
+             JOIN connections c ON c.id = l.connection_id
+             JOIN account_provider_aliases apa ON apa.account_id = a.id
+             WHERE l.action = 'linked'
+               AND l.connection_id != ?1
+               AND a.connection_id = ?1
+               AND a.visibility = 'private'
+               AND c.owner_user_id = a.owner_user_id",
+            [&id],
         )?;
         // Preserve detached `retained_private` markers on surviving same-owner connections BEFORE
         // ON DELETE CASCADE deletes the purged private accounts, so a subsequent sync of the
@@ -1439,20 +1473,24 @@ fn candidate_provider_identity(cand: &DedupCandidate) -> (Option<String>, String
     (mask, label)
 }
 
-/// Records a provider-reported account name into `account_provider_aliases` for statement
-/// resolution and conservative same-owner privacy preservation (H130/H131).
+/// Records a provider-reported account name into `account_provider_aliases` with optional
+/// secondary-link provenance (`source_connection_id`, `source_external_id`) so separating a
+/// secondary feed cleanly detaches secondary-only aliases (H130/H131/M57).
 fn record_account_provider_alias(
     conn: &rusqlite::Connection,
     account_id: &str,
     raw_name: &str,
+    source_connection_id: &str,
+    source_external_id: &str,
 ) -> rusqlite::Result<()> {
     let normalized = raw_name.trim().to_ascii_lowercase();
     if normalized.is_empty() {
         return Ok(());
     }
     conn.execute(
-        "INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name) VALUES (?1, ?2)",
-        rusqlite::params![account_id, normalized],
+        "INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name, source_connection_id, source_external_id)
+         VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![account_id, normalized, source_connection_id, source_external_id],
     )?;
     Ok(())
 }
@@ -1760,6 +1798,8 @@ fn find_cross_connection_duplicate(
     {
         let mut marker_stmt = conn.prepare(
             "SELECT l.connection_id,
+                    l.external_id,
+                    l.account_id,
                     l.source_name,
                     COALESCE(NULLIF(TRIM(l.source_institution), ''), a.institution_name),
                     l.source_mask
@@ -1772,13 +1812,20 @@ fn find_cross_connection_duplicate(
                  OR (l.action = 'linked' AND a.visibility = 'private' AND a.owner_user_id = ?1)
                )",
         )?;
-        type PrivacyMarkerRow = (String, Option<String>, Option<String>, Option<String>);
+        type PrivacyMarkerRow = (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
         let markers: Vec<PrivacyMarkerRow> = marker_stmt
             .query_map([&record.owner_user_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        for (marker_conn_id, src_name, src_inst, src_mask) in markers {
+        for (marker_conn_id, marker_ext_id, marker_acct_id, src_name, src_inst, src_mask) in markers {
             let inst_str = src_inst.as_deref().unwrap_or("");
             let inst_matches = institutions_match(inst_str, &acct.institution_name);
             let inst_ok = same_connection_privacy_inst_matches(inst_str, &acct.institution_name);
@@ -1795,8 +1842,48 @@ fn find_cross_connection_duplicate(
                 }
             }
             let marker_label = normalize_account_label(src_name.as_deref().unwrap_or(""));
+            // H136: Consult historical provider aliases preserved on detached privacy markers
+            // (and live linked Private accounts) so a renamed then deleted maskless Private
+            // account still protects its former provider labels.
+            let marker_alias_ok = if !inc_label.is_empty() && inc_label != marker_label {
+                let detached_hit = conn
+                    .prepare_cached(
+                        "SELECT alias_name FROM privacy_marker_aliases
+                         WHERE connection_id = ?1 AND external_id = ?2",
+                    )
+                    .ok()
+                    .and_then(|mut s| {
+                        s.query_map(rusqlite::params![&marker_conn_id, &marker_ext_id], |r| {
+                            r.get::<_, String>(0)
+                        })
+                        .ok()
+                        .map(|rows| {
+                            rows.flatten()
+                                .any(|alias| normalize_account_label(&alias) == inc_label)
+                        })
+                    })
+                    .unwrap_or(false);
+                detached_hit
+                    || marker_acct_id.as_deref().is_some_and(|aid| {
+                        conn.prepare_cached(
+                            "SELECT alias_name FROM account_provider_aliases WHERE account_id = ?1",
+                        )
+                        .ok()
+                        .and_then(|mut s| {
+                            s.query_map([aid], |r| r.get::<_, String>(0))
+                                .ok()
+                                .map(|rows| {
+                                    rows.flatten()
+                                        .any(|alias| normalize_account_label(&alias) == inc_label)
+                                })
+                        })
+                        .unwrap_or(false)
+                    })
+            } else {
+                false
+            };
             let mask_ok = matches!((&inc_mask, &marker_mask), (Some(a), Some(b)) if a == b);
-            let name_ok = !inc_label.is_empty() && inc_label == marker_label;
+            let name_ok = !inc_label.is_empty() && (inc_label == marker_label || marker_alias_ok);
             // H122: Match compact institution keys (e.g. generic `First Bank` or domain fallback)
             // for detached privacy link markers identically to materialized private accounts.
             let compact_src = compact_institution_key(inst_str);
@@ -2273,6 +2360,11 @@ async fn run_connection_sync(
                                         // Target was deleted or became private to another user:
                                         // invalidate stale link without disclosing anything and sync separately.
                                         conn.execute(
+                                            "DELETE FROM account_provider_aliases
+                                             WHERE source_connection_id = ?1 AND source_external_id = ?2",
+                                            rusqlite::params![record.id, acct.external_id],
+                                        )?;
+                                        conn.execute(
                                             "DELETE FROM connection_account_links
                                              WHERE connection_id = ?1 AND external_id = ?2",
                                             rusqlite::params![record.id, acct.external_id],
@@ -2303,7 +2395,13 @@ async fn run_connection_sync(
                                                     acct.external_id,
                                                 ],
                                             )?;
-                                            record_account_provider_alias(conn, &target_id, &acct.name)?;
+                                            record_account_provider_alias(
+                                                conn,
+                                                &target_id,
+                                                &acct.name,
+                                                &record.id,
+                                                &acct.external_id,
+                                            )?;
                                             claimed_dedup_targets.insert(target_id.clone());
                                             result.deduplicated_accounts += 1;
                                             if requester_can_see(&target_vis, &target_owner) {
@@ -2336,7 +2434,13 @@ async fn run_connection_sync(
                                                     acct.external_id,
                                                 ],
                                             )?;
-                                            record_account_provider_alias(conn, &target_id, &acct.name)?;
+                                            record_account_provider_alias(
+                                                conn,
+                                                &target_id,
+                                                &acct.name,
+                                                &record.id,
+                                                &acct.external_id,
+                                            )?;
                                             claimed_dedup_targets.insert(target_id.clone());
                                             result.deduplicated_accounts += 1;
                                             if requester_can_see(&target_vis, &target_owner) {
@@ -2447,7 +2551,13 @@ async fn run_connection_sync(
                                             now_str,
                                         ],
                                     )?;
-                                    record_account_provider_alias(conn, &cand.id, &acct.name)?;
+                                    record_account_provider_alias(
+                                        conn,
+                                        &cand.id,
+                                        &acct.name,
+                                        &record.id,
+                                        &acct.external_id,
+                                    )?;
                                     result.deduplicated_accounts += 1;
                                     if requester_can_see(&cand.visibility, &cand.owner_user_id) {
                                         result.deduplicated_details.push(DeduplicatedAccountInfo {
@@ -3906,18 +4016,26 @@ async fn merge_duplicate_account(
             ));
         }
 
-        // Preserve historical provider aliases from the merged duplicate on the surviving primary (H123/H130).
+        // Preserve historical provider aliases from the merged duplicate on the surviving primary (H123/H130/M57).
+        // Tag merged aliases with the duplicate's linked connection provenance if it was converted
+        // into a secondary link so a later Separate cleanly detaches them.
+        let (dup_src_conn, dup_src_ext) = match (&dup.cand.connection_id, &dup.external_id) {
+            (Some(c), Some(e)) if linked_conn.is_some() => (c.as_str(), e.as_str()),
+            _ => ("", ""),
+        };
         tx.execute(
-            "INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name)
-             SELECT ?1, alias_name FROM account_provider_aliases WHERE account_id = ?2",
-            rusqlite::params![&primary_id, &dup_id],
+            "INSERT OR IGNORE INTO account_provider_aliases (account_id, alias_name, source_connection_id, source_external_id)
+             SELECT ?1, alias_name, CASE WHEN source_connection_id != '' THEN source_connection_id ELSE ?3 END,
+                    CASE WHEN source_connection_id != '' THEN source_external_id ELSE ?4 END
+             FROM account_provider_aliases WHERE account_id = ?2",
+            rusqlite::params![&primary_id, &dup_id, dup_src_conn, dup_src_ext],
         )?;
         let dup_alias_source = if dup.cand.is_name_custom != 0 {
             dup.cand.provider_name.as_deref().unwrap_or("")
         } else {
             dup.cand.provider_name.as_deref().unwrap_or(&dup.cand.name)
         };
-        record_account_provider_alias(&tx, &primary_id, dup_alias_source)?;
+        record_account_provider_alias(&tx, &primary_id, dup_alias_source, dup_src_conn, dup_src_ext)?;
 
         tx.execute("DELETE FROM accounts WHERE id = ?1", [&dup_id])?;
         tx.commit()?;

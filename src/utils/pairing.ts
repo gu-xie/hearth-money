@@ -1,5 +1,8 @@
 const PENDING_PAIR_CODE_KEY = "hearth_pending_pair_code";
-const MANUAL_CONFIRM_PAIR_CODES_KEY = "hearth_manual_confirm_pair_codes";
+const LEGACY_MANUAL_CONFIRM_PAIR_CODES_KEY = "hearth_manual_confirm_pair_codes";
+// H139: Independently keyed per canonical code so concurrent tabs writing different codes
+// can never clobber each other via a racy read-modify-write of a shared JSON blob.
+const MANUAL_CONFIRM_PAIR_CODE_PREFIX = "hearth_manual_confirm_pair_code:";
 // Covers the Cloud Worker's 10-minute PAIRING_TTL_MS with generous clock-skew margin (H135).
 const MANUAL_CONFIRM_TTL_MS = 30 * 60 * 1000;
 const PAIR_CODE_PATTERN = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
@@ -37,6 +40,25 @@ function getStorageBackend(kind: "localStorage" | "sessionStorage"): Storage | n
   }
 }
 
+/**
+ * M59: Verify a single storage backend supports a full write -> read-back -> remove round-trip
+ * so split read-only / write-only backends can never falsely authorize automatic pairing.
+ */
+function isBackendRoundTripCapable(kind: "localStorage" | "sessionStorage"): boolean {
+  const store = getStorageBackend(kind);
+  if (!store) return false;
+  try {
+    const probeKey = "__hearth_pair_storage_probe__";
+    const probeVal = String(Date.now());
+    store.setItem(probeKey, probeVal);
+    const readBack = store.getItem(probeKey);
+    store.removeItem(probeKey);
+    return readBack === probeVal;
+  } catch {
+    return false;
+  }
+}
+
 export function readUrlPairCode(): string {
   if (typeof window === "undefined") return "";
   const hashQuery = window.location.hash.split("?")[1] ?? "";
@@ -67,52 +89,76 @@ export function clearUrlPairCode(): void {
   }
 }
 
-/**
- * H127/H135/M56: Read expiry-aware manual-confirm-only pairing guards from `localStorage`
- * and `sessionStorage`, acquiring each backend inside its own guarded block and pruning
- * only genuinely expired entries so live guards are never evicted during a code's lifetime.
- */
-function readManualOnlyState(now: number): {
-  entries: Record<string, number>;
-  accessibleBackends: number;
-} {
-  const entries: Record<string, number> = {};
-  let accessibleBackends = 0;
+function pairCodeKey(normalized: string): string {
+  return `${MANUAL_CONFIRM_PAIR_CODE_PREFIX}${normalized}`;
+}
 
-  const mergeBackend = (kind: "localStorage" | "sessionStorage") => {
-    const store = getStorageBackend(kind);
-    if (!store) return;
-    try {
-      const raw = store.getItem(MANUAL_CONFIRM_PAIR_CODES_KEY);
-      accessibleBackends += 1;
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as unknown;
-      if (Array.isArray(parsed)) {
-        // Legacy array format compatibility
-        for (const item of parsed) {
-          if (typeof item !== "string") continue;
-          const norm = canonicalizePairCode(item);
-          if (isValidPairCode(norm)) {
-            entries[norm] = Math.max(entries[norm] ?? 0, now + MANUAL_CONFIRM_TTL_MS);
-          }
-        }
-      } else if (parsed && typeof parsed === "object") {
-        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-          const norm = canonicalizePairCode(k);
-          if (!isValidPairCode(norm)) continue;
-          if (typeof v === "number" && Number.isFinite(v) && v > now) {
-            entries[norm] = Math.max(entries[norm] ?? 0, v);
-          }
+function pruneExpiredKeys(store: Storage, now: number): void {
+  try {
+    const expired: string[] = [];
+    for (let i = 0; i < store.length; i += 1) {
+      const k = store.key(i);
+      if (!k || !k.startsWith(MANUAL_CONFIRM_PAIR_CODE_PREFIX)) continue;
+      const raw = store.getItem(k);
+      const exp = raw ? Number(raw) : NaN;
+      if (!Number.isFinite(exp) || exp <= now) {
+        expired.push(k);
+      }
+    }
+    for (const k of expired) {
+      store.removeItem(k);
+    }
+  } catch {
+    // Ignore restricted enumeration or cleanup failures
+  }
+}
+
+function hasLiveGuardInBackend(
+  kind: "localStorage" | "sessionStorage",
+  normalized: string,
+  now: number,
+): boolean {
+  const store = getStorageBackend(kind);
+  if (!store) return false;
+  try {
+    const key = pairCodeKey(normalized);
+    const direct = store.getItem(key);
+    if (direct !== null) {
+      const exp = Number(direct);
+      if (Number.isFinite(exp) && exp > now) {
+        return true;
+      }
+      try {
+        store.removeItem(key);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+    // Backwards compatibility with legacy shared-object / array key if present.
+    const legacyRaw = store.getItem(LEGACY_MANUAL_CONFIRM_PAIR_CODES_KEY);
+    if (!legacyRaw) return false;
+    const parsed = JSON.parse(legacyRaw) as unknown;
+    if (Array.isArray(parsed)) {
+      return parsed.some(
+        (item) => typeof item === "string" && canonicalizePairCode(item) === normalized,
+      );
+    }
+    if (parsed && typeof parsed === "object") {
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (
+          canonicalizePairCode(k) === normalized &&
+          typeof v === "number" &&
+          Number.isFinite(v) &&
+          v > now
+        ) {
+          return true;
         }
       }
-    } catch {
-      // Ignore corrupt payload or restricted read on this backend
     }
-  };
-
-  mergeBackend("localStorage");
-  mergeBackend("sessionStorage");
-  return { entries, accessibleBackends };
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export function markPairCodeManualOnly(code: string): void {
@@ -121,31 +167,18 @@ export function markPairCodeManualOnly(code: string): void {
   // H135: Reject malformed URL values before recording so junk inputs never consume storage.
   if (!isValidPairCode(normalized)) return;
   const now = Date.now();
-  const { entries } = readManualOnlyState(now);
-  entries[normalized] = Math.max(entries[normalized] ?? 0, now + MANUAL_CONFIRM_TTL_MS);
-  const serialized = JSON.stringify(entries);
+  const expiresAt = String(now + MANUAL_CONFIRM_TTL_MS);
+  const key = pairCodeKey(normalized);
 
   for (const kind of ["localStorage", "sessionStorage"] as const) {
     const store = getStorageBackend(kind);
     if (!store) continue;
+    pruneExpiredKeys(store, now);
     try {
-      store.setItem(MANUAL_CONFIRM_PAIR_CODES_KEY, serialized);
+      store.setItem(key, expiresAt);
     } catch {
       // Ignore storage write errors in restricted environments
     }
-  }
-}
-
-function isStorageWritable(kind: "localStorage" | "sessionStorage"): boolean {
-  const store = getStorageBackend(kind);
-  if (!store) return false;
-  try {
-    const probeKey = "__hearth_pair_storage_probe__";
-    store.setItem(probeKey, "1");
-    store.removeItem(probeKey);
-    return true;
-  } catch {
-    return false;
   }
 }
 
@@ -154,12 +187,14 @@ export function isPairCodeManualOnly(code: string): boolean {
   const normalized = canonicalizePairCode(code);
   // Fail closed on malformed codes.
   if (!isValidPairCode(normalized)) return true;
-  const { entries, accessibleBackends } = readManualOnlyState(Date.now());
-  if (Object.prototype.hasOwnProperty.call(entries, normalized)) return true;
-  // M56: Fail closed when neither localStorage nor sessionStorage is readable and writable
-  // so auto-pairing can never bypass manual confirmation in restricted storage environments.
-  if (accessibleBackends === 0) return true;
-  if (!isStorageWritable("localStorage") && !isStorageWritable("sessionStorage")) return true;
+  const now = Date.now();
+  // Check both backends independently so a throwing getter on one never prevents reading the other.
+  if (hasLiveGuardInBackend("localStorage", normalized, now)) return true;
+  if (hasLiveGuardInBackend("sessionStorage", normalized, now)) return true;
+  // M59: Cross-tab guard persistence requires `localStorage` itself to support a full
+  // write -> read-back -> remove round-trip; session-only, read-only, write-only, or
+  // blocked storage fails closed so auto-pairing never bypasses manual confirmation.
+  if (!isBackendRoundTripCapable("localStorage")) return true;
   return false;
 }
 

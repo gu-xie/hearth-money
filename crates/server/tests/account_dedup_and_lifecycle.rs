@@ -13029,3 +13029,541 @@ VERSION:102
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn test_astra_round25_h136_to_h138_and_m57_m58() {
+    use hearth_connectors::reconcile::{apply_reconciliation_to_db, ReconcileConfig};
+    use hearth_connectors::ConnectorTransaction;
+
+    let (state, app, cookie_admin, cookie_member) = setup_household_with_two_users().await;
+    let feeds: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_fake_simplefin(Arc::clone(&feeds)).await;
+
+    // --- H136: Historical Private aliases survive account deletion on detached privacy markers ---
+    feeds.lock().unwrap().insert(
+        "h136_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h136-1",
+                "name": "Checking",
+                "currency": "USD",
+                "balance": "1000.00",
+                "balance-date": 1739577600,
+                "org": { "name": "Third Bank", "domain": "" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (_, _, c_h136) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "H136 Third Bank",
+            "credentials": { "access_url": format!("{base_url}/feed/h136_feed") }
+        })),
+    )
+    .await;
+    let h136_conn = c_h136["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h136_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h136_acct: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&h136_conn], |r| r.get(0))
+        .unwrap();
+    let (st, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/accounts/{h136_acct}"),
+        Some(&cookie_admin),
+        Some(json!({ "visibility": "private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Bank renames the maskless Private account from "Checking" to "Everyday Checking"
+    feeds.lock().unwrap().insert(
+        "h136_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h136-1",
+                "name": "Everyday Checking",
+                "currency": "USD",
+                "balance": "1000.00",
+                "balance-date": 1739664000,
+                "org": { "name": "Third Bank", "domain": "" },
+                "transactions": []
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h136_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Delete the renamed Private account -> detached privacy marker MUST preserve historical "Checking" alias!
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/accounts/{h136_acct}"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Replacement external ID on the feed reports old label "Checking" with 0 overlapping txs -> MUST stay Private!
+    feeds.lock().unwrap().insert(
+        "h136_feed".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-h136-2-replaced",
+                "name": "Checking",
+                "currency": "USD",
+                "balance": "910.00",
+                "balance-date": 1739750400,
+                "org": { "name": "Third Bank", "domain": "" },
+                "transactions": [
+                    { "id": "h136-secret", "posted": 1739750400, "amount": "-90.00", "description": "H136 PRIVATE SPECIALIST" }
+                ]
+            }]
+        }),
+    );
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{h136_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h136_vis_new: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT visibility FROM accounts WHERE connection_id = ?1", [&h136_conn], |r| r.get(0))
+        .unwrap();
+    assert_eq!(h136_vis_new, "private", "H136: deleted renamed Private account must keep historical alias on marker");
+    let (_, _, member_txs_h136) = send_json(&app, Method::GET, "/api/v1/transactions", Some(&cookie_member), None).await;
+    assert!(!member_txs_h136.to_string().contains("H136 PRIVATE SPECIALIST"));
+
+    // --- M57: Separating a secondary feed detaches its secondary-only alias from the former primary ---
+    feeds.lock().unwrap().insert(
+        "m57_primary".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-m57-p",
+                "name": "M57 Primary 5757",
+                "currency": "USD",
+                "balance": "2000.00",
+                "balance-date": 1739577600,
+                "org": { "name": "M57Bank", "domain": "m57bank.example" },
+                "transactions": [
+                    { "id": "m57-p1", "posted": 1739404800, "amount": "-11.00", "description": "M57 BAKERY" },
+                    { "id": "m57-p2", "posted": 1739491200, "amount": "-22.00", "description": "M57 DELI" }
+                ]
+            }]
+        }),
+    );
+    feeds.lock().unwrap().insert(
+        "m57_secondary".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [{
+                "id": "sf-m57-s",
+                "name": "M57 Secondary Label 5757",
+                "currency": "USD",
+                "balance": "2000.00",
+                "balance-date": 1739577600,
+                "org": { "name": "M57Bank", "domain": "m57bank.example" },
+                "transactions": [
+                    { "id": "m57-s1", "posted": 1739404800, "amount": "-11.00", "description": "M57 BAKERY" },
+                    { "id": "m57-s2", "posted": 1739491200, "amount": "-22.00", "description": "M57 DELI" }
+                ]
+            }]
+        }),
+    );
+    let (_, _, c_m57_p) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "M57 Primary",
+            "credentials": { "access_url": format!("{base_url}/feed/m57_primary") }
+        })),
+    )
+    .await;
+    let m57_p_conn = c_m57_p["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{m57_p_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, c_m57_s) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "M57 Secondary",
+            "credentials": { "access_url": format!("{base_url}/feed/m57_secondary") }
+        })),
+    )
+    .await;
+    let m57_s_conn = c_m57_s["id"].as_str().unwrap().to_string();
+    let (st, _, res_m57_s) = send_json(&app, Method::POST, &format!("/api/v1/connections/{m57_s_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res_m57_s["deduplicated_accounts"].as_u64(), Some(1));
+
+    // Separate the secondary feed and sync to materialize its own account
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{m57_s_conn}/links/separate"),
+        Some(&cookie_admin),
+        Some(json!({ "external_id": "sf-m57-s" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/connections/{m57_s_conn}/sync"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let m57_s_acct: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM accounts WHERE connection_id = ?1", [&m57_s_conn], |r| r.get(0))
+        .unwrap();
+
+    // Importing an OFX statement naming "M57 Secondary Label 5757" MUST resolve cleanly to m57_s_acct (NO 409 ambiguity!)
+    let ofx_m57 = r#"OFXHEADER:100
+DATA:OFXSGML
+VERSION:102
+<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>USD
+<BANKACCTFROM><ACCTID>M57 Secondary Label 5757</BANKACCTFROM>
+<BANKTRANLIST>
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20260419<TRNAMT>-35.00<FITID>M57-1<NAME>M57 CLEAN IMPORT</STMTTRN>
+</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"#;
+    let (st_m57_prev, _, prev_m57) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/import/preview",
+        Some(&cookie_admin),
+        Some(json!({ "format": "ofx", "content": ofx_m57 })),
+    )
+    .await;
+    assert_eq!(st_m57_prev, StatusCode::OK, "M57: separated secondary alias must not conflict on former primary: {prev_m57}");
+    assert_eq!(prev_m57["rows"][0]["account_id"].as_str(), Some(m57_s_acct.as_str()));
+
+    // --- H137 & H138: Same-ID unchanged bank confirmation clears provenance; stale pending replay preserves statement confirmation ---
+    {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let admin_id: String = conn.query_row("SELECT id FROM users WHERE role = 'admin' LIMIT 1", [], |r| r.get(0)).unwrap();
+        let now = "2026-04-20T00:00:00Z";
+        conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, created_at, updated_at)
+             VALUES ('a-h137', ?1, 'shared', 'H137 Card', 'Chase', 'credit', 'USD', -2500, 0, 0, 0, ?2, ?2),
+                    ('a-h138', ?1, 'shared', 'H138 Card', 'Chase', 'credit', 'USD', -2500, 0, 0, 0, ?2, ?2)",
+            rusqlite::params![&admin_id, now],
+        )
+        .unwrap();
+
+        // H137: Pending P -> Statement promotes P -> Unchanged bank posted confirmation for P -> Later removal of P + new $30 purchase
+        apply_reconciliation_to_db(
+            conn,
+            "a-h137",
+            &[ConnectorTransaction {
+                external_id: Some("plaid-h137-P".to_string()),
+                account_external_id: "a-h137".to_string(),
+                posted_date: "2026-04-20".to_string(),
+                authorized_date: None,
+                amount_cents: -2500,
+                currency: "USD".to_string(),
+                raw_name: "PIER BISTRO".to_string(),
+                merchant_name: "Pier Bistro".to_string(),
+                is_pending: true,
+                category_hint: None,
+                notes: Some("h137 note".to_string()),
+                tags: vec![],
+            }],
+            &[],
+            &ReconcileConfig::default(),
+        )
+        .unwrap();
+        apply_reconciliation_to_db(
+            conn,
+            "a-h137",
+            &[ConnectorTransaction {
+                external_id: None,
+                account_external_id: "a-h137".to_string(),
+                posted_date: "2026-04-20".to_string(),
+                authorized_date: None,
+                amount_cents: -2500,
+                currency: "USD".to_string(),
+                raw_name: "PIER BISTRO".to_string(),
+                merchant_name: "Pier Bistro".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            }],
+            &[],
+            &ReconcileConfig::default(),
+        )
+        .unwrap();
+        // Bank confirms EXACT same P as posted with identical date/amount/raw_name (ExactExternalId -> SkipDuplicate)
+        apply_reconciliation_to_db(
+            conn,
+            "a-h137",
+            &[ConnectorTransaction {
+                external_id: Some("plaid-h137-P".to_string()),
+                account_external_id: "a-h137".to_string(),
+                posted_date: "2026-04-20".to_string(),
+                authorized_date: None,
+                amount_cents: -2500,
+                currency: "USD".to_string(),
+                raw_name: "PIER BISTRO".to_string(),
+                merchant_name: "Pier Bistro".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            }],
+            &[],
+            &ReconcileConfig::default(),
+        )
+        .unwrap();
+        // Now bank later removes P, then posts an unrelated $30 purchase 2 days later -> MUST NOT overwrite $25!
+        apply_reconciliation_to_db(conn, "a-h137", &[], &["plaid-h137-P".to_string()], &ReconcileConfig::default()).unwrap();
+        let s_h137 = apply_reconciliation_to_db(
+            conn,
+            "a-h137",
+            &[ConnectorTransaction {
+                external_id: Some("plaid-h137-new".to_string()),
+                account_external_id: "a-h137".to_string(),
+                posted_date: "2026-04-22".to_string(),
+                authorized_date: None,
+                amount_cents: -3000,
+                currency: "USD".to_string(),
+                raw_name: "PIER BISTRO".to_string(),
+                merchant_name: "Pier Bistro".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            }],
+            &[],
+            &ReconcileConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(s_h137.inserted, 1, "H137: confirmed posted P removed later must not be overwritten: {s_h137:?}");
+        assert_eq!(s_h137.promoted_pending, 0);
+
+        // H138: Statement promotes pending P -> bank replays pending P -> bank removes P -> purchase SURVIVES and later S binds!
+        apply_reconciliation_to_db(
+            conn,
+            "a-h138",
+            &[ConnectorTransaction {
+                external_id: Some("plaid-h138-P".to_string()),
+                account_external_id: "a-h138".to_string(),
+                posted_date: "2026-04-20".to_string(),
+                authorized_date: None,
+                amount_cents: -2500,
+                currency: "USD".to_string(),
+                raw_name: "CEDAR KITCHEN".to_string(),
+                merchant_name: "Cedar Kitchen".to_string(),
+                is_pending: true,
+                category_hint: None,
+                notes: Some("h138 preserved note".to_string()),
+                tags: vec![],
+            }],
+            &[],
+            &ReconcileConfig::default(),
+        )
+        .unwrap();
+        apply_reconciliation_to_db(
+            conn,
+            "a-h138",
+            &[ConnectorTransaction {
+                external_id: None,
+                account_external_id: "a-h138".to_string(),
+                posted_date: "2026-04-20".to_string(),
+                authorized_date: None,
+                amount_cents: -2500,
+                currency: "USD".to_string(),
+                raw_name: "CEDAR KITCHEN".to_string(),
+                merchant_name: "Cedar Kitchen".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            }],
+            &[],
+            &ReconcileConfig::default(),
+        )
+        .unwrap();
+        // Stale pending replay for P -> MUST stay posted and keep provenance!
+        apply_reconciliation_to_db(
+            conn,
+            "a-h138",
+            &[ConnectorTransaction {
+                external_id: Some("plaid-h138-P".to_string()),
+                account_external_id: "a-h138".to_string(),
+                posted_date: "2026-04-20".to_string(),
+                authorized_date: None,
+                amount_cents: -2500,
+                currency: "USD".to_string(),
+                raw_name: "CEDAR KITCHEN".to_string(),
+                merchant_name: "Cedar Kitchen".to_string(),
+                is_pending: true,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            }],
+            &[],
+            &ReconcileConfig::default(),
+        )
+        .unwrap();
+        // Removal-only batch for P -> MUST NOT delete the statement-confirmed purchase!
+        apply_reconciliation_to_db(conn, "a-h138", &[], &["plaid-h138-P".to_string()], &ReconcileConfig::default()).unwrap();
+        let survived_h138: Vec<(Option<String>, i32, String)> = conn
+            .prepare("SELECT external_id, is_pending, notes FROM transactions WHERE account_id = 'a-h138'")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            survived_h138,
+            vec![(None, 0, "h138 preserved note".to_string())],
+            "H138: statement-confirmed purchase must survive pending replay + removal"
+        );
+        // Subsequent settlement S binds cleanly with zero duplicate!
+        let s_h138 = apply_reconciliation_to_db(
+            conn,
+            "a-h138",
+            &[ConnectorTransaction {
+                external_id: Some("plaid-h138-S".to_string()),
+                account_external_id: "a-h138".to_string(),
+                posted_date: "2026-04-21".to_string(),
+                authorized_date: None,
+                amount_cents: -2500,
+                currency: "USD".to_string(),
+                raw_name: "CEDAR KITCHEN".to_string(),
+                merchant_name: "Cedar Kitchen".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            }],
+            &[],
+            &ReconcileConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(s_h138.inserted, 0, "H138: settlement S must rebind surviving row cleanly: {s_h138:?}");
+    }
+
+    // --- M58: Delete + Undo preserves statement_promoted_pending provenance ---
+    let m58_acct_id: String = {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let admin_id: String = conn.query_row("SELECT id FROM users WHERE role = 'admin' LIMIT 1", [], |r| r.get(0)).unwrap();
+        let now = "2026-04-20T00:00:00Z";
+        conn.execute(
+            "INSERT INTO connections (id, owner_user_id, connector_kind, display_name, status, config_json, created_at, updated_at)
+             VALUES ('c-m58', ?1, 'plaid', 'M58 Plaid', 'healthy', '{}', ?2, ?2)",
+            rusqlite::params![&admin_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, connection_id, external_id, owner_user_id, visibility, name, institution_name, account_type, currency, current_balance_cents, is_manual, is_hidden, is_name_custom, created_at, updated_at)
+             VALUES ('a-m58', 'c-m58', 'plaid-acct-m58', ?1, 'shared', 'M58 Card', 'Chase', 'credit', 'USD', -2500, 0, 0, 0, ?2, ?2)",
+            rusqlite::params![&admin_id, now],
+        )
+        .unwrap();
+        apply_reconciliation_to_db(
+            conn,
+            "a-m58",
+            &[ConnectorTransaction {
+                external_id: Some("plaid-m58-P".to_string()),
+                account_external_id: "plaid-acct-m58".to_string(),
+                posted_date: "2026-04-20".to_string(),
+                authorized_date: None,
+                amount_cents: -2500,
+                currency: "USD".to_string(),
+                raw_name: "MAPLE DINER".to_string(),
+                merchant_name: "Maple Diner".to_string(),
+                is_pending: true,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            }],
+            &[],
+            &ReconcileConfig::default(),
+        )
+        .unwrap();
+        apply_reconciliation_to_db(
+            conn,
+            "a-m58",
+            &[ConnectorTransaction {
+                external_id: None,
+                account_external_id: "M58 Card".to_string(),
+                posted_date: "2026-04-20".to_string(),
+                authorized_date: None,
+                amount_cents: -2500,
+                currency: "USD".to_string(),
+                raw_name: "MAPLE DINER".to_string(),
+                merchant_name: "Maple Diner".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            }],
+            &[],
+            &ReconcileConfig::default(),
+        )
+        .unwrap();
+        "a-m58".to_string()
+    };
+    let m58_tx_id: String = state
+        .lock_db()
+        .unwrap()
+        .conn()
+        .query_row("SELECT id FROM transactions WHERE account_id = ?1", [&m58_acct_id], |r| r.get(0))
+        .unwrap();
+    // Delete then Undo the statement-promoted transaction
+    let (st, _, _) = send_json(&app, Method::DELETE, &format!("/api/v1/transactions/{m58_tx_id}"), Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::POST, "/api/v1/undo", Some(&cookie_admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    // Subsequent bank settlement S with removed=[P] MUST still rebind without duplicating!
+    {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+        let s_m58 = apply_reconciliation_to_db(
+            conn,
+            &m58_acct_id,
+            &[ConnectorTransaction {
+                external_id: Some("plaid-m58-S".to_string()),
+                account_external_id: "plaid-acct-m58".to_string(),
+                posted_date: "2026-04-21".to_string(),
+                authorized_date: Some("2026-04-20".to_string()),
+                amount_cents: -2500,
+                currency: "USD".to_string(),
+                raw_name: "MAPLE DINER".to_string(),
+                merchant_name: "Maple Diner".to_string(),
+                is_pending: false,
+                category_hint: None,
+                notes: None,
+                tags: vec![],
+            }],
+            &["plaid-m58-P".to_string()],
+            &ReconcileConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(s_m58.inserted, 0, "M58: Delete+Undo must preserve settlement provenance: {s_m58:?}");
+        let m58_rows: Vec<(String, Option<String>)> = conn
+            .prepare("SELECT id, external_id FROM transactions WHERE account_id = ?1")
+            .unwrap()
+            .query_map([&m58_acct_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(m58_rows, vec![(m58_tx_id, Some("plaid-m58-S".to_string()))]);
+    }
+
+    server_handle.abort();
+}

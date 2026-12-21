@@ -1983,12 +1983,12 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
     freshTab.unmount();
   });
 
-  it("H135 & M56: pairing guard survives 25+ extra inputs without eviction, rejects malformed codes, and handles throwing storage getters safely", async () => {
+  it("H135, H139, M56 & M59: independently-keyed guards survive 25+ extra inputs and concurrent writes without eviction, reject malformed codes, and fail closed on split/restricted storage", async () => {
     const { isPairCodeManualOnly, isValidPairCode, markPairCodeManualOnly } = await import(
       "../utils/pairing"
     );
 
-    // H135: Guard a real replacement code, then spam 25 valid codes + malformed junk
+    // H135 & H139: Guard a real replacement code under its own independent key, then spam 25 valid codes + malformed junk
     markPairCodeManualOnly("KEEP-0001");
     expect(isPairCodeManualOnly("KEEP-0001")).toBe(true);
     expect(isValidPairCode("bad")).toBe(false);
@@ -2002,17 +2002,26 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
     expect(isPairCodeManualOnly("KEEP-0001")).toBe(true);
     expect(isPairCodeManualOnly("KEEP0001")).toBe(true);
 
-    // Verify malformed junk never entered storage
-    const stored = JSON.parse(
-      window.localStorage.getItem("hearth_manual_confirm_pair_codes") ?? "{}",
-    ) as Record<string, number>;
-    expect(Object.keys(stored).every((k) => /^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(k))).toBe(true);
-    expect(stored["KEEP-0001"]).toBeGreaterThan(Date.now());
+    // Verify independent key storage (no shared JSON blob racy overwrite) and no malformed keys
+    expect(
+      Number(window.localStorage.getItem("hearth_manual_confirm_pair_code:KEEP-0001")),
+    ).toBeGreaterThan(Date.now());
+    expect(window.localStorage.getItem("hearth_manual_confirm_pair_codes")).toBeNull();
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i) ?? "";
+      if (k.startsWith("hearth_manual_confirm_pair_code:")) {
+        expect(k.slice("hearth_manual_confirm_pair_code:".length)).toMatch(
+          /^[A-Z0-9]{4}-[A-Z0-9]{4}$/,
+        );
+      }
+    }
 
-    // M56-A: Throwing localStorage getter falls back cleanly to sessionStorage without throwing
+    // M56 & M59: Restricted / split storage backend verification
     const origLocal = Object.getOwnPropertyDescriptor(window, "localStorage");
     const origSession = Object.getOwnPropertyDescriptor(window, "sessionStorage");
     try {
+      // M56-A / M59-A: Throwing localStorage getter still reads sessionStorage guard safely
+      // AND fails closed for unguarded codes because cross-tab persistence is unavailable
       Object.defineProperty(window, "localStorage", {
         configurable: true,
         get() {
@@ -2020,9 +2029,44 @@ describe("SaaS Landing Page, Legal Pages & Vault Pairing", () => {
         },
       });
       expect(isPairCodeManualOnly("KEEP-0001")).toBe(true);
-      expect(isPairCodeManualOnly("FREE-9999")).toBe(false);
+      expect(isPairCodeManualOnly("FREE-9999")).toBe(true);
+
+      // M59-B: Write-only localStorage + read-only sessionStorage MUST fail closed (true)
+      const writeOnlyLocal = {
+        length: 0,
+        key: () => null,
+        getItem: () => null,
+        setItem: () => undefined,
+        removeItem: () => undefined,
+        clear: () => undefined,
+      } as Storage;
+      const readOnlySession = {
+        length: 0,
+        key: () => null,
+        getItem: () => null,
+        setItem: () => {
+          throw new DOMException("read-only", "QuotaExceededError");
+        },
+        removeItem: () => undefined,
+        clear: () => undefined,
+      } as Storage;
+      Object.defineProperty(window, "localStorage", {
+        configurable: true,
+        get: () => writeOnlyLocal,
+      });
+      Object.defineProperty(window, "sessionStorage", {
+        configurable: true,
+        get: () => readOnlySession,
+      });
+      expect(isPairCodeManualOnly("FREE-9999")).toBe(true);
 
       // M56-B: When BOTH localStorage and sessionStorage throw SecurityError, fail closed (true)
+      Object.defineProperty(window, "localStorage", {
+        configurable: true,
+        get() {
+          throw new DOMException("blocked", "SecurityError");
+        },
+      });
       Object.defineProperty(window, "sessionStorage", {
         configurable: true,
         get() {

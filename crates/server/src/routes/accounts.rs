@@ -348,6 +348,13 @@ async fn update_account(
             rusqlite::params![&now_str, &id, &existing.owner_user_id],
         )?;
         tx.execute(
+            "DELETE FROM account_provider_aliases
+             WHERE account_id = ?1
+               AND source_connection_id != ''
+               AND source_connection_id IN (SELECT id FROM connections WHERE owner_user_id != ?2)",
+            rusqlite::params![&id, &existing.owner_user_id],
+        )?;
+        tx.execute(
             "DELETE FROM connection_account_links
              WHERE account_id = ?1
                AND connection_id IN (SELECT id FROM connections WHERE owner_user_id != ?2)",
@@ -466,6 +473,18 @@ async fn delete_account(
     // `user_separated_private` user override (M31) and allowing previously linked feeds to
     // re-link cleanly when rematerialized (M26).
     if meta.visibility == "private" {
+        // H136: Preserve ALL historical provider aliases of this deleted Private account
+        // on both surviving same-owner secondary markers and its primary marker before
+        // `ON DELETE CASCADE` removes `account_provider_aliases`.
+        tx.execute(
+            "INSERT OR IGNORE INTO privacy_marker_aliases (connection_id, external_id, alias_name)
+             SELECT l.connection_id, l.external_id, apa.alias_name
+             FROM connection_account_links l
+             JOIN account_provider_aliases apa ON apa.account_id = l.account_id
+             WHERE l.account_id = ?1 AND l.action = 'linked'
+               AND l.connection_id IN (SELECT id FROM connections WHERE owner_user_id = ?2)",
+            rusqlite::params![&id, &meta.owner_id],
+        )?;
         tx.execute(
             "UPDATE connection_account_links
              SET action = 'separate', account_id = NULL,
@@ -500,6 +519,13 @@ async fn delete_account(
                     &meta.mask,
                     &now,
                 ],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO privacy_marker_aliases (connection_id, external_id, alias_name)
+                 SELECT ?1, ?2, alias_name
+                 FROM account_provider_aliases
+                 WHERE account_id = ?3",
+                rusqlite::params![conn_id, ext_id, &id],
             )?;
         }
     }

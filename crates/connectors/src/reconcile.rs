@@ -402,10 +402,16 @@ fn plan_with_imports(
         if let Some(ext_id) = inc.external_id.as_deref().filter(|s| !s.is_empty()) {
             if let Some(ex) = by_external.get(ext_id) {
                 matched_existing_ids.insert(ex.id.clone());
-                let changed = ex.is_pending != inc.is_pending
-                    || ex.amount_cents != inc.amount_cents
-                    || ex.posted_date != inc.posted_date
-                    || ex.raw_name != inc.raw_name;
+                // H138: Never allow a stale bank pending replay (`inc.is_pending == true`)
+                // to demote an already statement-confirmed posted purchase back to pending
+                // or strip its statement-promotion provenance.
+                let stale_pending_replay =
+                    !ex.is_pending && inc.is_pending && promoted_pending.contains_key(&ex.id);
+                let changed = !stale_pending_replay
+                    && (ex.is_pending != inc.is_pending
+                        || ex.amount_cents != inc.amount_cents
+                        || ex.posted_date != inc.posted_date
+                        || ex.raw_name != inc.raw_name);
                 if changed {
                     summary.updated_in_place += 1;
                     decisions_by_row[row] = Some(ReconcileDecision {
@@ -1623,9 +1629,18 @@ pub fn apply_reconciliation_to_db(
             }
             ReconcileAction::SkipDuplicate {
                 existing_id,
+                stage,
                 rebind_external_id,
-                ..
             } => {
+                // H137: When the bank confirms the exact same external_id as posted
+                // (`is_pending == false`) with unchanged fields, clear statement-promotion
+                // provenance so a later removal cannot detach or overwrite this confirmed row.
+                if *stage == MatchStage::ExactExternalId && !decision.incoming.is_pending {
+                    conn.prepare_cached(
+                        "DELETE FROM statement_promoted_pending WHERE transaction_id = ?1",
+                    )?
+                    .execute([existing_id])?;
+                }
                 if imported.contains(existing_id) {
                     if let Some(bank_id) = decision
                         .incoming

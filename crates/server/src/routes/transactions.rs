@@ -781,6 +781,17 @@ async fn delete_transaction(
         rows
     };
 
+    // M58: Snapshot any statement-promotion provenance before `ON DELETE CASCADE` removes it
+    // so Undo restores settlement handoff eligibility alongside the transaction.
+    let promoted_pending_retired: Option<i64> = db
+        .conn()
+        .query_row(
+            "SELECT retired FROM statement_promoted_pending WHERE transaction_id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .optional()?;
+
     db.conn()
         .execute("DELETE FROM transactions WHERE id = ?1", [&id])?;
     record_op_log(
@@ -794,7 +805,8 @@ async fn delete_transaction(
             serde_json::json!({
                 "connection_id": acct_conn_id,
                 "deleted_at": now,
-                "same_ts_ids_at_delete": same_ts_ids_at_delete
+                "same_ts_ids_at_delete": same_ts_ids_at_delete,
+                "statement_promoted_pending_retired": promoted_pending_retired
             })
             .to_string(),
         ),
@@ -1246,6 +1258,10 @@ async fn undo_last_operation(
                                 .filter_map(|x| x.as_str().map(str::to_string))
                                 .collect()
                         });
+                    let promoted_pending_retired: Option<i64> = after_val.as_ref().and_then(|v| {
+                        v.get("statement_promoted_pending_retired")
+                            .and_then(|x| x.as_i64())
+                    });
                     let same_feed = recorded_conn_id.is_some() && recorded_conn_id == current_conn_id;
                     let existing_same_ext_id: Option<String> = prev
                         .external_id
@@ -1417,6 +1433,15 @@ async fn undo_last_operation(
                             prev.external_id = None;
                         }
                         insert_transaction_row(conn, &prev)?;
+                        if let Some(retired_flag) = promoted_pending_retired {
+                            if same_feed && existing_same_ext_id.is_none() {
+                                conn.execute(
+                                    "INSERT OR REPLACE INTO statement_promoted_pending (transaction_id, retired)
+                                     VALUES (?1, ?2)",
+                                    rusqlite::params![&prev.id, if retired_flag != 0 { 1 } else { 0 }],
+                                )?;
+                            }
+                        }
                         format!("Restored deleted transaction {}", prev.merchant_name)
                     }
                 } else {
