@@ -467,7 +467,13 @@ impl Question {
                 } else {
                     words(&name)
                 };
-                let safe_type = words(&account_type);
+                let safe_type = match account_type.trim().to_ascii_lowercase().as_str() {
+                    "checking" | "savings" | "credit" | "investment" | "loan" | "mortgage"
+                    | "cash" | "real_estate" | "vehicle" | "valuable" | "other_asset" | "other" => {
+                        account_type.trim().to_ascii_lowercase()
+                    }
+                    _ => String::new(),
+                };
                 let effective_balance = if zero { Balance::Zero } else { balance };
                 let effective_magnitude = if zero {
                     BalanceMagnitude::Zero

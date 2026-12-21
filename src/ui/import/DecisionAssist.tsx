@@ -121,14 +121,18 @@ function providerTitle(provider: DecisionReview): string {
 // Cache by the actual question, never by list position. Repeated descriptions
 // and date offsets share a call, but still require independent valid matches.
 export function useDecisionAssist(provider: DecisionReview | undefined) {
-  const [answers, setAnswers] = useState(new Map<string, ReviewAnswer>());
+  const currentRevision = provider?.revision ?? "";
+  const [answersState, setAnswersState] = useState<{ revision: string; map: Map<string, ReviewAnswer> }>(() => ({
+    revision: currentRevision,
+    map: new Map(),
+  }));
   const [running, setRunning] = useState<{ total: number; completed: number }>();
   const [error, setError] = useState("");
   const [conflict, setConflict] = useState(false);
   const active = useRef<{ controller: AbortController; revision: string } | null>(null);
   const mountedRef = useRef(true);
-  const revisionRef = useRef(provider?.revision ?? "");
-  revisionRef.current = provider?.revision ?? "";
+  const revisionRef = useRef(currentRevision);
+  revisionRef.current = currentRevision;
   const prevRevisionRef = useRef<string | undefined>(provider?.revision);
   useEffect(() => {
     mountedRef.current = true;
@@ -147,12 +151,15 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
       active.current = null;
       setRunning(undefined);
     }
-    setAnswers(new Map());
+    setAnswersState({ revision: currentRev, map: new Map() });
     setError("");
     setConflict(false);
   }, [provider?.revision]);
   const isCurrent = (revision: string) => mountedRef.current && revisionRef.current === revision;
-  const answer = (question?: ReviewQuestion) => question ? answers.get(key(question)) : undefined;
+  const answer = (question?: ReviewQuestion) =>
+    question && answersState.revision === currentRevision
+      ? answersState.map.get(key(question))
+      : undefined;
   const run = async (questions: ReviewQuestion[]): Promise<DecisionRunResult> => {
     const startRevision = provider?.revision ?? "";
     const staged = new Map<string, ReviewAnswer>();
@@ -209,7 +216,10 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
       }
       if (status === "completed" && !request.signal.aborted && isCurrent(startRevision)) {
         if (staged.size) {
-          setAnswers((prior) => new Map([...prior, ...staged]));
+          setAnswersState((prior) => {
+            const base = prior.revision === startRevision ? prior.map : new Map();
+            return { revision: startRevision, map: new Map([...base, ...staged]) };
+          });
         }
         if (failures) {
           setError(successes === 0
@@ -222,7 +232,7 @@ export function useDecisionAssist(provider: DecisionReview | undefined) {
         status = "aborted";
       } else if (err instanceof ApiError && err.status === 409) {
         status = "conflict";
-        setAnswers(new Map());
+        setAnswersState({ revision: startRevision, map: new Map() });
         setConflict(true);
         setError(err.message);
       } else {
@@ -302,13 +312,13 @@ export function DecisionAssist({ advisor, questions, accounts = false, disabled,
   };
 
   useEffect(() => {
-    if (!autoRun || !provider || disabled || running || conflict || userStoppedRef.current) return;
+    if (!autoRun || !provider || disabled || running || conflict || Boolean(error) || userStoppedRef.current) return;
     if (!askRef.current.length || !askSignature) return;
     if (attemptedSignatureRef.current === askSignature) return;
     attemptedSignatureRef.current = askSignature;
     startRun();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoRun, provider?.revision, disabled, Boolean(running), conflict, askSignature]);
+  }, [autoRun, provider?.revision, disabled, Boolean(running), conflict, Boolean(error), askSignature]);
 
   if (!provider) return null;
   if (!questions.length && !running) {

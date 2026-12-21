@@ -1187,14 +1187,17 @@ export const TransactionsPage: React.FC = () => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const inInput =
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable);
+        Boolean(target) &&
+        (target!.tagName === "TEXTAREA" ||
+          target!.tagName === "SELECT" ||
+          target!.isContentEditable ||
+          (target!.tagName === "INPUT" &&
+            !["checkbox", "radio", "button", "submit"].includes(
+              (target as HTMLInputElement).type,
+            )));
       const onInteractive =
         target instanceof Element &&
-        Boolean(target.closest("button, a, [role='button'], [role='tab'], summary"));
+        Boolean(target.closest("button, a, [role='button'], [role='tab'], summary, input[type='checkbox'], input[type='radio']"));
 
       if (e.key === "Escape") {
         if (openFilterPopover) {
@@ -1569,7 +1572,7 @@ export const TransactionsPage: React.FC = () => {
                     }
                     focusedIndexRef.current = idx;
                     setFocusedIndex(idx);
-                    if (!selectionAnchorIdRef.current) {
+                    if (selectedIds.size === 0 || !selectionAnchorIdRef.current) {
                       selectionAnchorIdRef.current = tx.id;
                     }
                     setExpandedId((cur) => (cur === tx.id ? null : tx.id));

@@ -13804,5 +13804,128 @@ async fn simplefin_same_connection_in_batch_and_incremental_dedup_and_swap_merge
     assert_eq!(merged["primary_account_id"], "dup-old-2");
     assert_eq!(merged["removed_account_id"], "dup-old-1");
 
+    // 4. Neon R1 regressions:
+    //    (a) 3-way in-batch duplicate cluster [A, B, C] must NOT partially collapse (B, C).
+    //    (b) Generic/charter institution prefixes ("Credit Union - West" vs "East",
+    //        "First National Bank (Omaha)" vs "(Texas)", "Springfield (Bank)" vs "(CU)")
+    //        must NEVER falsely collapse.
+    feeds.lock().unwrap().insert(
+        "bridge_ambig_and_charter".to_string(),
+        json!({
+            "errors": [],
+            "accounts": [
+                {
+                    "id": "ACT-3way-a",
+                    "name": "Joint Brokerage (7777)",
+                    "currency": "USD",
+                    "balance": "1000.00",
+                    "balance-date": 1765929600,
+                    "org": { "name": "Betterment - MemberA", "domain": "betterment.com" },
+                    "transactions": []
+                },
+                {
+                    "id": "ACT-3way-b",
+                    "name": "Joint Brokerage (7777)",
+                    "currency": "USD",
+                    "balance": "1000.00",
+                    "balance-date": 1765929600,
+                    "org": { "name": "Betterment - MemberB", "domain": "betterment.com" },
+                    "transactions": []
+                },
+                {
+                    "id": "ACT-3way-c",
+                    "name": "Joint Brokerage (7777)",
+                    "currency": "USD",
+                    "balance": "1000.00",
+                    "balance-date": 1765929600,
+                    "org": { "name": "Betterment - MemberC", "domain": "betterment.com" },
+                    "transactions": []
+                },
+                {
+                    "id": "ACT-cu-west",
+                    "name": "Checking (1111)",
+                    "currency": "USD",
+                    "balance": "500.00",
+                    "balance-date": 1765929600,
+                    "org": { "name": "Credit Union - West", "domain": "" },
+                    "transactions": []
+                },
+                {
+                    "id": "ACT-cu-east",
+                    "name": "Checking (1111)",
+                    "currency": "USD",
+                    "balance": "500.00",
+                    "balance-date": 1765929600,
+                    "org": { "name": "Credit Union - East", "domain": "" },
+                    "transactions": []
+                },
+                {
+                    "id": "ACT-fnb-omaha",
+                    "name": "Checking (2222)",
+                    "currency": "USD",
+                    "balance": "500.00",
+                    "balance-date": 1765929600,
+                    "org": { "name": "First National Bank (Omaha)", "domain": "" },
+                    "transactions": []
+                },
+                {
+                    "id": "ACT-fnb-texas",
+                    "name": "Checking (2222)",
+                    "currency": "USD",
+                    "balance": "500.00",
+                    "balance-date": 1765929600,
+                    "org": { "name": "First National Bank (Texas)", "domain": "" },
+                    "transactions": []
+                },
+                {
+                    "id": "ACT-spr-bank",
+                    "name": "Checking (3333)",
+                    "currency": "USD",
+                    "balance": "500.00",
+                    "balance-date": 1765929600,
+                    "org": { "name": "Springfield (Bank)", "domain": "" },
+                    "transactions": []
+                },
+                {
+                    "id": "ACT-spr-cu",
+                    "name": "Checking (3333)",
+                    "currency": "USD",
+                    "balance": "500.00",
+                    "balance-date": 1765929600,
+                    "org": { "name": "Springfield (CU)", "domain": "" },
+                    "transactions": []
+                }
+            ]
+        }),
+    );
+    let (st, _, conn2_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&cookie_admin),
+        Some(json!({
+            "connector_kind": "simplefin",
+            "display_name": "Neon Edge Bridge",
+            "credentials": { "access_url": format!("{base_url}/feed/bridge_ambig_and_charter") }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{conn2_res}");
+    let conn2_id = conn2_res["id"].as_str().unwrap().to_string();
+    let (st, _, sync3) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/connections/{conn2_id}/sync"),
+        Some(&cookie_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sync3}");
+    assert_eq!(
+        sync3["deduplicated_accounts"], 0,
+        "3-way cluster and generic/charter-distinct banks must NEVER falsely auto-dedup: {sync3}"
+    );
+    assert_eq!(sync3["updated_accounts"], 9, "{sync3}");
+
     server_handle.abort();
 }

@@ -369,7 +369,18 @@ describe("Onboarding AI setup, triage multi-select shortcuts, and seamless Monar
     expect(selectAllCheckbox.checked).toBe(false);
     expect(selectAllCheckbox.indeterminate).toBe(false);
 
-    // 7. Shift+Click directly on rows selects range without toggling expand
+    // 7. Focusing a checkbox still allows Ctrl+A and Shift+ArrowDown shortcuts (Neon R1 #6)
+    checkbox0.focus();
+    fireEvent.click(checkbox0);
+    await waitFor(() => expect(checkbox0.checked).toBe(true));
+    fireEvent.keyDown(checkbox0, { key: "ArrowDown", shiftKey: true });
+    await waitFor(() => expect(screen.getByRole("button", { name: /Review 2 selected/ })).toBeInTheDocument());
+    fireEvent.keyDown(checkbox0, { key: "a", ctrlKey: true });
+    await waitFor(() => expect(selectAllCheckbox.checked).toBe(true));
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(selectAllCheckbox.checked).toBe(false));
+
+    // 8. Shift+Click directly on rows selects range without toggling expand
     fireEvent.click(row0);
     fireEvent.click(row2, { shiftKey: true });
     await waitFor(() => expect(screen.getByRole("button", { name: /Review 3 selected/ })).toBeInTheDocument());
@@ -708,5 +719,93 @@ describe("Onboarding AI setup, triage multi-select shortcuts, and seamless Monar
 
     fireEvent.keyDown(bulkDialog, { key: "Enter", metaKey: true });
     expect(confirmAccounts).toHaveBeenCalledWith([a1, a2]);
+  });
+
+  it("does not auto-retry in a loop when DecisionAssist receives a partial failure (Neon R1 #5)", async () => {
+    const a1 = makeMonarchAccount({ name: "Account A", account_type: "other", target: "new" });
+    const a2 = makeMonarchAccount({ name: "Account B", account_type: "other", target: "new" });
+    const plan: MonarchPreview = {
+      revision: "rev-partial-fail",
+      created_tags: [],
+      created_categories: [],
+      files: [],
+      accounts: [a1, a2],
+      categories: {},
+      rows: [],
+      balance_conflicts: [],
+      warnings: [],
+      blockers: [],
+      summary: {
+        new_rows: 0, matched_rows: 0, repeated_rows: 0, pending_rows: 0, excluded_rows: 0, needs_review: 0,
+        updated_rows: 0, linked_rows: 0, balance_new: 2, balance_duplicates: 0, balance_conflicts: 0,
+        balance_replaced: 0, balance_excluded: 0, recategorized: 0, marked_reviewed: 0, uncategorized: 0,
+        tags_added: 0, notes_added: 0, transfer_pairs: 0, accounts_created: 2, account_links_changed: 0,
+        connected_accounts: 0, manual_accounts: 2, invalid_rows: 0,
+      },
+    };
+    const reviewSpy = vi
+      .spyOn(api, "reviewMonarch")
+      .mockResolvedValueOnce([{ label: "checking", confidence: 0.95 }, null]);
+
+    const wizard: Wizard = {
+      step: "accounts",
+      setStep: vi.fn(),
+      input: makeBaseInput(),
+      preview: plan,
+      options: {
+        accounts: [],
+        categories: [],
+        manual_ids: [],
+        decision_review: {
+          revision: "dr-partial",
+          providers: ["Local Ollama"],
+          mode: "single",
+          minimum: 0.9,
+          demo: false,
+        },
+      },
+      optionsError: "",
+      refreshOptions: vi.fn(async () => {}),
+      checking: false,
+      stale: false,
+      saving: false,
+      example: false,
+      previewOnly: false,
+      isWritable: true,
+      autosaveActive: false,
+      currentAccount: "Account A",
+      setCurrentAccount: vi.fn(),
+      queue: null,
+      setQueue: vi.fn(),
+      autoFilled: {},
+      setAutoFilled: vi.fn(),
+      clearedFields: {},
+      setClearedFields: vi.fn(),
+      isReviewed: () => false,
+      confirmAccount: vi.fn(),
+      confirmAccounts: vi.fn(),
+      attach: vi.fn(),
+      resumeFiles: vi.fn(),
+      editRows: vi.fn(),
+      getLatestState: () => ({
+        input: makeBaseInput(),
+        preview: plan,
+        reviewed: new Map(),
+        autoFilled: {},
+        clearedFields: {},
+      }),
+      edit: vi.fn(),
+    } as unknown as Wizard;
+
+    render(
+      <AppProvider>
+        <AccountStep w={wizard} plan={plan} connect={vi.fn()} />
+      </AppProvider>,
+    );
+
+    expect(await screen.findByText(/Some suggestions were unavailable/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Retry Decision API/i })).toBeInTheDocument();
+    // Must stay at 1 call — never auto-looping on partial failure!
+    expect(reviewSpy).toHaveBeenCalledTimes(1);
   });
 });

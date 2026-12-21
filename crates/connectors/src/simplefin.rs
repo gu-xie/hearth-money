@@ -615,10 +615,7 @@ pub fn infer_account_type(name: &str, institution: &str, balance_cents: i64) -> 
         AccountType::Savings
     } else if lower.contains("mortgage") {
         AccountType::Mortgage
-    } else if lower.contains("loan")
-        || lower.contains("student")
-        || has_word(&lower, "auto")
-    {
+    } else if lower.contains("loan") || lower.contains("student") {
         AccountType::Loan
     } else if lower.contains("401k")
         || lower.contains("403b")
@@ -656,6 +653,8 @@ pub fn infer_account_type(name: &str, institution: &str, balance_cents: i64) -> 
         || inst.contains("coinbase")
     {
         AccountType::Investment
+    } else if has_word(&lower, "auto") {
+        AccountType::Loan
     } else if balance_cents < 0 {
         AccountType::Credit
     } else {
@@ -1100,6 +1099,10 @@ mod tests {
         assert_eq!(
             infer_account_type("AUTO LOAN ...4683 (4683)", "Wells Fargo", -5_708_378),
             AccountType::Loan
+        );
+        assert_eq!(
+            infer_account_type("Auto-Invest (1234)", "Betterment", 100_000),
+            AccountType::Investment
         );
         assert_eq!(
             infer_account_type("Used Auto (8439)", "First Community Credit Union", -7_409_991),

@@ -3912,4 +3912,69 @@ async fn closure_decision_evaluates_extended_inactivity_and_residual_balance() {
     assert_eq!(decisions[0]["label"], "closed", "stale residual credit card must classify closed: {decisions}");
     assert!(decisions[0]["confidence"].as_f64().unwrap() >= 0.9, "{decisions}");
     assert_eq!(decisions[1]["label"], "unsure", "active high-balance savings must not auto-close: {decisions}");
+
+    // 5. Neon R1 #3: real_estate account_type is preserved verbatim (not split to "real estate")
+    //    so MockDecisionProvider's passive-asset guard keeps it unsure rather than closed.
+    let asset_decisions = call(
+        &app,
+        "import/monarch/decisions",
+        Some(json!({
+            "consent": rev,
+            "questions": [
+                {
+                    "kind": "closure",
+                    "name": "Rental Condo",
+                    "closed_label": false,
+                    "ended_early": true,
+                    "zero": true,
+                    "account_type": "real_estate",
+                    "transactions_ended_early": false,
+                    "inactivity_window": "quarter",
+                    "balance": "zero",
+                    "balance_magnitude": "zero",
+                    "has_transactions": false,
+                    "has_balances": true
+                }
+            ]
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        asset_decisions[0]["label"], "unsure",
+        "real_estate passive asset with quarter-long zero balance must remain unsure: {asset_decisions}"
+    );
+
+    // 6. Neon R1 #4: combining transactions-only old + active accounts (balances == 0 -> !eligible_for_suggestion)
+    //    must STILL recompute combined ended_early / transactions_ended_early metadata.
+    let tx_only = csv(
+        "Id,Date,Merchant,Category,Account,Amount,Original Statement,Notes,Tags\n\
+         txo-1,2024-01-10,Old Store,Shopping,TxOnly Old,-10.00,OLD,,\n\
+         txo-2,2026-06-15,New Store,Shopping,TxOnly Active,-20.00,NEW,,",
+    );
+    let tx_only_plan = preview(
+        &app,
+        &json!({
+            "files": [tx_only],
+            "mappings": {
+                "TxOnly Old": { "target": "new" },
+                "TxOnly Active": { "target": "source:TxOnly Old" }
+            }
+        }),
+    )
+    .await;
+    let combined_tx_only = tx_only_plan["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "TxOnly Old")
+        .unwrap();
+    assert_eq!(
+        combined_tx_only["metadata"]["ended_early"], false,
+        "combined transactions-only destination must clear stale ended_early: {combined_tx_only}"
+    );
+    assert!(
+        combined_tx_only["metadata"].get("transactions_ended_early").is_none(),
+        "combined transactions-only destination must clear stale transactions_ended_early: {combined_tx_only}"
+    );
 }

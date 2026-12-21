@@ -1198,8 +1198,18 @@ export const DashboardPage: React.FC = () => {
                 saveLabel="Save AI & Continue →"
                 onSaved={(updated) => {
                   setAiStatus(updated);
-                  setAiStepSkipped(false);
+                  const configured = isAiInferenceConfigured(updated);
+                  setAiStepSkipped(!configured);
                   setEditingAiInOnboarding(false);
+                  try {
+                    if (configured) {
+                      window.sessionStorage.removeItem("hearth_onboarding_ai_skipped");
+                    } else {
+                      window.sessionStorage.setItem("hearth_onboarding_ai_skipped", "1");
+                    }
+                  } catch {
+                    // ignore storage errors
+                  }
                 }}
                 onSkip={handleSkipOnboardingAi}
               />

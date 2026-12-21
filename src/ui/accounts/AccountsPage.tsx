@@ -701,26 +701,33 @@ export const AccountsPage: React.FC = () => {
   };
 
   const handleMergeAllReadyDuplicates = async () => {
-    if (mergingAllDups || mergingDupId) return;
+    if (mergingAllDups || mergingDupId || hidingDupId) return;
     const ready = duplicateSuggestions
       .map((sug) => ({ sug, dir: resolveDupDirection(sug) }))
       .filter(({ dir }) => dir.blockers.length === 0);
     if (ready.length === 0) return;
     setMergingAllDups(true);
     let mergedCount = 0;
+    let failedCount = 0;
+    let lastErr: string | null = null;
     try {
       for (const { dir } of ready) {
         try {
           await api.mergeDuplicateAccount(dir.primaryId, dir.duplicateId, dir.revision);
           mergedCount += 1;
-        } catch {
-          // Continue with remaining independent pairs; refresh at end.
+        } catch (err) {
+          failedCount += 1;
+          lastErr = err instanceof Error ? err.message : "Could not merge duplicate accounts";
         }
       }
       invalidateCache(["net-worth:", "accounts", "connections", "cash-flow:", "spend-pulse:", "transactions"]);
       triggerRefresh();
-      if (mergedCount > 0) {
+      if (mergedCount > 0 && failedCount > 0) {
+        pushToast(`Deduplicated ${mergedCount} accounts (${failedCount} skipped: ${lastErr ?? "retry needed"})`);
+      } else if (mergedCount > 0) {
         pushToast(`Deduplicated ${mergedCount} duplicate ${mergedCount === 1 ? "account" : "accounts"}`);
+      } else if (failedCount > 0) {
+        pushToast(lastErr ?? "Could not merge duplicate accounts");
       }
     } finally {
       setMergingAllDups(false);

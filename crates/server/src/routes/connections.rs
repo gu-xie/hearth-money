@@ -1215,23 +1215,81 @@ pub struct SyncResult {
     pub warnings: Vec<String>,
 }
 
-/// Strips parenthetical qualifiers like `(Login with App Password)` or `(Houston, TX)`
-/// when meaningful text remains outside the parentheses.
+fn is_stop_or_charter_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "bank"
+            | "na"
+            | "n"
+            | "a"
+            | "llc"
+            | "inc"
+            | "corp"
+            | "co"
+            | "ltd"
+            | "association"
+            | "usa"
+            | "us"
+            | "the"
+            | "of"
+            | "fcu"
+            | "fsb"
+            | "cu"
+    )
+}
+
+fn is_specific_institution_key(norm: &str) -> bool {
+    if norm.is_empty() {
+        return false;
+    }
+    norm.split_whitespace()
+        .any(|t| !is_generic_institution_token(t) && !is_stop_or_charter_token(t))
+}
+
+/// Strips parenthetical qualifiers like `(Login with App Password)` ONLY when the
+/// parenthetical contains no charter-class tokens (`bank`, `cu`, `fcu`, `fsb`, `credit`, `union`)
+/// and the text remaining outside parentheses still identifies a specific non-generic institution.
 fn strip_institution_parentheticals(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
+    let mut inside = String::new();
     let mut depth = 0usize;
+    let mut saw_paren = false;
     for ch in raw.chars() {
         match ch {
-            '(' => depth += 1,
+            '(' => {
+                saw_paren = true;
+                depth += 1;
+            }
             ')' => {
-                depth = depth.saturating_sub(1);
+                if depth > 0 {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        inside.push(' ');
+                    }
+                }
             }
             _ if depth == 0 => out.push(ch),
-            _ => {}
+            _ => inside.push(ch),
         }
     }
+    if !saw_paren {
+        return raw.trim().to_string();
+    }
+    let inside_has_charter = inside
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| matches!(tok, "bank" | "cu" | "fcu" | "fsb" | "credit" | "union"));
+    if inside_has_charter {
+        return raw.trim().to_string();
+    }
     let trimmed = out.trim();
-    if trimmed.chars().any(char::is_alphanumeric) {
+    // Check that the outside text (after optional trailing ` - <Member>` strip) still names a
+    // specific non-generic institution so `First National Bank (Omaha)` vs `(Texas)` never collapse.
+    let outside_prefix = [" - ", " – ", " — "]
+        .iter()
+        .find_map(|d| trimmed.rsplit_once(d).map(|(p, _)| p))
+        .unwrap_or(trimmed);
+    if is_specific_institution_key(&normalize_institution_key_core(outside_prefix)) {
         trimmed.to_string()
     } else {
         raw.trim().to_string()
@@ -1348,22 +1406,15 @@ fn normalize_institution_key_core(raw: &str) -> String {
     }
 }
 
-fn is_specific_institution_key(norm: &str) -> bool {
-    if norm.is_empty() {
-        return false;
-    }
-    let set: HashSet<&str> = norm.split_whitespace().collect();
-    set.len() >= 2 || set.iter().any(|t| !is_generic_institution_token(t))
-}
-
 fn normalize_institution_key(raw: &str) -> String {
     let without_parens = strip_institution_parentheticals(raw);
     // SimpleFIN Bridge lets household members suffix each bank login with ` - <Member>`
     // (e.g. `Betterment (Login with App Password) - Alex`, `Chase Bank - Sam`).
-    // When a spaced dash is present and the prefix before it is itself a specific
-    // institution key, normalize to that canonical institution.
+    // Strip a trailing spaced-dash suffix ONLY when the prefix before it identifies a specific
+    // non-generic institution (never collapsing `Credit Union - West`, `Bank - Alpha`, or
+    // `First National Bank - Omaha`).
     for delim in [" - ", " – ", " — "] {
-        if let Some((prefix, _)) = without_parens.split_once(delim) {
+        if let Some((prefix, _)) = without_parens.rsplit_once(delim) {
             let prefix_norm = normalize_institution_key_core(prefix);
             if is_specific_institution_key(&prefix_norm) {
                 return prefix_norm;
@@ -2388,24 +2439,32 @@ async fn run_connection_sync(
                         .map(|(idx, _)| idx)
                         .collect();
 
-                    let mut visited_in_batch: HashSet<usize> = HashSet::new();
-                    for &idx_a in &eligible_indices {
-                        if visited_in_batch.contains(&idx_a) {
-                            continue;
-                        }
+                    // Build the full undirected matching graph across all eligible in-batch accounts
+                    // and auto-link ONLY connected components of exact size 2 (order-independent,
+                    // rejecting 3+ duplicate clusters and ambiguous A ~ B ~ C chains).
+                    let n = eligible_indices.len();
+                    let mut adj: Vec<Vec<(usize, &'static str)>> = vec![Vec::new(); n];
+                    let masks: Vec<Option<String>> = eligible_indices
+                        .iter()
+                        .map(|&idx| {
+                            let a = &batch.accounts[idx];
+                            extract_last4_mask(a.mask.as_deref(), &a.name)
+                        })
+                        .collect();
+                    let labels: Vec<String> = eligible_indices
+                        .iter()
+                        .map(|&idx| normalize_account_label(&batch.accounts[idx].name))
+                        .collect();
+
+                    for pos_a in 0..n {
+                        let idx_a = eligible_indices[pos_a];
                         let acct_a = &batch.accounts[idx_a];
-                        let mask_a = extract_last4_mask(acct_a.mask.as_deref(), &acct_a.name);
-                        let label_a = normalize_account_label(&acct_a.name);
                         let txs_a = txs_by_ext
                             .get(acct_a.external_id.as_str())
                             .map(Vec::as_slice)
                             .unwrap_or(&[]);
-
-                        let mut cluster: Vec<(usize, &'static str)> = vec![(idx_a, "")];
-                        for &idx_b in &eligible_indices {
-                            if idx_b <= idx_a || visited_in_batch.contains(&idx_b) {
-                                continue;
-                            }
+                        for pos_b in (pos_a + 1)..n {
+                            let idx_b = eligible_indices[pos_b];
                             let acct_b = &batch.accounts[idx_b];
                             if acct_a.external_id == acct_b.external_id
                                 || !acct_a.currency.eq_ignore_ascii_case(&acct_b.currency)
@@ -2417,18 +2476,18 @@ async fn run_connection_sync(
                             {
                                 continue;
                             }
-                            let mask_b = extract_last4_mask(acct_b.mask.as_deref(), &acct_b.name);
-                            if let (Some(ma), Some(mb)) = (&mask_a, &mask_b) {
+                            if let (Some(ma), Some(mb)) = (&masks[pos_a], &masks[pos_b]) {
                                 if ma != mb {
                                     continue;
                                 }
                             }
-                            let mask_matches =
-                                matches!((&mask_a, &mask_b), (Some(ma), Some(mb)) if ma == mb);
-                            let label_b = normalize_account_label(&acct_b.name);
-                            let name_matches = !label_a.is_empty()
-                                && label_a.chars().count() >= 4
-                                && label_a == label_b;
+                            let mask_matches = matches!(
+                                (&masks[pos_a], &masks[pos_b]),
+                                (Some(ma), Some(mb)) if ma == mb
+                            );
+                            let name_matches = !labels[pos_a].is_empty()
+                                && labels[pos_a].chars().count() >= 4
+                                && labels[pos_a] == labels[pos_b];
                             let bal_close = balances_close(
                                 acct_a.current_balance_cents,
                                 acct_b.current_balance_cents,
@@ -2446,11 +2505,39 @@ async fn run_connection_sync(
                                 bal_close,
                                 tx_overlap,
                             ) {
-                                cluster.push((idx_b, reason));
+                                adj[pos_a].push((pos_b, reason));
+                                adj[pos_b].push((pos_a, reason));
                             }
                         }
+                    }
 
-                        if cluster.len() == 2 {
+                    let mut visited = vec![false; n];
+                    for start in 0..n {
+                        if visited[start] || adj[start].is_empty() {
+                            continue;
+                        }
+                        let mut comp: Vec<usize> = Vec::new();
+                        let mut stack = vec![start];
+                        visited[start] = true;
+                        while let Some(u) = stack.pop() {
+                            comp.push(u);
+                            for &(v, _) in &adj[u] {
+                                if !visited[v] {
+                                    visited[v] = true;
+                                    stack.push(v);
+                                }
+                            }
+                        }
+                        if comp.len() == 2 {
+                            let u = comp[0];
+                            let v = comp[1];
+                            let reason = adj[u]
+                                .iter()
+                                .find(|&&(nbr, _)| nbr == v)
+                                .map(|&(_, r)| r)
+                                .unwrap_or("mask+name");
+                            let idx_0 = eligible_indices[u];
+                            let idx_1 = eligible_indices[v];
                             // Deterministic winner: most incoming transactions -> nonzero balance -> lowest external_id.
                             let score = |idx: usize| -> (usize, u8, std::cmp::Reverse<&str>) {
                                 let a = &batch.accounts[idx];
@@ -2461,18 +2548,14 @@ async fn run_connection_sync(
                                 let nonzero = u8::from(a.current_balance_cents != 0);
                                 (tx_count, nonzero, std::cmp::Reverse(a.external_id.as_str()))
                             };
-                            let (idx_0, _) = cluster[0];
-                            let (idx_1, reason_1) = cluster[1];
                             let (winner_idx, loser_idx) = if score(idx_0) >= score(idx_1) {
                                 (idx_0, idx_1)
                             } else {
                                 (idx_1, idx_0)
                             };
-                            visited_in_batch.insert(idx_0);
-                            visited_in_batch.insert(idx_1);
                             in_batch_loser_to_winner.insert(
                                 batch.accounts[loser_idx].external_id.clone(),
-                                (batch.accounts[winner_idx].external_id.clone(), reason_1),
+                                (batch.accounts[winner_idx].external_id.clone(), reason),
                             );
                         }
                     }
@@ -4160,7 +4243,7 @@ async fn merge_duplicate_account(
             (&prim.cand.connection_id, &dup.cand.connection_id)
         else {
             return Err(ApiError::bad_request(
-                "Only actively synced bank accounts on distinct connections can be merged as duplicates.",
+                "Only actively synced bank accounts can be merged as duplicates.",
             ));
         };
         if evaluate_duplicate_pair_evidence(&tx, &prim.cand, &dup.cand).is_none() {
@@ -4723,7 +4806,14 @@ async fn claim_simplefin(
                     error = %err,
                     "SimpleFIN health check after setup token claim hit transient error; persisting claimed access URL"
                 );
-                Some("Setup token claimed — background sync will retry connectivity".to_string())
+                Some(
+                    if req.sync_in_background && !req.sync_now.unwrap_or(false) {
+                        "Setup token claimed — background sync will retry connectivity"
+                    } else {
+                        "Setup token claimed — retry sync to verify connectivity"
+                    }
+                    .to_string(),
+                )
             }
         };
         let claimed = temp_vault

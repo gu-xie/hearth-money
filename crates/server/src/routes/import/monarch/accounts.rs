@@ -975,17 +975,6 @@ impl Plan {
             if dest_status_conflict.contains(id) || dest_sign_conflict.contains(id) {
                 info.bulk_blocked = true;
             }
-            let eligible_for_suggestion = info.target.as_deref() == Some("new")
-                && info.balances > 0
-                && !info.skip_balances
-                && info.metadata.status != "open"
-                && info.metadata.status != "conflict"
-                && !dest_has_open.contains(id)
-                && !dest_status_conflict.contains(id);
-            if !eligible_for_suggestion {
-                info.metadata.suggested_closed_on = None;
-                continue;
-            }
             let combined_last = last_activity
                 .get(id)
                 .map(String::as_str)
@@ -1011,6 +1000,17 @@ impl Plan {
                 0
             });
             info.metadata.inactivity_window = classify_inactivity_window(combined_gap_days);
+            let eligible_for_suggestion = info.target.as_deref() == Some("new")
+                && info.balances > 0
+                && !info.skip_balances
+                && info.metadata.status != "open"
+                && info.metadata.status != "conflict"
+                && !dest_has_open.contains(id)
+                && !dest_status_conflict.contains(id);
+            if !eligible_for_suggestion {
+                info.metadata.suggested_closed_on = None;
+                continue;
+            }
             let latest_balance = combined_latest.get(id).map(|(_, v)| *v);
             let explicit_closed_on = dest_explicit_closed_on
                 .get(id)
