@@ -85,7 +85,7 @@ function hasCI(list: string[], value: string): boolean {
   return list.some((item) => item.toLowerCase() === lower);
 }
 
-export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
+export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = React.memo(({
   filterMode,
   onFilterModeChange,
   search,
@@ -252,6 +252,19 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
     return { count: transactions.length, outflows, inflows, net };
   }, [transactions]);
 
+  const selectedSummary = useMemo(() => {
+    if (selectedIds.size === 0) return { totalCents: 0, hasUnreviewed: false };
+    let totalCents = 0;
+    let hasUnreviewed = false;
+    for (const t of transactions) {
+      if (selectedIds.has(t.id)) {
+        totalCents += t.amount_cents;
+        if (!t.is_reviewed) hasUnreviewed = true;
+      }
+    }
+    return { totalCents, hasUnreviewed };
+  }, [transactions, selectedIds]);
+
   const handleResetAll = () => {
     commitState(EMPTY_LEDGER_FILTER_STATE);
     onSortOrderChange("date_desc");
@@ -370,13 +383,9 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
           </select>
         </label>
 
-        {selectedIds.size > 0 && (() => {
-          const selectedTxs = transactions.filter((t) => selectedIds.has(t.id));
-          const selectedTotalCents = selectedTxs.reduce((sum, t) => sum + t.amount_cents, 0);
-          const hasUnreviewed = selectedTxs.some((t) => !t.is_reviewed);
-          return (
+        {selectedIds.size > 0 && (
             <div className="ledger-bulk-group">
-              {hasUnreviewed && (
+              {selectedSummary.hasUnreviewed && (
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
@@ -384,7 +393,7 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
                   onClick={onBulkReview}
                 >
                   <Icon name="check" size={12} /> Review {selectedIds.size} selected ·{" "}
-                  <MoneyCell cents={selectedTotalCents} />
+                  <MoneyCell cents={selectedSummary.totalCents} />
                 </button>
               )}
               <select
@@ -420,8 +429,7 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
                 Clear
               </button>
             </div>
-          );
-        })()}
+        )}
       </div>
 
       {/* Row 2: Facet Filter Controls + Quick 1-Click Toggles */}
@@ -1423,4 +1431,4 @@ export const LedgerFilterBar: React.FC<LedgerFilterBarProps> = ({
       )}
     </div>
   );
-};
+});

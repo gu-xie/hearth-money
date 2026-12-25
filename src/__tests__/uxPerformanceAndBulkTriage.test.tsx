@@ -623,4 +623,64 @@ describe("10x UX: Optimistic Triage, SWR Cache, Bulk Merchant Apply & Live Demo"
       expect(hasCached(CACHE_KEYS.accounts)).toBe(false);
     });
   });
+
+  it("virtualizes large transaction lists and reuses fresh cache across Triage/All tab switches", async () => {
+    const [sample] = await demoApi.getTransactions({ unreviewed_only: true });
+    const allRows = Array.from({ length: 1200 }, (_, i) => {
+      const day = String(1 + (i % 28)).padStart(2, "0");
+      const month = String(1 + (Math.floor(i / 28) % 12)).padStart(2, "0");
+      return {
+        ...sample,
+        id: `tx-virt-${i}`,
+        posted_date: `2026-${month}-${day}`,
+        merchant_name: `Merchant ${i}`,
+        is_reviewed: i >= 600,
+      };
+    });
+    const triageRows = allRows.filter((t) => !t.is_reviewed);
+
+    const getTxSpy = vi.spyOn(api, "getTransactions").mockImplementation(async (params) => {
+      if (params?.unreviewed_only) return triageRows;
+      return allRows;
+    });
+
+    render(<App initialRoute="transactions" />);
+
+    const row0 = await screen.findByTestId("tx-row-0");
+    expect(row0).toHaveTextContent("Merchant 0");
+
+    // Virtualization caps mounted DOM rows well below the 600 unreviewed rows
+    const mountedTriageRows = screen.getAllByTestId(/^tx-row-\d+$/);
+    expect(mountedTriageRows.length).toBeLessThan(80);
+    expect(screen.getByTestId("triage-summary-bar")).toHaveTextContent("600 unreviewed");
+
+    // Keyboard J navigation and Ctrl+A still operate over the full 600-row dataset
+    fireEvent.keyDown(window, { key: "j" });
+    await waitFor(() => {
+      expect(screen.getByTestId("tx-row-1")).toHaveAttribute("data-focused", "true");
+    });
+    fireEvent.keyDown(window, { key: "a", ctrlKey: true });
+    expect(
+      await screen.findByRole("button", { name: /Review 600 selected/ }),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    const callsAfterTriage = getTxSpy.mock.calls.length;
+
+    // Switch to All Transactions (1,200 rows) -> fetches once and mounts bounded DOM window
+    fireEvent.click(screen.getByRole("tab", { name: "All Transactions" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("ledger-totals-strip")).toHaveTextContent("1200 matches");
+    });
+    expect(screen.getAllByTestId(/^tx-row-\d+$/).length).toBeLessThan(80);
+    const callsAfterAll = getTxSpy.mock.calls.length;
+    expect(callsAfterAll).toBe(callsAfterTriage + 1);
+
+    // Switching back and forth within TTL reuses fresh cache with 0 extra fetches
+    fireEvent.click(screen.getByRole("tab", { name: "Triage Inbox" }));
+    await screen.findByTestId("triage-summary-bar");
+    fireEvent.click(screen.getByRole("tab", { name: "All Transactions" }));
+    await screen.findByTestId("ledger-totals-strip");
+    expect(getTxSpy.mock.calls.length).toBe(callsAfterAll);
+  });
 });
