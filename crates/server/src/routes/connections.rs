@@ -3457,6 +3457,17 @@ fn compute_merge_revision(
     primary_id: &str,
     dup_id: &str,
 ) -> ApiResult<String> {
+    let (fwd, _) = compute_merge_revision_pair(conn, primary_id, dup_id)?;
+    Ok(fwd)
+}
+
+/// Computes both `(primary_id, dup_id)` and `(dup_id, primary_id)` merge revisions
+/// from a single symmetric 6-query snapshot instead of querying twice.
+fn compute_merge_revision_pair(
+    conn: &rusqlite::Connection,
+    primary_id: &str,
+    dup_id: &str,
+) -> ApiResult<(String, String)> {
     #[derive(Serialize)]
     struct RevAcct {
         id: String,
@@ -3472,7 +3483,7 @@ fn compute_merge_revision(
         bal: i64,
         updated_at: String,
     }
-    let mut acct_stmt = conn.prepare(
+    let mut acct_stmt = conn.prepare_cached(
         "SELECT id, connection_id, external_id, owner_user_id, visibility, is_hidden,
                 account_type, currency, institution_name, mask, current_balance_cents, updated_at
          FROM accounts WHERE id IN (?1, ?2) ORDER BY id ASC",
@@ -3516,7 +3527,7 @@ fn compute_merge_revision(
         transfer_pair_id: Option<String>,
         updated_at: String,
     }
-    let mut tx_stmt = conn.prepare(
+    let mut tx_stmt = conn.prepare_cached(
         "SELECT id, account_id, parent_transaction_id, external_id, posted_date, amount_cents,
                 currency, merchant_name, category_id, user_locked_category, is_reviewed, is_hidden,
                 is_transfer, is_pending, notes, transfer_pair_id, updated_at
@@ -3546,7 +3557,7 @@ fn compute_merge_revision(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut asset_stmt = conn.prepare(
+    let mut asset_stmt = conn.prepare_cached(
         "SELECT account_id, loan_id FROM asset_links
          WHERE loan_id IN (?1, ?2) ORDER BY account_id ASC",
     )?;
@@ -3556,7 +3567,7 @@ fn compute_merge_revision(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut pending_stmt = conn.prepare(
+    let mut pending_stmt = conn.prepare_cached(
         "SELECT mph.transaction_id, mph.posted_date, mph.amount_cents
          FROM monarch_pending_history mph
          JOIN transactions t ON t.id = mph.transaction_id
@@ -3569,7 +3580,7 @@ fn compute_merge_revision(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut bal_stmt = conn.prepare(
+    let mut bal_stmt = conn.prepare_cached(
         "SELECT id, account_id, as_of_date, balance_cents, source
          FROM account_balances WHERE account_id IN (?1, ?2) ORDER BY id ASC",
     )?;
@@ -3579,7 +3590,7 @@ fn compute_merge_revision(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut link_stmt = conn.prepare(
+    let mut link_stmt = conn.prepare_cached(
         "SELECT connection_id, external_id, account_id, action
          FROM connection_account_links WHERE account_id IN (?1, ?2)
          ORDER BY connection_id ASC, external_id ASC",
@@ -3590,17 +3601,30 @@ fn compute_merge_revision(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let bytes = serde_json::to_vec(&(
+    let fwd_bytes = serde_json::to_vec(&(
         primary_id,
         dup_id,
-        accts,
-        txs,
-        asset_links,
-        pending_hist,
-        bals,
-        links,
+        &accts,
+        &txs,
+        &asset_links,
+        &pending_hist,
+        &bals,
+        &links,
     ))?;
-    Ok(hex::encode(Sha256::digest(bytes)))
+    let swap_bytes = serde_json::to_vec(&(
+        dup_id,
+        primary_id,
+        &accts,
+        &txs,
+        &asset_links,
+        &pending_hist,
+        &bals,
+        &links,
+    ))?;
+    Ok((
+        hex::encode(Sha256::digest(fwd_bytes)),
+        hex::encode(Sha256::digest(swap_bytes)),
+    ))
 }
 
 fn plan_duplicate_merge(
@@ -3696,6 +3720,25 @@ fn plan_duplicate_merge(
         dup_candidates.insert(d.id.as_str(), edges);
     }
 
+    // Preload Monarch pending-history snapshots once for both accounts (eliminates 2*M N+1 queries).
+    let pending_hist_by_tx: HashMap<String, (String, i64)> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT mph.transaction_id, mph.posted_date, mph.amount_cents
+             FROM monarch_pending_history mph
+             JOIN transactions t ON t.id = mph.transaction_id
+             WHERE t.account_id IN (?1, ?2)",
+        )?;
+        let out = stmt
+            .query_map(rusqlite::params![primary_id, dup_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (r.get::<_, String>(1)?, r.get::<_, i64>(2)?),
+                ))
+            })?
+            .collect::<Result<HashMap<_, _>, _>>()?;
+        out
+    };
+
     for d in &dup_roots {
         let edges = dup_candidates
             .get(d.id.as_str())
@@ -3761,20 +3804,8 @@ fn plan_duplicate_merge(
             }
 
             // Check for conflicting Monarch pending-history snapshots on overlapping rows.
-            let p_mph: Option<(String, i64)> = conn
-                .query_row(
-                    "SELECT posted_date, amount_cents FROM monarch_pending_history WHERE transaction_id = ?1",
-                    [&p.id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let d_mph: Option<(String, i64)> = conn
-                .query_row(
-                    "SELECT posted_date, amount_cents FROM monarch_pending_history WHERE transaction_id = ?1",
-                    [&d.id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
+            let p_mph = pending_hist_by_tx.get(&p.id);
+            let d_mph = pending_hist_by_tx.get(&d.id);
             if let (Some(pm), Some(dm)) = (p_mph, d_mph) {
                 if pm != dm {
                     pending_hist_conflict = true;
@@ -4143,7 +4174,8 @@ async fn list_duplicate_accounts(
                 dup_conn,
                 dup_ext.as_deref(),
             )?;
-            let merge_revision = compute_merge_revision(conn, &primary.id, &dup.id)?;
+            let (merge_revision, swap_merge_revision) =
+                compute_merge_revision_pair(conn, &primary.id, &dup.id)?;
             let swap_plan = plan_duplicate_merge(
                 conn,
                 &dup.id,
@@ -4152,7 +4184,6 @@ async fn list_duplicate_accounts(
                 prim_conn,
                 prim_ext.as_deref(),
             )?;
-            let swap_merge_revision = compute_merge_revision(conn, &dup.id, &primary.id)?;
             claimed.insert(primary.id.clone());
             claimed.insert(dup.id.clone());
             suggestions.push(DuplicateAccountSuggestion {
@@ -4539,12 +4570,21 @@ async fn merge_duplicate_account(
         let mut invalidated_tx_ids: HashSet<String> = removed_tx_ids.iter().cloned().collect();
         invalidated_tx_ids.extend(merged_surviving_tx_ids);
         if !invalidated_tx_ids.is_empty() {
-            for tx_id in &invalidated_tx_ids {
-                tx.execute(
-                    "UPDATE op_log SET undone_at = ?1
-                     WHERE undone_at IS NULL AND entity_type = 'transaction' AND entity_id = ?2",
-                    rusqlite::params![&now, tx_id],
-                )?;
+            let invalidated_vec: Vec<&str> =
+                invalidated_tx_ids.iter().map(String::as_str).collect();
+            for chunk in invalidated_vec.chunks(499) {
+                let placeholders = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "UPDATE op_log SET undone_at = ?
+                     WHERE undone_at IS NULL AND entity_type = 'transaction'
+                       AND entity_id IN ({placeholders})"
+                );
+                let params = rusqlite::params_from_iter(
+                    std::iter::once(now.as_str()).chain(chunk.iter().copied()),
+                );
+                tx.execute(&sql, params)?;
             }
             let batch_ops: Vec<(String, String)> = {
                 let mut stmt = tx.prepare(

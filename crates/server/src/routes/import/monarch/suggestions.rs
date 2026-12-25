@@ -157,13 +157,20 @@ pub(super) fn history(conn: &Connection, ledger: &Ledger, sources: &Sources) -> 
                     .insert(key(&row.account_name));
             }
         }
-        let mut stmt = conn.prepare(
-            "SELECT as_of_date, balance_cents FROM account_balances WHERE account_id=?1",
-        )?;
-        for id in accounts {
-            let mut rows = stmt.query([id])?;
+        let account_ids: Vec<&str> = accounts.iter().map(|id| id.as_str()).collect();
+        for chunk in account_ids.chunks(499) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT account_id, as_of_date, balance_cents
+                 FROM account_balances
+                 WHERE account_id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
             while let Some(r) = rows.next()? {
-                let (date, cents): (String, i64) = (r.get(0)?, r.get(1)?);
+                let (id, date, cents): (String, String, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
                 if let Some(names) = requested.get(&(date.as_str(), cents)) {
                     for name in names {
                         result
