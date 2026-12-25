@@ -24,6 +24,7 @@ const domainEpochs: Record<CacheDomain, number> = {
 };
 
 export const DEFAULT_SSE_ECHO_WINDOW_MS = 2000;
+export const METADATA_CACHE_TTL_MS = 60_000;
 
 export function getDomainEpoch(domain: CacheDomain): number {
   return domainEpochs[domain];
@@ -83,6 +84,12 @@ function bumpEpochsForPrefixes(prefixes: string[]): void {
 export function getCached<T>(key: string): T | undefined {
   const entry = store.get(key);
   return entry ? (entry.value as T) : undefined;
+}
+
+export function getFreshCached<T>(key: string, maxAgeMs: number): T | undefined {
+  const entry = store.get(key);
+  if (!entry) return undefined;
+  return Date.now() - entry.updatedAt <= maxAgeMs ? (entry.value as T) : undefined;
 }
 
 export function hasCached(key: string): boolean {

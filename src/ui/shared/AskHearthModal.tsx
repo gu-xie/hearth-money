@@ -2,6 +2,15 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { api } from "../../contracts/api";
 import type { AiStatus, AskHistoryTurn, InsightsAnswer, RouteId } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
+import {
+  CACHE_KEYS,
+  dedupeFetch,
+  getFreshCached,
+  invalidateCache,
+  METADATA_CACHE_TTL_MS,
+  setCached,
+} from "../../state/dataCache";
+import { hasValidAiStatus } from "../settings/AiInferenceConfigSection";
 import { AskHearthResultCard } from "./AskHearthResultCard";
 import { Icon } from "./Icon";
 import { PrivacyBadge } from "./PrivacyBadge";
@@ -133,6 +142,8 @@ export const AskHearthModal: React.FC<AskHearthModalProps> = ({ open, onClose })
     setTurns([]);
     setAsking(false);
     setCopiedTurnId(null);
+    setAiStatus(null);
+    setStatusFailed(false);
   }, [currentUser?.id]);
 
   // Fetch AI privacy scope & focus input strictly when opening (never on parent re-renders).
@@ -142,19 +153,31 @@ export const AskHearthModal: React.FC<AskHearthModalProps> = ({ open, onClose })
     }
     let cancelled = false;
     setStatusFailed(false);
-    api
-      .getAiStatus()
-      .then((status) => {
-        if (!cancelled) {
-          setAiStatus(status);
-          setStatusFailed(false);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setStatusFailed(true);
-        }
-      });
+    const freshAi = getFreshCached<AiStatus>(CACHE_KEYS.aiStatus, METADATA_CACHE_TTL_MS);
+    if (freshAi && hasValidAiStatus(freshAi)) {
+      setAiStatus(freshAi);
+    } else {
+      dedupeFetch(CACHE_KEYS.aiStatus, () => api.getAiStatus())
+        .then((status) => {
+          if (cancelled) return;
+          if (hasValidAiStatus(status)) {
+            setCached(CACHE_KEYS.aiStatus, status);
+            setAiStatus(status);
+            setStatusFailed(false);
+          } else {
+            invalidateCache(CACHE_KEYS.aiStatus);
+            setAiStatus(null);
+            setStatusFailed(true);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            invalidateCache(CACHE_KEYS.aiStatus);
+            setAiStatus(null);
+            setStatusFailed(true);
+          }
+        });
+    }
     const timer = window.setTimeout(() => inputRef.current?.focus(), 40);
     return () => {
       cancelled = true;

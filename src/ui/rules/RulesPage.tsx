@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../contracts/api";
 import type {
   AiStatus,
@@ -14,14 +14,18 @@ import { useApp } from "../../state/AppContext";
 import {
   bumpDomainEpoch,
   CACHE_KEYS,
+  dedupeFetch,
   getCached,
   getDomainEpoch,
+  getFreshCached,
+  METADATA_CACHE_TTL_MS,
   setCached,
 } from "../../state/dataCache";
 import { Icon } from "../shared/Icon";
 import { formatCents, MoneyCell } from "../shared/MoneyCell";
 import { PrivacyBadge } from "../shared/PrivacyBadge";
 import { CategoriesManagerSection } from "../settings/CategoriesManagerSection";
+import { hasValidAiStatus } from "../settings/AiInferenceConfigSection";
 
 function formatRuleConditions(cond: RuleConditions): string {
   const parts: string[] = [];
@@ -128,16 +132,31 @@ export const RulesPage: React.FC = () => {
     })();
   }, [ruleDraftSeed, consumeRuleDraftSeed, pushToast]);
 
+  const lastRefreshTickRef = useRef(refreshTick);
+
   useEffect(() => {
     let cancelled = false;
+    const isRefresh = lastRefreshTickRef.current !== refreshTick;
+    lastRefreshTickRef.current = refreshTick;
     const startEpoch = getDomainEpoch("rules");
     (async () => {
       try {
         const cachedAllTxs = getCached<Transaction[]>(CACHE_KEYS.transactions("all", ""));
+        const freshCats = !isRefresh
+          ? getFreshCached<Category[]>(CACHE_KEYS.categories, METADATA_CACHE_TTL_MS)
+          : undefined;
+        const freshAi = !isRefresh
+          ? getFreshCached<AiStatus>(CACHE_KEYS.aiStatus, METADATA_CACHE_TTL_MS)
+          : undefined;
+        const validFreshAi = freshAi && hasValidAiStatus(freshAi) ? freshAi : undefined;
         const [rs, cats, ai, txs] = await Promise.all([
           api.getRules(),
-          api.getCategories(),
-          api.getAiStatus(),
+          freshCats
+            ? Promise.resolve(freshCats)
+            : dedupeFetch(CACHE_KEYS.categories, () => api.getCategories()),
+          validFreshAi
+            ? Promise.resolve(validFreshAi)
+            : dedupeFetch(CACHE_KEYS.aiStatus, () => api.getAiStatus()),
           cachedAllTxs
             ? Promise.resolve(cachedAllTxs)
             : api.getTransactions({ limit: 100 }),
@@ -147,8 +166,12 @@ export const RulesPage: React.FC = () => {
           setCached(CACHE_KEYS.rules, rs);
           setRules(rs);
         }
-        setCached(CACHE_KEYS.categories, cats);
-        setCached(CACHE_KEYS.aiStatus, ai);
+        if (!freshCats) {
+          setCached(CACHE_KEYS.categories, cats);
+        }
+        if (!validFreshAi && hasValidAiStatus(ai)) {
+          setCached(CACHE_KEYS.aiStatus, ai);
+        }
         setCategories(cats);
         setAiStatus(ai);
         if (cats.length > 0) {

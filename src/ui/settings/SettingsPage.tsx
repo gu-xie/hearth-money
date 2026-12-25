@@ -9,7 +9,14 @@ import type {
   UserRole,
 } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
-import { CACHE_KEYS, setCached } from "../../state/dataCache";
+import {
+  CACHE_KEYS,
+  dedupeFetch,
+  getFreshCached,
+  invalidateCache,
+  METADATA_CACHE_TTL_MS,
+  setCached,
+} from "../../state/dataCache";
 import { Icon, type IconName } from "../shared/Icon";
 import { PrivacyBadge } from "../shared/PrivacyBadge";
 import { VaultPage } from "../vault/VaultPairPage";
@@ -146,17 +153,31 @@ export const SettingsPage: React.FC = () => {
     };
   }, [effectiveTab, refreshTick, householdRefreshTick, usesGoogleIdentity, pushToast]);
 
+  const needsAiStatus = effectiveTab === "ai" || effectiveTab === "privacy";
+  const lastAiRefreshTickRef = useRef(refreshTick);
+
   useEffect(() => {
-    if (effectiveTab !== "ai" && effectiveTab !== "privacy") return;
+    if (!needsAiStatus) return;
+    const isRefresh = lastAiRefreshTickRef.current !== refreshTick;
+    lastAiRefreshTickRef.current = refreshTick;
+    if (!isRefresh) {
+      const freshAi = getFreshCached<AiStatus>(CACHE_KEYS.aiStatus, METADATA_CACHE_TTL_MS);
+      if (freshAi && freshAi.decision_profile && freshAi.insights_profile) {
+        setAiStatus(freshAi);
+        return;
+      }
+    }
     let cancelled = false;
     (async () => {
       try {
-        const ai = await api.getAiStatus();
+        const ai = await dedupeFetch(CACHE_KEYS.aiStatus, () => api.getAiStatus());
         if (!cancelled) {
           const validAi = ai && ai.decision_profile && ai.insights_profile ? ai : null;
           setAiStatus(validAi);
           if (validAi) {
             setCached(CACHE_KEYS.aiStatus, validAi);
+          } else {
+            invalidateCache(CACHE_KEYS.aiStatus);
           }
         }
       } catch (err) {
@@ -165,6 +186,7 @@ export const SettingsPage: React.FC = () => {
             err instanceof ApiError &&
             (err.code === "vault_not_paired" || err.code === "vault_offline")
           ) {
+            invalidateCache(CACHE_KEYS.aiStatus);
             setAiStatus(null);
             return;
           }
@@ -175,7 +197,7 @@ export const SettingsPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [effectiveTab, refreshTick, pushToast]);
+  }, [needsAiStatus, refreshTick, pushToast]);
 
   useEffect(() => {
     if (effectiveTab !== "privacy") return;

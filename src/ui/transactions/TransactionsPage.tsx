@@ -7,8 +7,10 @@ import {
   dedupeFetch,
   getCached,
   getDomainEpoch,
+  getFreshCached,
   invalidateCache,
   markLocalMutation,
+  METADATA_CACHE_TTL_MS,
   setCached,
   trackLocalMutation,
 } from "../../state/dataCache";
@@ -197,19 +199,32 @@ export const TransactionsPage: React.FC = () => {
   }, [search, effectiveSearch]);
 
   // Fetch reference metadata (categories, accounts, tags) independently of search typing.
+  const lastMetaRefreshTickRef = useRef(refreshTick);
   useEffect(() => {
     let cancelled = false;
+    const isRefresh = lastMetaRefreshTickRef.current !== refreshTick;
+    lastMetaRefreshTickRef.current = refreshTick;
     (async () => {
       try {
+        const freshCats = !isRefresh
+          ? getFreshCached<Category[]>(CACHE_KEYS.categories, METADATA_CACHE_TTL_MS)
+          : undefined;
+        const freshTags = !isRefresh
+          ? getFreshCached<Tag[]>(CACHE_KEYS.tags, METADATA_CACHE_TTL_MS)
+          : undefined;
         const [cats, accts, tgs] = await Promise.all([
-          api.getCategories(),
-          api.getAccounts(),
-          api.getTags(),
+          freshCats
+            ? Promise.resolve(freshCats)
+            : dedupeFetch(CACHE_KEYS.categories, () => api.getCategories()),
+          dedupeFetch(CACHE_KEYS.accounts, () => api.getAccounts()),
+          freshTags
+            ? Promise.resolve(freshTags)
+            : dedupeFetch(CACHE_KEYS.tags, () => api.getTags()),
         ]);
         if (cancelled) return;
-        setCached(CACHE_KEYS.categories, cats);
+        if (!freshCats) setCached(CACHE_KEYS.categories, cats);
         setCached(CACHE_KEYS.accounts, accts);
-        setCached(CACHE_KEYS.tags, tgs);
+        if (!freshTags) setCached(CACHE_KEYS.tags, tgs);
         setCategories(cats);
         setAccounts(accts);
         setTags(tgs);

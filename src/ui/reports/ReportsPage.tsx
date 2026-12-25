@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../contracts/api";
 import type {
   CashFlowReport,
@@ -8,7 +8,14 @@ import type {
   Transaction,
 } from "../../contracts/types";
 import { useApp, usePrivacyBlurOptional } from "../../state/AppContext";
-import { CACHE_KEYS, getCached, setCached } from "../../state/dataCache";
+import {
+  CACHE_KEYS,
+  dedupeFetch,
+  getCached,
+  getFreshCached,
+  METADATA_CACHE_TTL_MS,
+  setCached,
+} from "../../state/dataCache";
 import {
   formatYearMonth,
   getCurrentYearMonth,
@@ -188,19 +195,28 @@ export const ReportsPage: React.FC = () => {
   );
   const [newReportName, setNewReportName] = useState("");
 
+  const lastRefreshTickRef = useRef(refreshTick);
+
   useEffect(() => {
     let cancelled = false;
+    const isRefresh = lastRefreshTickRef.current !== refreshTick;
+    lastRefreshTickRef.current = refreshTick;
     (async () => {
       try {
+        const freshCats = !isRefresh
+          ? getFreshCached<Category[]>(CACHE_KEYS.categories, METADATA_CACHE_TTL_MS)
+          : undefined;
         const [txs, cats, nw, reps] = await Promise.all([
           api.getTransactions(),
-          api.getCategories(),
+          freshCats
+            ? Promise.resolve(freshCats)
+            : dedupeFetch(CACHE_KEYS.categories, () => api.getCategories()),
           api.getNetWorth("all"),
           api.getSavedReports(),
         ]);
         if (!cancelled) {
           setCached(CACHE_KEYS.transactions("all", ""), txs);
-          setCached(CACHE_KEYS.categories, cats);
+          if (!freshCats) setCached(CACHE_KEYS.categories, cats);
           setCached(CACHE_KEYS.netWorth("all"), nw);
           setCached(CACHE_KEYS.savedReports, reps);
           setTransactions(txs);
