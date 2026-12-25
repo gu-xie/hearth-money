@@ -2020,8 +2020,8 @@ fn seed_sample_data_for_user_inner(
         let date_str = date.format("%Y-%m-%d").to_string();
         let fp = demo_fingerprint(account_id, &date_str, amount_cents, merchant_name, tx_seq);
         let created = format!("{date_str}T14:00:00Z");
-        let resolved_cat = category_key.map(&cid);
-        let resolved_suggested = ai_suggested_key.map(&cid);
+        let resolved_cat = category_key.map(cid);
+        let resolved_suggested = ai_suggested_key.map(cid);
         conn.execute(
             "INSERT INTO transactions (
                 id, account_id, external_id, fingerprint, posted_date, authorized_date,
