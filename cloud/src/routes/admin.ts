@@ -120,14 +120,16 @@ export function createAdminRouter(getEmailSender: (env?: Env) => EmailSender) {
     const note = typeof body.note === "string" ? body.note.slice(0, 300) : "";
 
     const store = c.get("store");
-    const invite = await store.createPlatformInvite({
-      email,
-      invitedByUserId: session.user.id,
-      trialDays,
-      comped,
-      note,
-    });
-    await store.markWaitlistApprovedByEmail(email);
+    const [invite] = await Promise.all([
+      store.createPlatformInvite({
+        email,
+        invitedByUserId: session.user.id,
+        trialDays,
+        comped,
+        note,
+      }),
+      store.markWaitlistApprovedByEmail(email),
+    ]);
 
     await releaseStoreDb(store);
     const publicUrl = c.env?.PUBLIC_URL?.trim() || "https://hearthmoney.app";

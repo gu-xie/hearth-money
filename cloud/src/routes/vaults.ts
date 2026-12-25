@@ -85,7 +85,7 @@ export function createVaultsRouter(releaseFetch?: ReleaseFetch) {
         poll_token: pollToken,
         verification_url: `${publicUrl}/#/vault/pair?code=${encodeURIComponent(code)}`,
         expires_at: expiresAt,
-        poll_interval_seconds: 1,
+        poll_interval_seconds: 2,
       },
       201,
     );

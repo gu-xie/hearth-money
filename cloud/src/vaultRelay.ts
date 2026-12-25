@@ -370,6 +370,7 @@ export class VaultRelayDO extends DurableObject<Env> {
   }
 
   private broadcastSse(frame: TunnelSseEventFrame): void {
+    if (this.sseControllers.size === 0) return;
     const payload = this.encoder.encode(
       `event: ${frame.event}\ndata: ${JSON.stringify(frame.data)}\n\n`,
     );

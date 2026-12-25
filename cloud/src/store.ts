@@ -643,28 +643,19 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     note: string;
   }): Promise<{ record: WaitlistRequestRecord; created: boolean }> {
     const email = normalizeEmail(params.email);
-    const existing = await this.db.query("SELECT * FROM waitlist_requests WHERE email = $1", [
-      email,
-    ]);
-    if (existing.rows[0]) {
-      const updated = await this.db.query(
-        `UPDATE waitlist_requests
-         SET name = COALESCE(NULLIF($2, ''), name),
-             note = COALESCE(NULLIF($3, ''), note)
-         WHERE email = $1
-         RETURNING *`,
-        [email, params.name.trim(), params.note.trim()],
-      );
-      return { record: mapWaitlist(updated.rows[0]), created: false };
-    }
     const id = makeId("wl");
-    const inserted = await this.db.query(
+    const res = await this.db.query(
       `INSERT INTO waitlist_requests (id, email, name, note, status)
        VALUES ($1, $2, $3, $4, 'pending')
-       RETURNING *`,
+       ON CONFLICT (email) DO UPDATE
+         SET name = COALESCE(NULLIF(EXCLUDED.name, ''), waitlist_requests.name),
+             note = COALESCE(NULLIF(EXCLUDED.note, ''), waitlist_requests.note)
+       RETURNING id, email, name, note, status, created_at, reviewed_at, reviewed_by_user_id,
+                 (xmax = 0) AS created`,
       [id, email, params.name.trim(), params.note.trim()],
     );
-    return { record: mapWaitlist(inserted.rows[0]), created: true };
+    const row = res.rows[0];
+    return { record: mapWaitlist(row), created: Boolean(row.created) };
   }
 
   async markWaitlistApprovedByEmail(email: string): Promise<void> {
@@ -719,14 +710,27 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     const yearMonth = new Date().toISOString().slice(0, 7);
     const res = await this.db.query(
       `SELECT
-         h.*,
-         (SELECT COUNT(*)::int FROM household_members hm WHERE hm.household_id = h.id) AS member_count,
-         (SELECT COUNT(*)::int FROM vaults v WHERE v.household_id = h.id AND v.revoked_at IS NULL) AS vault_count,
+         h.id, h.name, h.storage_mode, h.plan_code, h.subscription_status,
+         h.trial_ends_at, h.stripe_customer_id, h.stripe_subscription_id,
+         h.max_members, h.created_at, h.updated_at, h.deleted_at,
+         COALESCE(hm.member_count, 0) AS member_count,
+         COALESCE(vc.vault_count, 0) AS vault_count,
          pv.device_name AS primary_vault_device_name,
          pv.last_seen_at AS primary_vault_last_seen_at,
          COALESCE(ai.decision_calls, 0) AS ai_decision_calls_month,
          COALESCE(ai.insights_calls, 0) AS ai_insights_calls_month
        FROM households h
+       LEFT JOIN (
+         SELECT household_id, COUNT(*)::int AS member_count
+         FROM household_members
+         GROUP BY household_id
+       ) hm ON hm.household_id = h.id
+       LEFT JOIN (
+         SELECT household_id, COUNT(*)::int AS vault_count
+         FROM vaults
+         WHERE revoked_at IS NULL
+         GROUP BY household_id
+       ) vc ON vc.household_id = h.id
        LEFT JOIN vaults pv
          ON pv.household_id = h.id AND pv.is_primary = TRUE AND pv.revoked_at IS NULL
        LEFT JOIN ai_usage_monthly ai
@@ -951,11 +955,13 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       }
 
       // Revoke any previous active primary vault for this household.
-      await this.db.query(
-        `UPDATE vaults SET revoked_at = NOW(), is_primary = FALSE
-         WHERE household_id = $1 AND is_primary = TRUE AND revoked_at IS NULL`,
-        [params.householdId],
-      );
+      if (existingPrimaryRes.rows.length > 0) {
+        await this.db.query(
+          `UPDATE vaults SET revoked_at = NOW(), is_primary = FALSE
+           WHERE household_id = $1 AND is_primary = TRUE AND revoked_at IS NULL`,
+          [params.householdId],
+        );
+      }
 
       const vaultId = makeId("vault");
       const deviceName = params.deviceNameOverride?.trim() || String(codeRow.device_name);
@@ -999,10 +1005,27 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     | { status: "pending" }
     | { status: "claimed"; vault: VaultRecord }
   > {
+    // Fast-path read avoids BEGIN/FOR UPDATE/COMMIT on the hundreds of pending
+    // polls before the user confirms in the browser. CLOCK_TIMESTAMP() ensures
+    // Cloudflare Hyperdrive never serves a stale cached pending status.
+    const probe = await this.db.query(
+      `SELECT id, issued_vault_id FROM vault_pairing_codes
+       WHERE temp_secret_hash = $1 AND expires_at > $2
+         AND CLOCK_TIMESTAMP() IS NOT NULL`,
+      [params.tempSecretHash, params.nowIso],
+    );
+    const probeRow = probe.rows[0];
+    if (!probeRow) {
+      return { status: "not_found" };
+    }
+    if (!probeRow.issued_vault_id) {
+      return { status: "pending" };
+    }
+
     await this.db.query("BEGIN");
     try {
       const res = await this.db.query(
-        `SELECT * FROM vault_pairing_codes
+        `SELECT id, issued_vault_id FROM vault_pairing_codes
          WHERE temp_secret_hash = $1 AND expires_at > $2
          FOR UPDATE`,
         [params.tempSecretHash, params.nowIso],
@@ -1022,7 +1045,8 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         `UPDATE vaults
          SET token_hash = $2, last_seen_at = NOW()
          WHERE id = $1 AND revoked_at IS NULL
-         RETURNING *`,
+         RETURNING id, household_id, device_name, os, app_version, is_primary,
+                   last_seen_at, revoked_at, created_at`,
         [vaultId, params.newTokenHash],
       );
       await this.db.query(`DELETE FROM vault_pairing_codes WHERE id = $1`, [String(row.id)]);
@@ -1101,7 +1125,9 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     // CLOCK_TIMESTAMP() is volatile in PostgreSQL, ensuring Cloudflare Hyperdrive
     // never serves a stale cached vault list right after pairing or revoking.
     const res = await this.db.query(
-      `SELECT * FROM vaults
+      `SELECT id, household_id, device_name, os, app_version, is_primary,
+              last_seen_at, revoked_at, created_at
+       FROM vaults
        WHERE household_id = $1 AND CLOCK_TIMESTAMP() IS NOT NULL
        ORDER BY created_at DESC`,
       [householdId],
@@ -1111,7 +1137,9 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
 
   async findPrimaryVault(householdId: string): Promise<VaultRecord | null> {
     const res = await this.db.query(
-      `SELECT * FROM vaults
+      `SELECT id, household_id, device_name, os, app_version, is_primary,
+              last_seen_at, revoked_at, created_at
+       FROM vaults
        WHERE household_id = $1 AND is_primary = TRUE AND revoked_at IS NULL
          AND CLOCK_TIMESTAMP() IS NOT NULL
        LIMIT 1`,
@@ -1136,30 +1164,30 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     limit: number;
   }): Promise<{ allowed: boolean; usage: AiUsageRecord }> {
     const col = params.kind === "decision" ? "decision_calls" : "insights_calls";
-    await this.db.query(
-      `INSERT INTO ai_usage_monthly (household_id, year_month, decision_calls, insights_calls)
-       VALUES ($1, $2, 0, 0)
-       ON CONFLICT (household_id, year_month) DO NOTHING`,
-      [params.householdId, params.yearMonth],
-    );
-    const updated = await this.db.query(
-      `UPDATE ai_usage_monthly
-       SET ${col} = ${col} + 1, updated_at = NOW()
-       WHERE household_id = $1 AND year_month = $2 AND ${col} < $3
-       RETURNING household_id, year_month, decision_calls, insights_calls`,
-      [params.householdId, params.yearMonth, params.limit],
-    );
-    if (updated.rows[0]) {
-      const r = updated.rows[0];
-      return {
-        allowed: true,
-        usage: {
-          household_id: String(r.household_id),
-          year_month: String(r.year_month),
-          decision_calls: Number(r.decision_calls),
-          insights_calls: Number(r.insights_calls),
-        },
-      };
+    if (params.limit > 0) {
+      const initDecision = params.kind === "decision" ? 1 : 0;
+      const initInsights = params.kind === "insights" ? 1 : 0;
+      const upserted = await this.db.query(
+        `INSERT INTO ai_usage_monthly (household_id, year_month, decision_calls, insights_calls)
+         VALUES ($1, $2, $4, $5)
+         ON CONFLICT (household_id, year_month) DO UPDATE
+           SET ${col} = ai_usage_monthly.${col} + 1, updated_at = NOW()
+           WHERE ai_usage_monthly.${col} < $3
+         RETURNING household_id, year_month, decision_calls, insights_calls`,
+        [params.householdId, params.yearMonth, params.limit, initDecision, initInsights],
+      );
+      if (upserted.rows[0]) {
+        const r = upserted.rows[0];
+        return {
+          allowed: true,
+          usage: {
+            household_id: String(r.household_id),
+            year_month: String(r.year_month),
+            decision_calls: Number(r.decision_calls),
+            insights_calls: Number(r.insights_calls),
+          },
+        };
+      }
     }
     const current = await this.db.query(
       `SELECT household_id, year_month, decision_calls, insights_calls

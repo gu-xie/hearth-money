@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { createApp } from "../app";
 import { resolveConnectionString, withDbClient, type ClosableDbClient } from "../db";
 import { STRICT_CSP, urlToOriginTriple } from "../security";
+import { PostgresControlPlaneStore } from "../store";
 import type { DbExecutor, Env } from "../types";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -292,5 +293,98 @@ describe("Database connection resolution & control-plane schema", () => {
       makeFakeClient,
     );
     expect(endCount).toBe(2);
+  });
+
+  it("uses single-trip SQL for pending pairing poll, AI usage increment, waitlist upsert, and explicit vault columns", async () => {
+    const queries: string[] = [];
+    const mockDb: DbExecutor = {
+      async query(sql) {
+        queries.push(sql);
+        let rows: Array<Record<string, unknown>> = [];
+        if (sql.includes("FROM vault_pairing_codes")) {
+          rows = [{ id: "pair_1", issued_vault_id: null }];
+        } else if (sql.includes("INTO ai_usage_monthly")) {
+          rows = [
+            { household_id: "hh_1", year_month: "2026-12", decision_calls: 1, insights_calls: 0 },
+          ];
+        } else if (sql.includes("FROM ai_usage_monthly")) {
+          rows = [
+            { household_id: "hh_1", year_month: "2026-12", decision_calls: 0, insights_calls: 0 },
+          ];
+        } else if (sql.includes("INTO waitlist_requests")) {
+          rows = [
+            {
+              id: "wl_1",
+              email: "a@example.com",
+              name: "Alex",
+              note: "",
+              status: "pending",
+              created_at: "2026-12-25T00:00:00.000Z",
+              reviewed_at: null,
+              reviewed_by_user_id: null,
+              created: true,
+            },
+          ];
+        }
+        return { rows: rows as never[], rowCount: rows.length };
+      },
+    };
+    const store = new PostgresControlPlaneStore(mockDb);
+
+    // 1. Pending pairing poll: 1 query, no BEGIN/FOR UPDATE, includes CLOCK_TIMESTAMP()
+    queries.length = 0;
+    const pollRes = await store.pollAndConsumePairingCode({
+      tempSecretHash: "h",
+      newTokenHash: "t",
+      nowIso: "2026-12-25T00:00:00.000Z",
+    });
+    expect(pollRes).toEqual({ status: "pending" });
+    expect(queries).toHaveLength(1);
+    expect(queries[0]).toContain("CLOCK_TIMESTAMP() IS NOT NULL");
+    expect(queries[0]).not.toContain("FOR UPDATE");
+
+    // 2. Allowed AI usage increment: 1 atomic upsert query
+    queries.length = 0;
+    const aiOk = await store.tryIncrementAiUsage({
+      householdId: "hh_1",
+      yearMonth: "2026-12",
+      kind: "decision",
+      limit: 500,
+    });
+    expect(aiOk.allowed).toBe(true);
+    expect(queries).toHaveLength(1);
+
+    // 3. Zero-limit AI usage: guarded before upsert -> 1 SELECT, denied
+    queries.length = 0;
+    const aiZero = await store.tryIncrementAiUsage({
+      householdId: "hh_1",
+      yearMonth: "2026-12",
+      kind: "decision",
+      limit: 0,
+    });
+    expect(aiZero.allowed).toBe(false);
+    expect(queries).toHaveLength(1);
+    expect(queries[0]).not.toContain("INSERT");
+
+    // 4. Waitlist upsert: 1 atomic ON CONFLICT query
+    queries.length = 0;
+    const wl = await store.upsertWaitlistRequest({
+      email: "a@example.com",
+      name: "Alex",
+      note: "",
+    });
+    expect(wl.created).toBe(true);
+    expect(queries).toHaveLength(1);
+
+    // 5. Vault list & primary vault: explicit columns without SELECT * or token_hash
+    queries.length = 0;
+    await store.listHouseholdVaults("hh_1");
+    await store.findPrimaryVault("hh_1");
+    expect(queries).toHaveLength(2);
+    for (const q of queries) {
+      expect(q).not.toContain("SELECT *");
+      expect(q).not.toContain("token_hash");
+      expect(q).toContain("CLOCK_TIMESTAMP() IS NOT NULL");
+    }
   });
 });
