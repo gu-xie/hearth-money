@@ -259,10 +259,9 @@ async fn apply_rules_retroactively(
         if tx.is_hidden {
             continue;
         }
-        let app = rules.apply(tx)?;
-        if app.matched_rule_ids.is_empty() {
+        let Some(app) = rules.apply_if_matched(tx)? else {
             continue;
-        }
+        };
         let changed = app.transaction.category_id != tx.category_id
             || app.transaction.merchant_name != tx.merchant_name
             || app.transaction.is_hidden != tx.is_hidden

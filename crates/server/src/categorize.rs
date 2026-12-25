@@ -478,9 +478,8 @@ pub async fn run_categorization_pipeline(
         let mut ai_groups_map: HashMap<String, PendingAiGroup> = HashMap::new();
 
         for tx in targets {
-            // Stage 2: User-defined deterministic rules.
-            let app = rules.apply(&tx)?;
-            if !app.matched_rule_ids.is_empty() {
+            // Stage 2: User-defined deterministic rules (skip cloning tx when no rules match).
+            if let Some(app) = rules.apply_if_matched(&tx)? {
                 let mark_xfer = app
                     .transaction
                     .category_id
@@ -676,6 +675,9 @@ async fn run_ai_groups(
         Ok(guard) => guard.clone(),
         Err(_) => return,
     };
+    if decision_provider.provider_id() == "off" {
+        return;
+    }
 
     let cat_transfer_map: HashMap<String, bool> = categories
         .iter()

@@ -2145,6 +2145,16 @@ async fn run_connection_sync(
     initial_record: &HearthConnection,
     requesting_user_id: Option<&str>,
 ) -> ApiResult<SyncResult> {
+    let (res, _) = run_connection_sync_inner(state, initial_record, requesting_user_id, true).await?;
+    Ok(res)
+}
+
+async fn run_connection_sync_inner(
+    state: &AppState,
+    initial_record: &HearthConnection,
+    requesting_user_id: Option<&str>,
+    run_categorization: bool,
+) -> ApiResult<(SyncResult, Vec<String>)> {
     let mut final_result: Option<(SyncResult, Vec<String>, String)> = None;
 
     // Retry once automatically if an in-flight incremental sync observes a concurrent
@@ -3249,14 +3259,14 @@ async fn run_connection_sync(
     })?;
 
     // Post-sync pipeline: transfer pairing -> rules -> history -> deterministic -> bounded concurrent AI.
-    if result.added > 0 || result.promoted_pending > 0 {
+    if run_categorization && (result.added > 0 || result.promoted_pending > 0) {
         let _ = run_categorization_pipeline(
             state,
             CategorizeOptions {
                 account_ids: if newly_synced_account_ids.is_empty() {
                     None
                 } else {
-                    Some(newly_synced_account_ids)
+                    Some(newly_synced_account_ids.clone())
                 },
                 user_id: None,
                 recategorize_suggested: false,
@@ -3277,7 +3287,7 @@ async fn run_connection_sync(
         }),
     );
 
-    Ok(result)
+    Ok((result, newly_synced_account_ids))
 }
 
 #[derive(Debug, Serialize)]
@@ -4747,23 +4757,50 @@ async fn sync_all_connections(
     };
 
     let mut total = SyncResult::default();
+    let mut synced_account_ids: Vec<String> = Vec::new();
+    let mut seen_synced_accounts: HashSet<String> = HashSet::new();
     if state.local_only_mode() && !connections.is_empty() && !state.demo_mode {
         total.skipped_local_only = true;
     }
     for conn_rec in &connections {
-        match run_connection_sync(&state, conn_rec, Some(&user.id)).await {
-            Ok(res) => {
+        match run_connection_sync_inner(&state, conn_rec, Some(&user.id), false).await {
+            Ok((res, acct_ids)) => {
                 total.added += res.added;
                 total.promoted_pending += res.promoted_pending;
                 total.updated_accounts += res.updated_accounts;
                 total.deduplicated_accounts += res.deduplicated_accounts;
                 total.deduplicated_details.extend(res.deduplicated_details);
                 total.synced_connections += 1;
+                for acct_id in acct_ids {
+                    if seen_synced_accounts.insert(acct_id.clone()) {
+                        synced_account_ids.push(acct_id);
+                    }
+                }
             }
             Err(_) => {
                 total.failed += 1;
             }
         }
+    }
+
+    // Run categorization once across all newly synced accounts instead of N times
+    // (one per connection), reducing full-ledger passes and improving cross-bank transfer pairing.
+    if total.added > 0 || total.promoted_pending > 0 {
+        let _ = run_categorization_pipeline(
+            &state,
+            CategorizeOptions {
+                account_ids: if synced_account_ids.is_empty() {
+                    None
+                } else {
+                    Some(synced_account_ids)
+                },
+                user_id: None,
+                recategorize_suggested: false,
+                detect_transfers: true,
+                max_inline_ai_groups: Some(40),
+            },
+        )
+        .await;
     }
 
     Ok(Json(total))
@@ -5579,6 +5616,7 @@ pub fn spawn_background_sync(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(20)).await;
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
             if state.demo_mode || state.local_only_mode() {
@@ -5595,7 +5633,7 @@ pub fn spawn_background_sync(state: AppState) -> tokio::task::JoinHandle<()> {
                 let Ok(db) = state.lock_db() else {
                     continue;
                 };
-                let Ok(mut stmt) = db.conn().prepare(
+                let Ok(mut stmt) = db.conn().prepare_cached(
                     "SELECT id, owner_user_id, connector_kind, display_name, status,
                             last_sync_at, last_error, cursor_json, config_json, created_at, updated_at
                      FROM connections WHERE connector_kind IN ('simplefin', 'teller', 'plaid')",

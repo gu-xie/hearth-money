@@ -692,8 +692,7 @@ async fn ai_health(
         .map_err(|_| ApiError::internal("insights provider lock poisoned"))?
         .clone();
 
-    let dec_res = dec.health_check().await;
-    let ins_res = ins.health_check().await;
+    let (dec_res, ins_res) = tokio::join!(dec.health_check(), ins.health_check());
 
     Ok(Json(serde_json::json!({
         "decision": {
