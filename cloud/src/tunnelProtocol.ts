@@ -58,6 +58,9 @@ export type TunnelOutboundToVault = TunnelHttpRequestFrame | TunnelVaultCommandF
 
 export function bytesToBase64(bytes: Uint8Array): string {
   if (bytes.byteLength === 0) return "";
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+  }
   let binary = "";
   const chunkSize = 0x8000;
   for (let i = 0; i < bytes.byteLength; i += chunkSize) {
@@ -69,6 +72,10 @@ export function bytesToBase64(bytes: Uint8Array): string {
 
 export function base64ToBytes(b64: string): Uint8Array {
   if (!b64) return new Uint8Array(0);
+  if (typeof Buffer !== "undefined") {
+    const buf = Buffer.from(b64, "base64");
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
   const binary = atob(b64);
   const out = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {

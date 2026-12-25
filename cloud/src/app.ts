@@ -102,6 +102,7 @@ export function createApp(options: CreateAppOptions = {}) {
       ? ["privacy_vault", "cloud_vault"]
       : ["privacy_vault"];
 
+    c.header("Cache-Control", "public, max-age=300, s-maxage=300");
     return c.json({
       name: "Hearth Money",
       edition,
@@ -173,7 +174,7 @@ export function createApp(options: CreateAppOptions = {}) {
   const onlyVaultProxied =
     (mw: MiddlewareHandler<AppEnv>): MiddlewareHandler<AppEnv> =>
     async (c, next) => {
-      if (!isVaultProxiedPath(new URL(c.req.url).pathname)) {
+      if (!isVaultProxiedPath(c.req.path)) {
         return next();
       }
       return mw(c, next);

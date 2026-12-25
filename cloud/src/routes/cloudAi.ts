@@ -90,11 +90,10 @@ export function createCloudAiRouter(upstreamFetch: UpstreamFetch = fetch) {
         headers,
         body: bodyText,
       });
-      const respBody = await upstreamResp.arrayBuffer();
       const respHeaders = new Headers();
       const ct = upstreamResp.headers.get("content-type");
       if (ct) respHeaders.set("Content-Type", ct);
-      return new Response(respBody, {
+      return new Response(upstreamResp.body, {
         status: upstreamResp.status,
         headers: respHeaders,
       });
