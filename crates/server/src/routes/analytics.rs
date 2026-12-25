@@ -3,7 +3,7 @@
 
 use crate::auth::AuthUser;
 use crate::db_helpers::{
-    load_all_categories, load_visible_transactions, row_to_recurring, row_to_saved_report,
+    load_visible_transactions, row_to_recurring, row_to_saved_report,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -101,6 +101,14 @@ pub struct CashFlowReport {
     pub expense_groups: Vec<CashFlowNode>,
 }
 
+fn is_valid_year_month(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 7
+        && b[4] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+}
+
 async fn get_cash_flow(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
@@ -113,43 +121,79 @@ async fn get_cash_flow(
         .unwrap_or_else(|| format!("{:04}-{:02}", today.year(), today.month()));
 
     let db = state.lock_db()?;
-    let categories = load_all_categories(db.conn())?;
-    let cat_map: BTreeMap<String, _> = categories.into_iter().map(|c| (c.id.clone(), c)).collect();
-    let txs = load_visible_transactions(db.conn(), &user.id)?;
+    let conn = db.conn();
 
     let mut income_cents = 0i64;
     let mut expenses_cents = 0i64;
     let mut income_by_label: BTreeMap<String, i64> = BTreeMap::new();
     let mut expense_by_group: BTreeMap<String, i64> = BTreeMap::new();
 
-    for tx in txs {
-        if tx.is_hidden || tx.is_transfer || !tx.posted_date.starts_with(&month) {
-            continue;
-        }
-        let cat = tx
-            .category_id
-            .as_deref()
-            .and_then(|cid| cat_map.get(cid));
+    let rows: Vec<(bool, String, i64)> = if is_valid_year_month(&month) {
+        let start_date = format!("{month}-01");
+        let end_date = format!("{month}-31");
+        let mut stmt = conn.prepare_cached(
+            "SELECT
+                CASE WHEN t.amount_cents > 0 THEN 1 ELSE 0 END AS is_income,
+                CASE
+                    WHEN t.amount_cents > 0 THEN COALESCE(c.name, 'Other Income')
+                    ELSE COALESCE(c.group_name, 'Uncategorized')
+                END AS label,
+                SUM(ABS(t.amount_cents)) AS total_cents
+             FROM transactions t
+             JOIN accounts a ON a.id = t.account_id
+             LEFT JOIN categories c ON c.id = t.category_id
+             WHERE a.is_hidden = 0
+               AND (a.visibility = 'shared' OR a.owner_user_id = ?1)
+               AND t.is_hidden = 0
+               AND t.is_transfer = 0
+               AND COALESCE(c.is_transfer, 0) = 0
+               AND t.amount_cents != 0
+               AND t.posted_date >= ?2
+               AND t.posted_date <= ?3
+             GROUP BY is_income, label",
+        )?;
+        let out = stmt
+            .query_map(rusqlite::params![&user.id, &start_date, &end_date], |r| {
+                Ok((r.get::<_, i64>(0)? != 0, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        out
+    } else {
+        let mut stmt = conn.prepare_cached(
+            "SELECT
+                CASE WHEN t.amount_cents > 0 THEN 1 ELSE 0 END AS is_income,
+                CASE
+                    WHEN t.amount_cents > 0 THEN COALESCE(c.name, 'Other Income')
+                    ELSE COALESCE(c.group_name, 'Uncategorized')
+                END AS label,
+                SUM(ABS(t.amount_cents)) AS total_cents
+             FROM transactions t
+             JOIN accounts a ON a.id = t.account_id
+             LEFT JOIN categories c ON c.id = t.category_id
+             WHERE a.is_hidden = 0
+               AND (a.visibility = 'shared' OR a.owner_user_id = ?1)
+               AND t.is_hidden = 0
+               AND t.is_transfer = 0
+               AND COALESCE(c.is_transfer, 0) = 0
+               AND t.amount_cents != 0
+               AND substr(t.posted_date, 1, length(?2)) = ?2
+             GROUP BY is_income, label",
+        )?;
+        let out = stmt
+            .query_map(rusqlite::params![&user.id, &month], |r| {
+                Ok((r.get::<_, i64>(0)? != 0, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        out
+    };
 
-        if let Some(c) = cat {
-            if c.is_transfer {
-                continue;
-            }
-        }
-
-        if tx.amount_cents > 0 {
-            income_cents += tx.amount_cents;
-            let label = cat
-                .map(|c| c.name.clone())
-                .unwrap_or_else(|| "Other Income".to_string());
-            *income_by_label.entry(label).or_insert(0) += tx.amount_cents;
-        } else if tx.amount_cents < 0 {
-            let abs = tx.amount_cents.abs();
-            expenses_cents += abs;
-            let group = cat
-                .map(|c| c.group_name.clone())
-                .unwrap_or_else(|| "Uncategorized".to_string());
-            *expense_by_group.entry(group).or_insert(0) += abs;
+    for (is_income, label, total_cents) in rows {
+        if is_income {
+            income_cents += total_cents;
+            *income_by_label.entry(label).or_insert(0) += total_cents;
+        } else {
+            expenses_cents += total_cents;
+            *expense_by_group.entry(label).or_insert(0) += total_cents;
         }
     }
 

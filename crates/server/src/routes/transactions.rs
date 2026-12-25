@@ -355,8 +355,10 @@ async fn list_transactions(
     }
 
     if let Some(month) = parsed.month_filter {
-        sql.push_str(" AND t.posted_date LIKE ?");
-        params.push(format!("{month}-%").into());
+        // Use range bounds instead of LIKE so SQLite uses idx_transactions_posted_date.
+        sql.push_str(" AND t.posted_date >= ? AND t.posted_date <= ?");
+        params.push(format!("{month}-01").into());
+        params.push(format!("{month}-31").into());
     }
     if let Some(after) = parsed.after_date {
         sql.push_str(" AND t.posted_date >= ?");

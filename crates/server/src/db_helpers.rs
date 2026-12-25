@@ -250,7 +250,7 @@ pub fn row_to_saved_report(row: &Row<'_>) -> rusqlite::Result<SavedReport> {
 }
 
 pub fn load_all_categories(conn: &Connection) -> ApiResult<Vec<Category>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, group_name, name, icon, color, is_income, is_transfer, is_system, sort_order
          FROM categories ORDER BY sort_order ASC, name ASC",
     )?;
@@ -261,7 +261,7 @@ pub fn load_all_categories(conn: &Connection) -> ApiResult<Vec<Category>> {
 }
 
 pub fn load_all_rules(conn: &Connection) -> ApiResult<Vec<Rule>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, name, priority, is_enabled, conditions_json, actions_json,
                 stop_processing, created_at, updated_at
          FROM rules ORDER BY priority ASC, created_at ASC",
@@ -279,13 +279,24 @@ pub fn attach_tags_to_transactions(
     if txs.is_empty() {
         return Ok(());
     }
-    let mut stmt = conn.prepare("SELECT transaction_id, tag_id FROM transaction_tags")?;
+    const CHUNK_SIZE: usize = 500;
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
-    let pairs = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for (tx_id, tag_id) in pairs {
-        map.entry(tx_id).or_default().push(tag_id);
+    for chunk in txs.chunks(CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT transaction_id, tag_id FROM transaction_tags
+             WHERE transaction_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let params = rusqlite::params_from_iter(chunk.iter().map(|t| t.id.as_str()));
+        let pairs = stmt
+            .query_map(params, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (tx_id, tag_id) in pairs {
+            map.entry(tx_id).or_default().push(tag_id);
+        }
     }
     for tx in txs {
         if let Some(tags) = map.remove(&tx.id) {
@@ -303,21 +314,32 @@ pub fn attach_tags_to_visible_transactions(
     if txs.is_empty() {
         return Ok(());
     }
-    let mut stmt = conn.prepare(
-        "SELECT tt.transaction_id, tt.tag_id
-         FROM transaction_tags tt
-         JOIN transactions t ON t.id = tt.transaction_id
-         JOIN accounts a ON a.id = t.account_id
-         WHERE a.visibility = 'shared' OR a.owner_user_id = ?1",
-    )?;
+    const CHUNK_SIZE: usize = 499;
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
-    let pairs = stmt
-        .query_map([user_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    for (tx_id, tag_id) in pairs {
-        map.entry(tx_id).or_default().push(tag_id);
+    for chunk in txs.chunks(CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT tt.transaction_id, tt.tag_id
+             FROM transaction_tags tt
+             JOIN transactions t ON t.id = tt.transaction_id
+             JOIN accounts a ON a.id = t.account_id
+             WHERE (a.visibility = 'shared' OR a.owner_user_id = ?)
+               AND tt.transaction_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let params = rusqlite::params_from_iter(
+            std::iter::once(user_id).chain(chunk.iter().map(|t| t.id.as_str())),
+        );
+        let pairs = stmt
+            .query_map(params, |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (tx_id, tag_id) in pairs {
+            map.entry(tx_id).or_default().push(tag_id);
+        }
     }
     for tx in txs {
         if let Some(tags) = map.remove(&tx.id) {
