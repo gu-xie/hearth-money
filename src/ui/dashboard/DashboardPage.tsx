@@ -11,7 +11,7 @@ import type {
   Transaction,
 } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
-import { CACHE_KEYS, getCached, setCached } from "../../state/dataCache";
+import { CACHE_KEYS, dedupeFetch, getCached, setCached } from "../../state/dataCache";
 import { formatYearMonth, getCurrentYearMonth, shiftYearMonth } from "../../utils/date";
 import { BoardColumn, FinanceCard, HouseholdAvatars } from "../shared/BoardPrimitives";
 import { Icon } from "../shared/Icon";
@@ -162,27 +162,41 @@ export const DashboardPage: React.FC = () => {
         setVaultMessage(null);
         setLoaded(true);
 
-        // Non-blocking AI status fetch for onboarding workflow guidance.
-        api
-          .getAiStatus()
-          .then((status) => {
-            if (!cancelled) setAiStatus(hasValidAiStatus(status) ? status : null);
-          })
-          .catch(() => {
-            if (!cancelled) setAiStatus(null);
-          });
+        // Only fetch AI status for empty-vault admin onboarding guidance.
+        if (safeAccts.length === 0 && currentUser?.role === "admin" && !demoMode) {
+          dedupeFetch(CACHE_KEYS.aiStatus, () => api.getAiStatus())
+            .then((status) => {
+              if (cancelled) return;
+              if (hasValidAiStatus(status)) {
+                setCached(CACHE_KEYS.aiStatus, status);
+                setAiStatus(status);
+              } else {
+                setAiStatus(null);
+              }
+            })
+            .catch(() => {
+              if (!cancelled) setAiStatus(null);
+            });
+        } else {
+          setAiStatus(null);
+        }
 
-        // Non-blocking enrichment for 6-month income sparkline & Household Board columns.
-        if (accts.length > 0) {
+        // Non-blocking enrichment for 6-month income sparkline (reusing cached prior months).
+        if (safeAccts.length > 0) {
           const baseMonth = cf.month || currentMonth;
           const priorMonths = [5, 4, 3, 2, 1].map((offset) => shiftYearMonth(baseMonth, -offset));
-          const [priorCashFlows, pulseRes, triageRes] = await Promise.all([
-            Promise.all(priorMonths.map((m) => api.getCashFlow(m).catch(() => null))),
-            api
-              .getSpendPulse({ month: baseMonth, baseline: "avg_6m", pace_adjusted: true })
-              .catch(() => null),
-            api.getTransactions({ unreviewed_only: true }).catch(() => null),
-          ]);
+          const priorCashFlows = await Promise.all(
+            priorMonths.map((m) => {
+              const cachedPrior = getCached<CashFlowReport>(CACHE_KEYS.cashFlow(m));
+              if (cachedPrior) return Promise.resolve(cachedPrior);
+              return dedupeFetch(CACHE_KEYS.cashFlow(m), () => api.getCashFlow(m))
+                .then((res) => {
+                  setCached(CACHE_KEYS.cashFlow(m), res);
+                  return res;
+                })
+                .catch(() => null);
+            }),
+          );
           if (cancelled) return;
 
           const hist = [
@@ -196,14 +210,6 @@ export const DashboardPage: React.FC = () => {
               ? prevMonthCf.income_cents
               : null,
           );
-
-          if (pulseRes && Array.isArray(pulseRes.rows)) {
-            setCached(CACHE_KEYS.spendPulse(currentMonth, "avg_6m", true), pulseRes);
-            setSpendPulse(pulseRes);
-          }
-          if (Array.isArray(triageRes)) {
-            setUnreviewedTxs(triageRes.slice(0, 4));
-          }
         } else {
           setIncomeHistory([]);
           setPrevMonthIncomeCents(null);
@@ -232,7 +238,46 @@ export const DashboardPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [refreshTick, currentMonth, pushToast]);
+  }, [refreshTick, currentMonth, pushToast, currentUser?.role, demoMode]);
+
+  // Fetch Spend Pulse & Triage preview only when the Household Board tab is active.
+  const hasAccounts = accounts.length > 0;
+  const boardMonth = cashFlow?.month || currentMonth;
+  useEffect(() => {
+    if (activeTab !== "board" || !hasAccounts) return;
+    let cancelled = false;
+    const cachedTriage = getCached<Transaction[]>(CACHE_KEYS.transactions("triage", ""));
+    if (Array.isArray(cachedTriage)) {
+      setUnreviewedTxs(cachedTriage.slice(0, 4));
+    }
+    const pulseKey = CACHE_KEYS.spendPulse(boardMonth, "avg_6m", true);
+    const cachedPulse = getCached<SpendPulseReport>(pulseKey);
+    if (cachedPulse && Array.isArray(cachedPulse.rows)) {
+      setSpendPulse(cachedPulse);
+    }
+    (async () => {
+      const [pulseRes, triageRes] = await Promise.all([
+        dedupeFetch(pulseKey, () =>
+          api.getSpendPulse({ month: boardMonth, baseline: "avg_6m", pace_adjusted: true }),
+        ).catch(() => null),
+        dedupeFetch(CACHE_KEYS.transactions("triage", ""), () =>
+          api.getTransactions({ unreviewed_only: true }),
+        ).catch(() => null),
+      ]);
+      if (cancelled) return;
+      if (pulseRes && Array.isArray(pulseRes.rows)) {
+        setCached(pulseKey, pulseRes);
+        setSpendPulse(pulseRes);
+      }
+      if (Array.isArray(triageRes)) {
+        setCached(CACHE_KEYS.transactions("triage", ""), triageRes);
+        setUnreviewedTxs(triageRes.slice(0, 4));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, hasAccounts, boardMonth, refreshTick]);
 
   const latestNw = netWorth[netWorth.length - 1];
   const prevNw = netWorth[Math.max(0, netWorth.length - 2)];

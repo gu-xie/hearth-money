@@ -8,6 +8,7 @@ import type {
   RuleConditions,
   RuleDirection,
   RuleDryRunResult,
+  Transaction,
 } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
 import {
@@ -132,11 +133,14 @@ export const RulesPage: React.FC = () => {
     const startEpoch = getDomainEpoch("rules");
     (async () => {
       try {
+        const cachedAllTxs = getCached<Transaction[]>(CACHE_KEYS.transactions("all", ""));
         const [rs, cats, ai, txs] = await Promise.all([
           api.getRules(),
           api.getCategories(),
           api.getAiStatus(),
-          api.getTransactions(),
+          cachedAllTxs
+            ? Promise.resolve(cachedAllTxs)
+            : api.getTransactions({ limit: 100 }),
         ]);
         if (cancelled) return;
         if (getDomainEpoch("rules") === startEpoch) {
@@ -145,7 +149,6 @@ export const RulesPage: React.FC = () => {
         }
         setCached(CACHE_KEYS.categories, cats);
         setCached(CACHE_KEYS.aiStatus, ai);
-        setCached(CACHE_KEYS.transactions("all", ""), txs);
         setCategories(cats);
         setAiStatus(ai);
         if (cats.length > 0) {

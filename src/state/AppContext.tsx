@@ -14,6 +14,7 @@ import { readPendingPlaidOAuth } from "../utils/plaidLink";
 import {
   CACHE_KEYS,
   clearDataCache,
+  dedupeFetch,
   getDomainEpoch,
   invalidateCache,
   setCached,
@@ -627,7 +628,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
       try {
         const [household, unreviewed, sbStatus] = await Promise.all([
           api.getHouseholdUsers(),
-          api.getTransactions({ unreviewed_only: true }),
+          dedupeFetch(CACHE_KEYS.transactions("triage", ""), () =>
+            api.getTransactions({ unreviewed_only: true }),
+          ),
           !demoMode ? api.getSandboxStatus().catch(() => null) : Promise.resolve(null),
         ]);
         if (cancelled) return;
@@ -917,6 +920,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
       return;
     }
     const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
       void refreshVaultOverview();
     }, 5 * 60 * 1000);
     return () => window.clearInterval(timer);
@@ -948,13 +954,47 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
       "accounts_updated",
     ]);
     let coalesceTimer: number | null = null;
+    const pendingEvents = new Set<string>();
     const unsubscribe = api.subscribeEvents((eventName) => {
       if (!refreshEvents.has(eventName)) return;
       if (shouldSuppressSseEcho(eventName)) return;
+      pendingEvents.add(eventName);
       if (coalesceTimer !== null) return;
       coalesceTimer = window.setTimeout(() => {
         coalesceTimer = null;
-        invalidateCache();
+        const events = Array.from(pendingEvents);
+        pendingEvents.clear();
+        const fullInvalidationEvents = new Set([
+          "sync_completed",
+          "categorization_completed",
+          "import_completed",
+          "demo_reset",
+          "sandbox_updated",
+          "vault_reset",
+        ]);
+        if (events.some((ev) => fullInvalidationEvents.has(ev))) {
+          invalidateCache();
+        } else {
+          const prefixes = new Set<string>();
+          for (const ev of events) {
+            if (ev === "transaction_updated") {
+              prefixes.add("transactions:");
+              prefixes.add("cash-flow:");
+              prefixes.add("spend-pulse:");
+            } else if (ev === "accounts_updated") {
+              prefixes.add("accounts");
+              prefixes.add("net-worth:");
+              prefixes.add("connections");
+            } else if (ev === "connection_health" || ev === "sync_error") {
+              prefixes.add("connections");
+            } else if (ev === "privacy_updated") {
+              prefixes.add("ai-status");
+            }
+          }
+          if (prefixes.size > 0) {
+            invalidateCache(Array.from(prefixes));
+          }
+        }
         triggerRefresh();
       }, 250);
     });

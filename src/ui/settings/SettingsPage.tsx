@@ -101,19 +101,19 @@ export const SettingsPage: React.FC = () => {
   const [memberSaving, setMemberSaving] = useState(false);
   const [memberError, setMemberError] = useState<string | null>(null);
 
-  // Load household members (and pending Google invites in SaaS mode) separately
-  // from vault-proxied endpoints so membership stays accessible even when a vault
-  // is offline or unpaired.
+  // Load household members (and pending Google invites in SaaS mode) only when
+  // the Household tab is active, and fetch them in parallel instead of sequentially.
   useEffect(() => {
+    if (effectiveTab !== "household") return;
     let cancelled = false;
     (async () => {
-      try {
-        const u = await api.getHouseholdUsers();
-        if (!cancelled) {
-          setUsers(Array.isArray(u) ? u : []);
-        }
-      } catch (err) {
-        if (!cancelled) {
+      const usersPromise = api
+        .getHouseholdUsers()
+        .then((u) => {
+          if (!cancelled) setUsers(Array.isArray(u) ? u : []);
+        })
+        .catch((err) => {
+          if (cancelled) return;
           if (
             err instanceof ApiError &&
             (err.code === "vault_not_paired" || err.code === "vault_offline")
@@ -122,31 +122,30 @@ export const SettingsPage: React.FC = () => {
           } else {
             pushToast(err instanceof Error ? err.message : "Failed to load household members");
           }
-        }
-      }
+        });
 
-      if (!usesGoogleIdentity) {
-        if (!cancelled) setInviteSummary(null);
-        return;
-      }
+      const invitesPromise = usesGoogleIdentity
+        ? api
+            .getHouseholdInvites()
+            .then((inv) => {
+              if (!cancelled) setInviteSummary(inv && Array.isArray(inv.invites) ? inv : null);
+            })
+            .catch(() => {
+              if (!cancelled) setInviteSummary(null);
+            })
+        : Promise.resolve().then(() => {
+            if (!cancelled) setInviteSummary(null);
+          });
 
-      try {
-        const inv = await api.getHouseholdInvites();
-        if (!cancelled) {
-          setInviteSummary(inv && Array.isArray(inv.invites) ? inv : null);
-        }
-      } catch {
-        if (!cancelled) {
-          setInviteSummary(null);
-        }
-      }
+      await Promise.all([usersPromise, invitesPromise]);
     })();
     return () => {
       cancelled = true;
     };
-  }, [refreshTick, usesGoogleIdentity, pushToast]);
+  }, [effectiveTab, refreshTick, usesGoogleIdentity, pushToast]);
 
   useEffect(() => {
+    if (effectiveTab !== "ai" && effectiveTab !== "privacy") return;
     let cancelled = false;
     (async () => {
       try {
@@ -170,9 +169,10 @@ export const SettingsPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [refreshTick, pushToast]);
+  }, [effectiveTab, refreshTick, pushToast]);
 
   useEffect(() => {
+    if (effectiveTab !== "privacy") return;
     let cancelled = false;
     (async () => {
       try {
@@ -196,7 +196,7 @@ export const SettingsPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [refreshTick, scopeFilter, pushToast]);
+  }, [effectiveTab, refreshTick, scopeFilter, pushToast]);
 
   const handleToggleLocalOnly = async () => {
     if (!aiStatus || localOnlySaving) return;

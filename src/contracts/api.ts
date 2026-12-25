@@ -486,15 +486,24 @@ export const api = {
       (demo) => demo.createTag(name, color),
     ),
 
-  getTransactions: (params?: { q?: string; unreviewed_only?: boolean; account_id?: string }): Promise<Transaction[]> => {
+  getTransactions: (params?: {
+    q?: string;
+    unreviewed_only?: boolean;
+    account_id?: string;
+    limit?: number;
+  }): Promise<Transaction[]> => {
     const qs = new URLSearchParams();
     if (params?.q) qs.set("q", params.q);
     if (params?.unreviewed_only) qs.set("unreviewed_only", "true");
     if (params?.account_id) qs.set("account_id", params.account_id);
+    if (params?.limit !== undefined) qs.set("limit", String(params.limit));
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return withFallback(
       () => fetchJson<Transaction[]>(`/transactions${suffix}`),
-      (demo) => demo.getTransactions(params),
+      async (demo) => {
+        const rows = await demo.getTransactions(params);
+        return params?.limit !== undefined ? rows.slice(0, params.limit) : rows;
+      },
     );
   },
 

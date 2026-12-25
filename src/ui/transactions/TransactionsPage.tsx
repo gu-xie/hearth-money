@@ -4,6 +4,7 @@ import type { Account, Category, Tag, Transaction } from "../../contracts/types"
 import { useApp } from "../../state/AppContext";
 import {
   CACHE_KEYS,
+  dedupeFetch,
   getCached,
   getDomainEpoch,
   invalidateCache,
@@ -235,10 +236,12 @@ export const TransactionsPage: React.FC = () => {
       setLoaded(true);
     }
     try {
-      const txs = await api.getTransactions({
-        q: effectiveSearch.trim() || undefined,
-        unreviewed_only: filterMode === "triage",
-      });
+      const txs = await dedupeFetch(cacheKey, () =>
+        api.getTransactions({
+          q: effectiveSearch.trim() || undefined,
+          unreviewed_only: filterMode === "triage",
+        }),
+      );
       if (txFetchSeqRef.current !== seq || getDomainEpoch("transactions") !== startEpoch) return;
       setCached(cacheKey, txs);
       setTransactions(txs);
