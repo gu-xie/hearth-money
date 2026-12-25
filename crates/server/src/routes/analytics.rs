@@ -3,7 +3,7 @@
 
 use crate::auth::AuthUser;
 use crate::db_helpers::{
-    load_all_categories, load_visible_transactions, row_to_recurring, row_to_saved_report,
+    load_visible_transactions_without_tags, row_to_recurring, row_to_saved_report,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -80,6 +80,7 @@ async fn get_spend_pulse(
 #[derive(Debug, Deserialize)]
 struct CashFlowQuery {
     month: Option<String>,
+    include_income_history: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -99,6 +100,28 @@ pub struct CashFlowReport {
     pub savings_rate_pct: f64,
     pub income_sources: Vec<CashFlowNode>,
     pub expense_groups: Vec<CashFlowNode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub income_history_cents: Option<Vec<i64>>,
+}
+
+fn is_valid_year_month(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 7
+        && b[4] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+}
+
+fn shift_year_month(ym: &str, delta_months: i32) -> Option<String> {
+    let year: i32 = ym.get(0..4)?.parse().ok()?;
+    let month: i32 = ym.get(5..7)?.parse().ok()?;
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let total = year * 12 + (month - 1) + delta_months;
+    let next_year = total.div_euclid(12);
+    let next_month = total.rem_euclid(12) + 1;
+    Some(format!("{next_year:04}-{next_month:02}"))
 }
 
 async fn get_cash_flow(
@@ -113,43 +136,79 @@ async fn get_cash_flow(
         .unwrap_or_else(|| format!("{:04}-{:02}", today.year(), today.month()));
 
     let db = state.lock_db()?;
-    let categories = load_all_categories(db.conn())?;
-    let cat_map: BTreeMap<String, _> = categories.into_iter().map(|c| (c.id.clone(), c)).collect();
-    let txs = load_visible_transactions(db.conn(), &user.id)?;
+    let conn = db.conn();
 
     let mut income_cents = 0i64;
     let mut expenses_cents = 0i64;
     let mut income_by_label: BTreeMap<String, i64> = BTreeMap::new();
     let mut expense_by_group: BTreeMap<String, i64> = BTreeMap::new();
 
-    for tx in txs {
-        if tx.is_hidden || tx.is_transfer || !tx.posted_date.starts_with(&month) {
-            continue;
-        }
-        let cat = tx
-            .category_id
-            .as_deref()
-            .and_then(|cid| cat_map.get(cid));
+    let rows: Vec<(bool, String, i64)> = if is_valid_year_month(&month) {
+        let start_date = format!("{month}-01");
+        let end_date = format!("{month}-31");
+        let mut stmt = conn.prepare_cached(
+            "SELECT
+                CASE WHEN t.amount_cents > 0 THEN 1 ELSE 0 END AS is_income,
+                CASE
+                    WHEN t.amount_cents > 0 THEN COALESCE(c.name, 'Other Income')
+                    ELSE COALESCE(c.group_name, 'Uncategorized')
+                END AS label,
+                SUM(ABS(t.amount_cents)) AS total_cents
+             FROM transactions t
+             JOIN accounts a ON a.id = t.account_id
+             LEFT JOIN categories c ON c.id = t.category_id
+             WHERE a.is_hidden = 0
+               AND (a.visibility = 'shared' OR a.owner_user_id = ?1)
+               AND t.is_hidden = 0
+               AND t.is_transfer = 0
+               AND COALESCE(c.is_transfer, 0) = 0
+               AND t.amount_cents != 0
+               AND t.posted_date >= ?2
+               AND t.posted_date <= ?3
+             GROUP BY is_income, label",
+        )?;
+        let out = stmt
+            .query_map(rusqlite::params![&user.id, &start_date, &end_date], |r| {
+                Ok((r.get::<_, i64>(0)? != 0, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        out
+    } else {
+        let mut stmt = conn.prepare_cached(
+            "SELECT
+                CASE WHEN t.amount_cents > 0 THEN 1 ELSE 0 END AS is_income,
+                CASE
+                    WHEN t.amount_cents > 0 THEN COALESCE(c.name, 'Other Income')
+                    ELSE COALESCE(c.group_name, 'Uncategorized')
+                END AS label,
+                SUM(ABS(t.amount_cents)) AS total_cents
+             FROM transactions t
+             JOIN accounts a ON a.id = t.account_id
+             LEFT JOIN categories c ON c.id = t.category_id
+             WHERE a.is_hidden = 0
+               AND (a.visibility = 'shared' OR a.owner_user_id = ?1)
+               AND t.is_hidden = 0
+               AND t.is_transfer = 0
+               AND COALESCE(c.is_transfer, 0) = 0
+               AND t.amount_cents != 0
+               AND substr(t.posted_date, 1, length(?2)) = ?2
+             GROUP BY is_income, label",
+        )?;
+        let out = stmt
+            .query_map(rusqlite::params![&user.id, &month], |r| {
+                Ok((r.get::<_, i64>(0)? != 0, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        out
+    };
 
-        if let Some(c) = cat {
-            if c.is_transfer {
-                continue;
-            }
-        }
-
-        if tx.amount_cents > 0 {
-            income_cents += tx.amount_cents;
-            let label = cat
-                .map(|c| c.name.clone())
-                .unwrap_or_else(|| "Other Income".to_string());
-            *income_by_label.entry(label).or_insert(0) += tx.amount_cents;
-        } else if tx.amount_cents < 0 {
-            let abs = tx.amount_cents.abs();
-            expenses_cents += abs;
-            let group = cat
-                .map(|c| c.group_name.clone())
-                .unwrap_or_else(|| "Uncategorized".to_string());
-            *expense_by_group.entry(group).or_insert(0) += abs;
+    for (is_income, label, total_cents) in rows {
+        if is_income {
+            income_cents += total_cents;
+            *income_by_label.entry(label).or_insert(0) += total_cents;
+        } else {
+            expenses_cents += total_cents;
+            *expense_by_group.entry(label).or_insert(0) += total_cents;
         }
     }
 
@@ -184,6 +243,54 @@ async fn get_cash_flow(
         .collect();
     expense_groups.sort_by_key(|a| std::cmp::Reverse(a.amount_cents));
 
+    let income_history_cents = if let Some(raw_n) = q.include_income_history {
+        let count = raw_n.clamp(1, 24) as usize;
+        if is_valid_year_month(&month) {
+            let mut months_vec = Vec::with_capacity(count);
+            for offset in (0..count).rev() {
+                if let Some(m) = shift_year_month(&month, -(offset as i32)) {
+                    months_vec.push(m);
+                }
+            }
+            if let (Some(first_m), Some(last_m)) = (months_vec.first(), months_vec.last()) {
+                let start_date = format!("{first_m}-01");
+                let end_date = format!("{last_m}-31");
+                let mut hist_stmt = conn.prepare_cached(
+                    "SELECT substr(t.posted_date, 1, 7) AS ym, SUM(t.amount_cents)
+                     FROM transactions t
+                     JOIN accounts a ON a.id = t.account_id
+                     LEFT JOIN categories c ON c.id = t.category_id
+                     WHERE a.is_hidden = 0
+                       AND (a.visibility = 'shared' OR a.owner_user_id = ?1)
+                       AND t.is_hidden = 0
+                       AND t.is_transfer = 0
+                       AND COALESCE(c.is_transfer, 0) = 0
+                       AND t.amount_cents > 0
+                       AND t.posted_date >= ?2
+                       AND t.posted_date <= ?3
+                     GROUP BY ym",
+                )?;
+                let by_ym: BTreeMap<String, i64> = hist_stmt
+                    .query_map(rusqlite::params![&user.id, &start_date, &end_date], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    })?
+                    .collect::<Result<BTreeMap<_, _>, _>>()?;
+                Some(
+                    months_vec
+                        .iter()
+                        .map(|m| by_ym.get(m).copied().unwrap_or(0))
+                        .collect(),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Ok(Json(CashFlowReport {
         month,
         income_cents,
@@ -192,6 +299,7 @@ async fn get_cash_flow(
         savings_rate_pct,
         income_sources,
         expense_groups,
+        income_history_cents,
     }))
 }
 
@@ -221,11 +329,12 @@ async fn detect_recurring(
     AuthUser(user): AuthUser,
 ) -> ApiResult<Json<Vec<RecurringSeries>>> {
     let db = state.lock_db()?;
-    let txs = load_visible_transactions(db.conn(), &user.id)?;
+    let txs = load_visible_transactions_without_tags(db.conn(), &user.id)?;
     let detected = detect_recurring_series(&txs, Utc::now().date_naive());
 
-    for s in &detected {
-        db.conn().execute(
+    let tx_guard = db.conn().unchecked_transaction()?;
+    {
+        let mut stmt = tx_guard.prepare_cached(
             "INSERT INTO recurring_series (
                 id, merchant_name, category_id, account_id, cadence,
                 expected_amount_cents, last_amount_cents, next_expected_date,
@@ -238,7 +347,9 @@ async fn detect_recurring(
                 status = excluded.status,
                 price_change_pct = excluded.price_change_pct,
                 updated_at = excluded.updated_at",
-            rusqlite::params![
+        )?;
+        for s in &detected {
+            stmt.execute(rusqlite::params![
                 s.id,
                 s.merchant_name,
                 s.category_id,
@@ -251,9 +362,10 @@ async fn detect_recurring(
                 s.price_change_pct,
                 s.created_at,
                 s.updated_at,
-            ],
-        )?;
+            ])?;
+        }
     }
+    tx_guard.commit()?;
 
     Ok(Json(detected))
 }

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../contracts/api";
 import type {
   CashFlowReport,
@@ -8,7 +8,14 @@ import type {
   Transaction,
 } from "../../contracts/types";
 import { useApp, usePrivacyBlurOptional } from "../../state/AppContext";
-import { CACHE_KEYS, getCached, setCached } from "../../state/dataCache";
+import {
+  CACHE_KEYS,
+  dedupeFetch,
+  getCached,
+  getFreshCached,
+  METADATA_CACHE_TTL_MS,
+  setCached,
+} from "../../state/dataCache";
 import {
   formatYearMonth,
   getCurrentYearMonth,
@@ -150,7 +157,7 @@ function formatRangeSpan(startYm: string, endYm: string): string {
 }
 
 export const ReportsPage: React.FC = () => {
-  const { refreshTick, triggerRefresh, pushToast, navigateToTransactions, isWritable, pendingNetWorthHistory } = useApp();
+  const { refreshTick, pushToast, navigateToTransactions, isWritable, pendingNetWorthHistory } = useApp();
   const blurred = usePrivacyBlurOptional();
   const nwLayout = useChartLayout();
   const ieLayout = useChartLayout();
@@ -188,19 +195,28 @@ export const ReportsPage: React.FC = () => {
   );
   const [newReportName, setNewReportName] = useState("");
 
+  const lastRefreshTickRef = useRef(refreshTick);
+
   useEffect(() => {
     let cancelled = false;
+    const isRefresh = lastRefreshTickRef.current !== refreshTick;
+    lastRefreshTickRef.current = refreshTick;
     (async () => {
       try {
+        const freshCats = !isRefresh
+          ? getFreshCached<Category[]>(CACHE_KEYS.categories, METADATA_CACHE_TTL_MS)
+          : undefined;
         const [txs, cats, nw, reps] = await Promise.all([
           api.getTransactions(),
-          api.getCategories(),
+          freshCats
+            ? Promise.resolve(freshCats)
+            : dedupeFetch(CACHE_KEYS.categories, () => api.getCategories()),
           api.getNetWorth("all"),
           api.getSavedReports(),
         ]);
         if (!cancelled) {
           setCached(CACHE_KEYS.transactions("all", ""), txs);
-          setCached(CACHE_KEYS.categories, cats);
+          if (!freshCats) setCached(CACHE_KEYS.categories, cats);
           setCached(CACHE_KEYS.netWorth("all"), nw);
           setCached(CACHE_KEYS.savedReports, reps);
           setTransactions(txs);
@@ -764,13 +780,17 @@ export const ReportsPage: React.FC = () => {
     };
     setSavingReport(true);
     try {
-      await api.createSavedReport({
+      const created = await api.createSavedReport({
         name: newReportName.trim(),
         report_type: "custom_cash_flow",
         query_json: JSON.stringify(query),
       });
+      setSavedReports((prev) => {
+        const next = [created, ...prev.filter((r) => r.id !== created.id)];
+        setCached(CACHE_KEYS.savedReports, next);
+        return next;
+      });
       setNewReportName("");
-      triggerRefresh();
       pushToast("Saved custom report");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to save report");
@@ -826,7 +846,11 @@ export const ReportsPage: React.FC = () => {
       await api.deleteSavedReport(rep.id);
       if (activeSavedId === rep.id) setActiveSavedId(null);
       setConfirmDeleteReportId(null);
-      triggerRefresh();
+      setSavedReports((prev) => {
+        const next = prev.filter((r) => r.id !== rep.id);
+        setCached(CACHE_KEYS.savedReports, next);
+        return next;
+      });
       pushToast(`Deleted saved report "${rep.name}"`);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to delete report");

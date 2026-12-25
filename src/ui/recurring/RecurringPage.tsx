@@ -1,8 +1,15 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../contracts/api";
 import type { Category, RecurringSeries } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
-import { CACHE_KEYS, getCached, setCached } from "../../state/dataCache";
+import {
+  CACHE_KEYS,
+  dedupeFetch,
+  getCached,
+  getFreshCached,
+  METADATA_CACHE_TTL_MS,
+  setCached,
+} from "../../state/dataCache";
 import { formatYearMonth, getCurrentYearMonth } from "../../utils/date";
 import { BoardColumn, FinanceCard } from "../shared/BoardPrimitives";
 import { Icon } from "../shared/Icon";
@@ -64,7 +71,7 @@ function getTodayLocalIso(): string {
 }
 
 export const RecurringPage: React.FC = () => {
-  const { refreshTick, triggerRefresh, pushToast, navigateToTransactions, privacyBlur, demoMode, isWritable } = useApp();
+  const { refreshTick, pushToast, navigateToTransactions, privacyBlur, demoMode, isWritable } = useApp();
   const [series, setSeries] = useState<RecurringSeries[]>(
     () => getCached<RecurringSeries[]>(CACHE_KEYS.recurring) ?? [],
   );
@@ -75,14 +82,26 @@ export const RecurringPage: React.FC = () => {
   const [viewMode, setViewMode] = useState<RecurringViewMode>("board");
   const [hikesOnly, setHikesOnly] = useState(false);
 
+  const lastRefreshTickRef = useRef(refreshTick);
+
   useEffect(() => {
     let cancelled = false;
+    const isRefresh = lastRefreshTickRef.current !== refreshTick;
+    lastRefreshTickRef.current = refreshTick;
     (async () => {
       try {
-        const [rec, cats] = await Promise.all([api.getRecurring(), api.getCategories()]);
+        const freshCats = !isRefresh
+          ? getFreshCached<Category[]>(CACHE_KEYS.categories, METADATA_CACHE_TTL_MS)
+          : undefined;
+        const [rec, cats] = await Promise.all([
+          api.getRecurring(),
+          freshCats
+            ? Promise.resolve(freshCats)
+            : dedupeFetch(CACHE_KEYS.categories, () => api.getCategories()),
+        ]);
         if (!cancelled) {
           setCached(CACHE_KEYS.recurring, rec);
-          setCached(CACHE_KEYS.categories, cats);
+          if (!freshCats) setCached(CACHE_KEYS.categories, cats);
           setSeries(rec);
           setCategories(cats);
         }
@@ -101,8 +120,9 @@ export const RecurringPage: React.FC = () => {
     setDetecting(true);
     try {
       const detected = await api.detectRecurring();
-      setSeries(detected);
-      triggerRefresh();
+      const refreshed = await api.getRecurring().catch(() => detected);
+      setCached(CACHE_KEYS.recurring, refreshed);
+      setSeries(refreshed);
       pushToast(`Detected ${detected.length} recurring ${detected.length === 1 ? "bill" : "bills"}`);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to re-detect recurring bills");

@@ -178,7 +178,9 @@ async fn security_headers_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    let path = req.uri().path().to_string();
     let mut resp = next.run(req).await;
+    let is_ok = resp.status().is_success();
     let headers = resp.headers_mut();
     let csp = if !state.local_only_mode() && state.is_plaid_byo_configured() {
         PLAID_ENABLED_CSP
@@ -201,6 +203,25 @@ async fn security_headers_middleware(
         axum::http::header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+    if is_ok && !headers.contains_key(axum::http::header::CACHE_CONTROL) {
+        if path.starts_with("/assets/") {
+            headers.insert(
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            );
+        } else if !path.starts_with("/api/") && path != "/healthz" {
+            let is_html = headers
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.starts_with("text/html"));
+            if is_html {
+                headers.insert(
+                    axum::http::header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-cache"),
+                );
+            }
+        }
+    }
     resp
 }
 

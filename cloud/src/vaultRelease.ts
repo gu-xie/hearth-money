@@ -7,6 +7,8 @@ export const LATEST_RELEASE_PAGE_URL =
 
 const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const NEGATIVE_CACHE_TTL_MS = 60 * 1000; // 1 minute
+const FORCE_REFRESH_COOLDOWN_MS = 30 * 1000; // 30 seconds
+const EDGE_CACHE_KEY = "https://hearthmoney.app/__internal/latest-vault-release-v1";
 
 export type ReleaseFetch = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -22,13 +24,22 @@ export type VaultUpdateStatus = "up_to_date" | "outdated" | "unknown";
 
 interface CacheEntry {
   release: LatestVaultRelease | null;
+  fetchedAt: number;
   expiresAt: number;
 }
 
 let cachedRelease: CacheEntry | null = null;
+let inFlightReleaseFetch: Promise<LatestVaultRelease | null> | null = null;
 
 export function clearLatestVaultReleaseCache(): void {
   cachedRelease = null;
+  inFlightReleaseFetch = null;
+}
+
+function getDefaultEdgeCache(): Cache | null {
+  if (typeof caches === "undefined") return null;
+  const candidate = (caches as unknown as { default?: Cache }).default;
+  return candidate ?? null;
 }
 
 /**
@@ -111,71 +122,124 @@ export async function fetchLatestVaultRelease(
 
   const useCache = !releaseFetch;
   const now = Date.now();
-  if (useCache && !forceRefresh && cachedRelease && cachedRelease.expiresAt > now) {
-    return cachedRelease.release;
+  if (useCache && cachedRelease) {
+    if (!forceRefresh && cachedRelease.expiresAt > now) {
+      return cachedRelease.release;
+    }
+    if (forceRefresh && now - cachedRelease.fetchedAt < FORCE_REFRESH_COOLDOWN_MS) {
+      return cachedRelease.release;
+    }
   }
 
-  const fetcher: ReleaseFetch = releaseFetch ?? ((input, init) => fetch(input, init));
-  const headers: Record<string, string> = {
-    Accept: "application/vnd.github+json",
-    "User-Agent": "Hearth-Money-Cloud",
+  if (useCache && !forceRefresh) {
+    const edgeCache = getDefaultEdgeCache();
+    if (edgeCache) {
+      try {
+        const hit = await edgeCache.match(EDGE_CACHE_KEY);
+        if (hit) {
+          const parsed = (await hit.json()) as { release: LatestVaultRelease | null };
+          cachedRelease = {
+            release: parsed.release ?? null,
+            fetchedAt: now,
+            expiresAt: now + (parsed.release ? CACHE_TTL_MS : NEGATIVE_CACHE_TTL_MS),
+          };
+          return cachedRelease.release;
+        }
+      } catch {
+        // Ignore edge cache read failures.
+      }
+    }
+  }
+
+  if (useCache && inFlightReleaseFetch) {
+    return inFlightReleaseFetch;
+  }
+
+  const runFetch = async (): Promise<LatestVaultRelease | null> => {
+    const fetcher: ReleaseFetch = releaseFetch ?? ((input, init) => fetch(input, init));
+    const headers: Record<string, string> = {
+      Accept: "application/vnd.github+json",
+      "User-Agent": "Hearth-Money-Cloud",
+    };
+    if (env?.GITHUB_TOKEN?.trim()) {
+      headers.Authorization = `Bearer ${env.GITHUB_TOKEN.trim()}`;
+    }
+
+    const writeCache = async (release: LatestVaultRelease | null, ttlMs: number) => {
+      if (!useCache) return;
+      const fetchedAt = Date.now();
+      cachedRelease = { release, fetchedAt, expiresAt: fetchedAt + ttlMs };
+      const edgeCache = getDefaultEdgeCache();
+      if (edgeCache) {
+        const ttlSec = Math.max(1, Math.floor(ttlMs / 1000));
+        await edgeCache
+          .put(
+            EDGE_CACHE_KEY,
+            new Response(JSON.stringify({ release }), {
+              headers: {
+                "content-type": "application/json",
+                "cache-control": `public, max-age=${ttlSec}`,
+              },
+            }),
+          )
+          .catch(() => {});
+      }
+    };
+
+    try {
+      const resp = await fetcher(LATEST_RELEASE_API_URL, {
+        method: "GET",
+        headers,
+      });
+      if (!resp.ok) {
+        await writeCache(null, NEGATIVE_CACHE_TTL_MS);
+        return null;
+      }
+      const data = (await resp.json()) as {
+        tag_name?: unknown;
+        html_url?: unknown;
+        body?: unknown;
+        draft?: unknown;
+        prerelease?: unknown;
+        published_at?: unknown;
+      };
+      if (data.draft === true || data.prerelease === true) {
+        await writeCache(null, NEGATIVE_CACHE_TTL_MS);
+        return null;
+      }
+      const tag = typeof data.tag_name === "string" ? data.tag_name.trim() : "";
+      const parsed = parseSemver(tag);
+      if (!parsed) {
+        await writeCache(null, NEGATIVE_CACHE_TTL_MS);
+        return null;
+      }
+      const version = parsed.join(".");
+      const release: LatestVaultRelease = {
+        version,
+        tag: tag.startsWith("v") ? tag : `v${version}`,
+        url:
+          typeof data.html_url === "string" && data.html_url.startsWith("https://")
+            ? data.html_url
+            : LATEST_RELEASE_PAGE_URL,
+        notes: sanitizeReleaseNotes(data.body),
+        published_at: typeof data.published_at === "string" ? data.published_at : null,
+      };
+      await writeCache(release, CACHE_TTL_MS);
+      return release;
+    } catch {
+      await writeCache(null, NEGATIVE_CACHE_TTL_MS);
+      return null;
+    }
   };
-  if (env?.GITHUB_TOKEN?.trim()) {
-    headers.Authorization = `Bearer ${env.GITHUB_TOKEN.trim()}`;
-  }
 
-  try {
-    const resp = await fetcher(LATEST_RELEASE_API_URL, {
-      method: "GET",
-      headers,
-    });
-    if (!resp.ok) {
-      if (useCache) {
-        cachedRelease = { release: null, expiresAt: now + NEGATIVE_CACHE_TTL_MS };
-      }
-      return null;
-    }
-    const data = (await resp.json()) as {
-      tag_name?: unknown;
-      html_url?: unknown;
-      body?: unknown;
-      draft?: unknown;
-      prerelease?: unknown;
-      published_at?: unknown;
-    };
-    if (data.draft === true || data.prerelease === true) {
-      if (useCache) {
-        cachedRelease = { release: null, expiresAt: now + NEGATIVE_CACHE_TTL_MS };
-      }
-      return null;
-    }
-    const tag = typeof data.tag_name === "string" ? data.tag_name.trim() : "";
-    const parsed = parseSemver(tag);
-    if (!parsed) {
-      if (useCache) {
-        cachedRelease = { release: null, expiresAt: now + NEGATIVE_CACHE_TTL_MS };
-      }
-      return null;
-    }
-    const version = parsed.join(".");
-    const release: LatestVaultRelease = {
-      version,
-      tag: tag.startsWith("v") ? tag : `v${version}`,
-      url:
-        typeof data.html_url === "string" && data.html_url.startsWith("https://")
-          ? data.html_url
-          : LATEST_RELEASE_PAGE_URL,
-      notes: sanitizeReleaseNotes(data.body),
-      published_at: typeof data.published_at === "string" ? data.published_at : null,
-    };
-    if (useCache) {
-      cachedRelease = { release, expiresAt: now + CACHE_TTL_MS };
-    }
-    return release;
-  } catch {
-    if (useCache) {
-      cachedRelease = { release: null, expiresAt: now + NEGATIVE_CACHE_TTL_MS };
-    }
-    return null;
+  if (!useCache) {
+    return runFetch();
   }
+  const promise = runFetch().finally(() => {
+    if (inFlightReleaseFetch === promise) {
+      inFlightReleaseFetch = null;
+    }
+  });
+  inFlightReleaseFetch = promise;
+  return promise;
 }

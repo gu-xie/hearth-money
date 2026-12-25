@@ -1,4 +1,5 @@
 import type { MiddlewareHandler } from "hono";
+import { releaseStoreDb } from "../db";
 import type { AppEnv } from "./auth";
 
 const VAULT_PROXY_PREFIXES = [
@@ -65,6 +66,7 @@ export function createVaultProxyHandler(
         forwardHeaders.set("x-hearth-tunnel-secret", c.env.CLOUD_VAULT_SHARED_SECRET.trim());
       }
       const hasBody = !["GET", "HEAD"].includes(c.req.method.toUpperCase());
+      await releaseStoreDb(c.get("store"));
       return cloudVaultFetch(
         new Request(targetUrl, {
           method: c.req.method,
@@ -95,6 +97,8 @@ export function createVaultProxyHandler(
       503,
     );
   }
+
+  await releaseStoreDb(c.get("store"));
 
   const stub = c.env.VAULT_RELAY.get(c.env.VAULT_RELAY.idFromName(session.household.id));
 

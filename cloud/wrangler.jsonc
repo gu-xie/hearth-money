@@ -43,7 +43,8 @@
     "MANAGED_PLAID_ENABLED": "false"
   },
   "observability": {
-    "enabled": true
+    "enabled": true,
+    "head_sampling_rate": 0.1
   },
   // Production custom domain & Hyperdrive binding (configure Hyperdrive ID once Neon is provisioned):
   "env": {

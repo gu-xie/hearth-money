@@ -610,13 +610,25 @@ async fn get_net_worth(
     let months = q.months.unwrap_or(12).clamp(1, 60);
     let db = state.lock_db()?;
 
-    // Aggregate historical snapshots from `account_balances` scoped to visible, non-hidden accounts.
-    let mut stmt = db.conn().prepare(
-        "SELECT substr(b.as_of_date, 1, 7) AS ym, b.as_of_date, b.account_id, b.balance_cents
-         FROM account_balances b
-         JOIN accounts a ON a.id = b.account_id
-         WHERE a.is_hidden = 0 AND (a.visibility = 'shared' OR a.owner_user_id = ?1)
-         ORDER BY b.as_of_date ASC",
+    // Aggregate to at most 1 snapshot per (month, account_id) directly in SQLite
+    // (preserving full history without a date cutoff for carry-forward semantics).
+    let mut stmt = db.conn().prepare_cached(
+        "SELECT ym, as_of_date, account_id, balance_cents
+         FROM (
+             SELECT substr(b.as_of_date, 1, 7) AS ym,
+                    b.as_of_date,
+                    b.account_id,
+                    b.balance_cents,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY substr(b.as_of_date, 1, 7), b.account_id
+                        ORDER BY b.as_of_date DESC
+                    ) AS rn
+             FROM account_balances b
+             JOIN accounts a ON a.id = b.account_id
+             WHERE a.is_hidden = 0 AND (a.visibility = 'shared' OR a.owner_user_id = ?1)
+         )
+         WHERE rn = 1
+         ORDER BY ym ASC",
     )?;
 
     // For each (month, account_id), keep the latest snapshot in that month.

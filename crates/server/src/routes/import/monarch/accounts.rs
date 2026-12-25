@@ -731,19 +731,34 @@ impl Plan {
     ) -> ApiResult<()> {
         let mut seen = HashMap::new();
         let mut latest: HashMap<String, String> = HashMap::new();
-        let mut stmt = conn.prepare("SELECT as_of_date, balance_cents, source FROM account_balances WHERE account_id = ?1 ORDER BY as_of_date")?;
-        for (id, target) in &self.targets {
-            if target.create {
-                continue;
-            }
-            let mut history = stmt.query([id])?;
-            while let Some(row) = history.next()? {
-                let date: String = row.get(0)?;
-                latest.insert(id.clone(), date.clone());
-                seen.insert(
-                    (id.clone(), date),
-                    (row.get::<_, i64>(1)?, row.get::<_, String>(2)?),
+        if !rows.is_empty() {
+            let existing_ids: Vec<&str> = self
+                .targets
+                .iter()
+                .filter(|(_, target)| !target.create)
+                .map(|(id, _)| id.as_str())
+                .collect();
+            for chunk in existing_ids.chunks(499) {
+                let placeholders = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT account_id, as_of_date, balance_cents, source
+                     FROM account_balances
+                     WHERE account_id IN ({placeholders})
+                     ORDER BY account_id, as_of_date"
                 );
+                let mut stmt = conn.prepare(&sql)?;
+                let mut history = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+                while let Some(row) = history.next()? {
+                    let id: String = row.get(0)?;
+                    let date: String = row.get(1)?;
+                    latest.insert(id.clone(), date.clone());
+                    seen.insert(
+                        (id, date),
+                        (row.get::<_, i64>(2)?, row.get::<_, String>(3)?),
+                    );
+                }
             }
         }
         let mut invalid_assets = HashSet::new();

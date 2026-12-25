@@ -254,7 +254,9 @@ export class VaultRelayDO extends DurableObject<Env> {
       }
     });
 
-    const bodyBuf = await request.arrayBuffer();
+    const upperMethod = targetMethod.toUpperCase();
+    const hasBody = upperMethod !== "GET" && upperMethod !== "HEAD" && request.body !== null;
+    const bodyBuf = hasBody ? await request.arrayBuffer() : null;
     const requestId = `req-${randomHex(12)}`;
     const frame: TunnelHttpRequestFrame = {
       type: "http_request",
@@ -263,7 +265,8 @@ export class VaultRelayDO extends DurableObject<Env> {
       path: targetPath,
       query: targetQuery,
       headers: forwardHeaders,
-      body_base64: bytesToBase64(new Uint8Array(bodyBuf)),
+      body_base64:
+        bodyBuf && bodyBuf.byteLength > 0 ? bytesToBase64(new Uint8Array(bodyBuf)) : "",
       verified_user: {
         id: userId,
         email: userEmail,
@@ -370,6 +373,7 @@ export class VaultRelayDO extends DurableObject<Env> {
   }
 
   private broadcastSse(frame: TunnelSseEventFrame): void {
+    if (this.sseControllers.size === 0) return;
     const payload = this.encoder.encode(
       `event: ${frame.event}\ndata: ${JSON.stringify(frame.data)}\n\n`,
     );

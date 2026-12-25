@@ -79,7 +79,10 @@ pub fn validate_draft_rule(rule: &Rule) -> Result<(), InsightsError> {
 }
 
 fn parse_dollar_amount_cents(text: &str) -> Option<i64> {
-    let re = Regex::new(r"\$?(\d+(?:\.\d{1,2})?)").ok()?;
+    static AMOUNT_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = AMOUNT_RE.get_or_init(|| {
+        Regex::new(r"\$?(\d+(?:\.\d{1,2})?)").expect("valid dollar amount regex")
+    });
     let caps = re.captures(text)?;
     let val: f64 = caps.get(1)?.as_str().parse().ok()?;
     Some((val * 100.0).round() as i64)

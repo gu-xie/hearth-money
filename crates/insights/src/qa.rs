@@ -766,7 +766,10 @@ pub fn infer_query_spec_from_question_with_context(
 
 fn extract_explicit_month(q: &str) -> Option<(String, String)> {
     // Match YYYY-MM anywhere in the question.
-    let re = regex::Regex::new(r"\b(20\d{2})-(0[1-9]|1[0-2])\b").ok()?;
+    static MONTH_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = MONTH_RE.get_or_init(|| {
+        regex::Regex::new(r"\b(20\d{2})-(0[1-9]|1[0-2])\b").expect("valid month regex")
+    });
     let caps = re.captures(q)?;
     let year: i32 = caps.get(1)?.as_str().parse().ok()?;
     let month: u32 = caps.get(2)?.as_str().parse().ok()?;

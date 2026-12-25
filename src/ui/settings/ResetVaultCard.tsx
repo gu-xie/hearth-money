@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { api } from "../../contracts/api";
 import type { VaultResetSummary } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
-import { clearDataCache } from "../../state/dataCache";
+import { invalidateCache, withSuppressedSseEcho } from "../../state/dataCache";
 import { Icon } from "../shared/Icon";
 
 const REQUIRED_PHRASE = "RESET VAULT";
@@ -16,7 +16,7 @@ export const ResetVaultCard: React.FC<ResetVaultCardProps> = ({
   disabled = false,
   disabledReason,
 }) => {
-  const { currentUser, demoMode, pushToast, triggerRefresh, vaultOverview } = useApp();
+  const { currentUser, demoMode, pushToast, triggerRefresh, refreshHouseholdMeta, vaultOverview } = useApp();
   const isAdmin = currentUser?.role === "admin";
   const activePrimaryVaultId =
     vaultOverview?.vaults.find((v) => v.is_primary && !v.revoked_at)?.id ?? null;
@@ -181,15 +181,18 @@ export const ResetVaultCard: React.FC<ResetVaultCardProps> = ({
     setResetting(true);
     setResetError(null);
     try {
-      const res = await api.resetVault({
-        confirm_phrase: confirmPhrase,
-        acknowledge_permanent: true,
-        clear_ai_keys: clearAiKeys,
-        expected_vault_instance_id: summary.vault_instance_id,
-        expected_vault_generation: summary.vault_generation,
-      });
-      clearDataCache();
+      const res = await withSuppressedSseEcho("vault_reset", () =>
+        api.resetVault({
+          confirm_phrase: confirmPhrase,
+          acknowledge_permanent: true,
+          clear_ai_keys: clearAiKeys,
+          expected_vault_instance_id: summary.vault_instance_id,
+          expected_vault_generation: summary.vault_generation,
+        }),
+      );
+      invalidateCache();
       setModalOpen(false);
+      refreshHouseholdMeta();
       triggerRefresh();
       pushToast(
         `Vault reset complete — removed ${res.wiped_accounts} account${res.wiped_accounts === 1 ? "" : "s"}, ${res.wiped_transactions} transaction${res.wiped_transactions === 1 ? "" : "s"}, and ${res.wiped_connections} bank feed${res.wiped_connections === 1 ? "" : "s"}.`,

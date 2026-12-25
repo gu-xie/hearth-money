@@ -299,6 +299,9 @@ pub async fn run_tunnel_with_shutdown(
             }
         };
 
+        // Add bounded jitter (0-25% of backoff) to prevent thundering-herd reconnects on relay deploys.
+        let jitter_ms = rand::Rng::gen_range(&mut rand::thread_rng(), 0..=(backoff_secs * 250).max(1));
+        let sleep_dur = Duration::from_secs(backoff_secs) + Duration::from_millis(jitter_ms);
         publish_state(
             &status_tx,
             TunnelState::Reconnecting {
@@ -308,7 +311,7 @@ pub async fn run_tunnel_with_shutdown(
         );
         tracing::info!(retry_in_secs = backoff_secs, "reconnecting to vault relay");
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+            _ = tokio::time::sleep(sleep_dur) => {}
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     publish_state(&status_tx, TunnelState::Stopped);
@@ -316,7 +319,7 @@ pub async fn run_tunnel_with_shutdown(
                 }
             }
         }
-        backoff_secs = (backoff_secs * 2).min(30);
+        backoff_secs = (backoff_secs * 2).min(60);
     }
 }
 
@@ -394,7 +397,10 @@ async fn run_single_connection(
     // Edge-handled "ping" keepalive (Cloudflare Durable Object auto-responds "pong" without waking).
     let ping_out = out_tx.clone();
     let ping_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(25));
+        let ping_period = Duration::from_secs(25);
+        let mut interval =
+            tokio::time::interval_at(tokio::time::Instant::now() + ping_period, ping_period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
             if ping_out.send(Message::Text("ping".into())).is_err() {

@@ -4,8 +4,9 @@
 use crate::auth::AuthUser;
 use crate::db_helpers::{
     load_all_categories, load_all_rules,
-    load_visible_transactions_including_hidden_accounts, require_admin, row_to_account,
-    row_to_recurring, row_to_tag, seed_default_categories_if_empty,
+    load_visible_transactions_including_hidden_accounts,
+    load_visible_transactions_including_hidden_accounts_without_tags, require_admin,
+    row_to_account, row_to_recurring, row_to_tag, seed_default_categories_if_empty,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -112,19 +113,41 @@ async fn get_vault_summary(
     require_admin(&user)?;
     let db = state.lock_db()?;
     let conn = db.conn();
-    let count = |table: &str| -> ApiResult<i64> {
-        let sql = format!("SELECT COUNT(*) FROM {table}");
-        Ok(conn.query_row(&sql, [], |r| r.get(0))?)
-    };
+    let (accounts, transactions, connections, rules, monarch_imports, saved_reports): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = conn.prepare_cached(
+        "SELECT
+            (SELECT COUNT(*) FROM accounts),
+            (SELECT COUNT(*) FROM transactions),
+            (SELECT COUNT(*) FROM connections),
+            (SELECT COUNT(*) FROM rules),
+            (SELECT COUNT(*) FROM monarch_imports),
+            (SELECT COUNT(*) FROM saved_reports)",
+    )?
+    .query_row([], |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+        ))
+    })?;
     Ok(Json(VaultSummaryResponse {
         vault_instance_id: state.vault_instance_id().to_string(),
         vault_generation: state.vault_generation(),
-        accounts: count("accounts")?,
-        transactions: count("transactions")?,
-        connections: count("connections")?,
-        rules: count("rules")?,
-        monarch_imports: count("monarch_imports")?,
-        saved_reports: count("saved_reports")?,
+        accounts,
+        transactions,
+        connections,
+        rules,
+        monarch_imports,
+        saved_reports,
     }))
 }
 
@@ -296,7 +319,7 @@ async fn export_json(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> ApiResult<impl IntoResponse> {
-    let payload = {
+    let (accounts, categories, tags, transactions, rules, recurring) = {
         let db = state.lock_db()?;
         let conn = db.conn();
 
@@ -331,17 +354,18 @@ async fn export_json(
             .query_map([&user.id], row_to_recurring)?
             .collect::<Result<Vec<_>, _>>()?;
 
-        serde_json::to_string_pretty(&serde_json::json!({
-            "exported_at": chrono::Utc::now().to_rfc3339(),
-            "user": user,
-            "accounts": accounts,
-            "categories": categories,
-            "tags": tags,
-            "transactions": transactions,
-            "rules": rules,
-            "recurring": recurring,
-        }))?
+        (accounts, categories, tags, transactions, rules, recurring)
     };
+    let payload = serde_json::to_string_pretty(&serde_json::json!({
+        "exported_at": chrono::Utc::now().to_rfc3339(),
+        "user": user,
+        "accounts": accounts,
+        "categories": categories,
+        "tags": tags,
+        "transactions": transactions,
+        "rules": rules,
+        "recurring": recurring,
+    }))?;
 
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, "application/json; charset=utf-8".parse().unwrap());
@@ -370,7 +394,7 @@ async fn export_csv(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> ApiResult<impl IntoResponse> {
-    let csv_body = {
+    let (cat_map, acct_map, txs) = {
         let db = state.lock_db()?;
         let conn = db.conn();
         let categories = load_all_categories(conn)?;
@@ -388,8 +412,11 @@ async fn export_csv(
             })?
             .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
 
-        let txs = load_visible_transactions_including_hidden_accounts(conn, &user.id)?;
-
+        let txs =
+            load_visible_transactions_including_hidden_accounts_without_tags(conn, &user.id)?;
+        (cat_map, acct_map, txs)
+    };
+    let csv_body = {
         let mut wtr = csv::Writer::from_writer(Vec::new());
         wtr.write_record([
             "Date",

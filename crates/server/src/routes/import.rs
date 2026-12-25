@@ -395,7 +395,11 @@ async fn commit_import(
 
     // 0. H102: Validate every row's resolved account binding BEFORE writing any categories,
     // accounts, or transactions so renamed/swapped Private->Shared accounts fail closed (409).
+    // Cache validated bindings per unique (acct_lower, account_id, account_visibility) tuple
+    // so multi-thousand-row imports avoid 3x N+1 SQL lookups for the same few accounts.
     let mut validated_targets: Vec<Option<String>> = Vec::with_capacity(preview.rows.len());
+    let mut validated_binding_cache: HashMap<(String, Option<String>, Option<String>), Option<String>> =
+        HashMap::new();
     for row in &preview.rows {
         // M55: Strictly validate row status and required account/transaction bindings upfront
         // before grouping so unbound `duplicate` / `pending_match` rows can never silently skip
@@ -419,6 +423,15 @@ async fn commit_import(
             row.account_name.trim().to_string()
         };
         let acct_lower = acct_name.to_ascii_lowercase();
+        let cache_key = (
+            acct_lower.clone(),
+            row.account_id.clone(),
+            row.account_visibility.clone(),
+        );
+        if let Some(cached_target) = validated_binding_cache.get(&cache_key) {
+            validated_targets.push(cached_target.clone());
+            continue;
+        }
         let matching_ids: Vec<String> = {
             let mut stmt = conn.prepare_cached(
                 "SELECT DISTINCT a.id FROM accounts a
@@ -440,14 +453,15 @@ async fn commit_import(
                 "Multiple visible accounts match '{acct_name}'. Rename one and preview again."
             )));
         }
-        if let Some(ref expected_id) = row.account_id {
+        let resolved_target = if let Some(ref expected_id) = row.account_id {
             let live_acct: Option<(String, String, String, String)> = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT lower(trim(name)), lower(trim(COALESCE(provider_name, ''))), visibility, owner_user_id
                      FROM accounts WHERE id = ?1",
-                    [expected_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
+                )?
+                .query_row([expected_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
                 .optional()?;
             let Some((live_lower, live_prov_lower, vis, owner)) = live_acct else {
                 return Err(ApiError::conflict(
@@ -471,14 +485,14 @@ async fn commit_import(
                     "Import preview is stale because a target account's visibility changed. Preview again before committing.",
                 ));
             }
-            let has_historical_alias: bool = conn.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM account_provider_aliases
-                    WHERE account_id = ?1 AND lower(trim(alias_name)) = ?2
-                 )",
-                rusqlite::params![expected_id, &acct_lower],
-                |r| r.get(0),
-            )?;
+            let has_historical_alias: bool = conn
+                .prepare_cached(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM account_provider_aliases
+                        WHERE account_id = ?1 AND lower(trim(alias_name)) = ?2
+                     )",
+                )?
+                .query_row(rusqlite::params![expected_id, &acct_lower], |r| r.get(0))?;
             let name_still_matches =
                 live_lower == acct_lower || live_prov_lower == acct_lower || has_historical_alias;
             if !name_still_matches || matching_ids.first() != Some(expected_id) {
@@ -486,14 +500,16 @@ async fn commit_import(
                     "Import preview is stale because a target account was renamed or reassigned. Preview again before committing.",
                 ));
             }
-            validated_targets.push(Some(expected_id.clone()));
+            Some(expected_id.clone())
         } else if !matching_ids.is_empty() {
             return Err(ApiError::conflict(
                 "Import preview is stale because an account with this name now exists. Preview again before committing.",
             ));
         } else {
-            validated_targets.push(None);
-        }
+            None
+        };
+        validated_binding_cache.insert(cache_key, resolved_target.clone());
+        validated_targets.push(resolved_target);
     }
 
     // H109/H117: Compare EVERY individual row's preview decision and matched transaction ID
@@ -589,9 +605,10 @@ async fn commit_import(
         }
     }
 
-    // 1. Create missing categories.
+    // 1. Create missing categories, accounts, and reconcile transactions inside a single transaction.
+    let tx_guard = conn.unchecked_transaction()?;
     let mut created_categories = Vec::new();
-    let mut cat_id_by_lower: HashMap<String, String> = load_all_categories(conn)?
+    let mut cat_id_by_lower: HashMap<String, String> = load_all_categories(&tx_guard)?
         .into_iter()
         .map(|c| (c.name.to_ascii_lowercase(), c.id))
         .collect();
@@ -604,11 +621,12 @@ async fn commit_import(
         let lower = trimmed.to_ascii_lowercase();
         if let std::collections::hash_map::Entry::Vacant(e) = cat_id_by_lower.entry(lower) {
             let id = format!("cat-{}", Uuid::new_v4());
-            conn.execute(
-                "INSERT INTO categories (id, group_name, name, icon, color, is_income, is_transfer, is_system, sort_order)
-                 VALUES (?1, 'Imported', ?2, 'tag', '#7b889e', 0, 0, 0, 200)",
-                rusqlite::params![id, trimmed],
-            )?;
+            tx_guard
+                .prepare_cached(
+                    "INSERT INTO categories (id, group_name, name, icon, color, is_income, is_transfer, is_system, sort_order)
+                     VALUES (?1, 'Imported', ?2, 'tag', '#7b889e', 0, 0, 0, 200)",
+                )?
+                .execute(rusqlite::params![id, trimmed])?;
             e.insert(id);
             created_categories.push(trimmed.to_string());
         }
@@ -648,14 +666,16 @@ async fn commit_import(
                 id.clone()
             } else {
                 let id = format!("acct-{}", Uuid::new_v4());
-                conn.execute(
-                    "INSERT INTO accounts (
-                        id, connection_id, owner_user_id, visibility, external_id, name, mask,
-                        institution_name, account_type, account_subtype, currency,
-                        current_balance_cents, available_balance_cents, is_manual, is_hidden,
-                        created_at, updated_at
-                     ) VALUES (?1, NULL, ?2, ?3, NULL, ?4, NULL, 'Imported', ?5, NULL, ?6, 0, NULL, 1, 0, ?7, ?7)",
-                    rusqlite::params![
+                tx_guard
+                    .prepare_cached(
+                        "INSERT INTO accounts (
+                            id, connection_id, owner_user_id, visibility, external_id, name, mask,
+                            institution_name, account_type, account_subtype, currency,
+                            current_balance_cents, available_balance_cents, is_manual, is_hidden,
+                            created_at, updated_at
+                         ) VALUES (?1, NULL, ?2, ?3, NULL, ?4, NULL, 'Imported', ?5, NULL, ?6, 0, NULL, 1, 0, ?7, ?7)",
+                    )?
+                    .execute(rusqlite::params![
                         id,
                         user.id,
                         AccountVisibility::Shared.as_str(),
@@ -663,8 +683,7 @@ async fn commit_import(
                         AccountType::Checking.as_str(),
                         currency,
                         now,
-                    ],
-                )?;
+                    ])?;
                 created_acct_by_lower.insert(acct_lower, id.clone());
                 id
             }
@@ -699,23 +718,26 @@ async fn commit_import(
     for (acct_id, items) in by_acct_id {
         let incoming: Vec<ConnectorTransaction> =
             items.iter().map(|(t, _, _)| t.clone()).collect();
-        let summary = apply_reconciliation_to_db(conn, &acct_id, &incoming, &[], &rec_cfg)?;
+        let summary = apply_reconciliation_to_db(&tx_guard, &acct_id, &incoming, &[], &rec_cfg)?;
         imported_count += summary.inserted + summary.promoted_pending;
         skipped_duplicates += summary.skipped_duplicates;
 
         // M54: Apply category hints strictly to the exact newly inserted transaction IDs
         // so existing uncategorized duplicate rows are never modified.
-        for (incoming_idx, inserted_tx_id) in &summary.inserted_ids {
-            if let Some((_, Some(cid), false)) = items.get(*incoming_idx) {
-                let _ = conn.execute(
-                    "UPDATE transactions
-                     SET category_id = COALESCE(category_id, ?1)
-                     WHERE id = ?2",
-                    rusqlite::params![cid, inserted_tx_id],
-                );
+        if let Ok(mut cat_stmt) = tx_guard.prepare_cached(
+            "UPDATE transactions
+             SET category_id = COALESCE(category_id, ?1)
+             WHERE id = ?2",
+        ) {
+            for (incoming_idx, inserted_tx_id) in &summary.inserted_ids {
+                if let Some((_, Some(cid), false)) = items.get(*incoming_idx) {
+                    let _ = cat_stmt.execute(rusqlite::params![cid, inserted_tx_id]);
+                }
             }
         }
     }
+
+    tx_guard.commit()?;
 
     state.emit_event(
         "import_completed",

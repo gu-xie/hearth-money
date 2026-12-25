@@ -133,7 +133,12 @@ impl Database {
         })
         .map_err(|e| DbError::UnlockFailed(e.to_string()))?;
 
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;",
+        )?;
         if enable_wal {
             let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))?;
         }

@@ -1165,7 +1165,7 @@ pub fn apply_reconciliation_to_db(
         )?
         .query_map([account_id], |r| r.get(0))?
         .collect::<Result<HashSet<String>, _>>()?;
-    let promoted_pending: HashMap<String, bool> = conn
+    let mut promoted_pending: HashMap<String, bool> = conn
         .prepare_cached(
             "SELECT spp.transaction_id, spp.retired
              FROM statement_promoted_pending spp
@@ -1190,15 +1190,62 @@ pub fn apply_reconciliation_to_db(
         .map(String::as_str)
         .filter(|s| !s.is_empty())
         .collect();
-    let ctx = ReconcileContext {
-        imported: &imported,
-        removed_external_ids: &removed_set,
-        promoted_pending: &promoted_pending,
-        monarch_snapshots: &monarch_snapshots,
+    let plan = {
+        let ctx = ReconcileContext {
+            imported: &imported,
+            removed_external_ids: &removed_set,
+            promoted_pending: &promoted_pending,
+            monarch_snapshots: &monarch_snapshots,
+        };
+        plan_with_imports(account_id, &existing, incoming, config, &ctx)
     };
-    let plan = plan_with_imports(account_id, &existing, incoming, config, &ctx);
     let mut summary = plan.summary;
     let now = Utc::now().to_rfc3339();
+    // Lazily preloaded on first actual reach to avoid per-row SQLite lookups/scans on
+    // accounts with no split parents or no pending manual `create` op_log entries.
+    let mut split_parents_cache: Option<HashSet<String>> = None;
+    let mut pending_create_ops_cache: Option<HashSet<String>> = None;
+    let is_split_parent = |conn: &Connection,
+                           cache: &mut Option<HashSet<String>>,
+                           tx_id: &str|
+     -> Result<bool, ConnectorError> {
+        if cache.is_none() {
+            let mut stmt = conn.prepare_cached(
+                "SELECT DISTINCT parent_transaction_id FROM transactions
+                 WHERE parent_transaction_id IS NOT NULL",
+            )?;
+            let set = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<HashSet<String>, _>>()?;
+            *cache = Some(set);
+        }
+        Ok(cache.as_ref().is_some_and(|s| s.contains(tx_id)))
+    };
+    let invalidate_pending_create_op = |conn: &Connection,
+                                        cache: &mut Option<HashSet<String>>,
+                                        tx_id: &str,
+                                        now_ts: &str|
+     -> Result<(), ConnectorError> {
+        if cache.is_none() {
+            let mut stmt = conn.prepare_cached(
+                "SELECT DISTINCT entity_id FROM op_log
+                 WHERE undone_at IS NULL AND entity_type = 'transaction' AND op_kind = 'create'",
+            )?;
+            let set = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<HashSet<String>, _>>()?;
+            *cache = Some(set);
+        }
+        if cache.as_mut().is_some_and(|s| s.remove(tx_id)) {
+            conn.prepare_cached(
+                "UPDATE op_log SET undone_at = ?1
+                 WHERE undone_at IS NULL AND entity_type = 'transaction'
+                   AND entity_id = ?2 AND op_kind = 'create'",
+            )?
+            .execute(rusqlite::params![now_ts, tx_id])?;
+        }
+        Ok(())
+    };
 
     // H104/H110/H111: Recursively rebalance the entire split subtree so leaf transactions
     // always sum to the parent's `amount_cents` and stay synced on `posted_date` / `is_pending`
@@ -1514,32 +1561,36 @@ pub fn apply_reconciliation_to_db(
                         decision.incoming.external_id,
                     ],
                 )?;
-                let mut visited = HashSet::new();
-                rebalance_split_tree(
-                    conn,
-                    existing_id,
-                    decision.incoming.amount_cents,
-                    &decision.incoming.posted_date,
-                    decision.incoming.is_pending,
-                    &now,
-                    &mut visited,
-                )?;
+                if is_split_parent(conn, &mut split_parents_cache, existing_id)? {
+                    let mut visited = HashSet::new();
+                    rebalance_split_tree(
+                        conn,
+                        existing_id,
+                        decision.incoming.amount_cents,
+                        &decision.incoming.posted_date,
+                        decision.incoming.is_pending,
+                        &now,
+                        &mut visited,
+                    )?;
+                }
                 if decision
                     .incoming
                     .external_id
                     .as_deref()
                     .is_some_and(|s| !s.is_empty())
                 {
-                    conn.prepare_cached(
-                        "DELETE FROM statement_promoted_pending WHERE transaction_id = ?1",
-                    )?
-                    .execute([existing_id])?;
-                    conn.prepare_cached(
-                        "UPDATE op_log SET undone_at = ?1
-                         WHERE undone_at IS NULL AND entity_type = 'transaction'
-                           AND entity_id = ?2 AND op_kind = 'create'",
-                    )?
-                    .execute(rusqlite::params![now, existing_id])?;
+                    if promoted_pending.remove(existing_id).is_some() {
+                        conn.prepare_cached(
+                            "DELETE FROM statement_promoted_pending WHERE transaction_id = ?1",
+                        )?
+                        .execute([existing_id])?;
+                    }
+                    invalidate_pending_create_op(
+                        conn,
+                        &mut pending_create_ops_cache,
+                        existing_id,
+                        &now,
+                    )?;
                 }
             }
             ReconcileAction::PromotePending {
@@ -1555,18 +1606,17 @@ pub fn apply_reconciliation_to_db(
                     .as_deref()
                     .is_none_or(|s| s.is_empty())
                     && conn
-                        .query_row(
+                        .prepare_cached(
                             "SELECT is_pending = 1 AND external_id IS NOT NULL AND TRIM(external_id) != ''
                              FROM transactions WHERE id = ?1",
-                            [existing_id],
-                            |r| r.get::<_, bool>(0),
-                        )
+                        )?
+                        .query_row([existing_id], |r| r.get::<_, bool>(0))
                         .optional()?
                         .unwrap_or(false);
                 // Promote pending -> posted while strictly preserving user category_id,
                 // notes, tag_ids, splits (parent_transaction_id children), is_reviewed,
                 // and user_locked_category!
-                conn.execute(
+                conn.prepare_cached(
                     "UPDATE transactions
                      SET external_id = COALESCE(?1, external_id),
                          posted_date = ?2,
@@ -1578,35 +1628,38 @@ pub fn apply_reconciliation_to_db(
                          provider_category = COALESCE(?7, provider_category),
                          updated_at = ?8
                      WHERE id = ?9",
-                    rusqlite::params![
-                        decision.incoming.external_id,
-                        decision.incoming.posted_date,
-                        decision.incoming.authorized_date,
-                        decision.incoming.amount_cents,
-                        decision.incoming.raw_name,
-                        fingerprint,
-                        decision.incoming.category_hint,
-                        now,
-                        existing_id,
-                    ],
-                )?;
+                )?
+                .execute(rusqlite::params![
+                    decision.incoming.external_id,
+                    decision.incoming.posted_date,
+                    decision.incoming.authorized_date,
+                    decision.incoming.amount_cents,
+                    decision.incoming.raw_name,
+                    fingerprint,
+                    decision.incoming.category_hint,
+                    now,
+                    existing_id,
+                ])?;
                 if is_statement_promotion {
                     conn.prepare_cached(
                         "INSERT OR IGNORE INTO statement_promoted_pending (transaction_id, retired)
                          VALUES (?1, 0)",
                     )?
                     .execute([existing_id])?;
+                    promoted_pending.entry(existing_id.clone()).or_insert(false);
                 }
-                let mut visited = HashSet::new();
-                rebalance_split_tree(
-                    conn,
-                    existing_id,
-                    decision.incoming.amount_cents,
-                    &decision.incoming.posted_date,
-                    false,
-                    &now,
-                    &mut visited,
-                )?;
+                if is_split_parent(conn, &mut split_parents_cache, existing_id)? {
+                    let mut visited = HashSet::new();
+                    rebalance_split_tree(
+                        conn,
+                        existing_id,
+                        decision.incoming.amount_cents,
+                        &decision.incoming.posted_date,
+                        false,
+                        &now,
+                        &mut visited,
+                    )?;
+                }
                 // H87/H125/H132: Invalidate any manual `create` op and clear any statement
                 // promotion handoff marker once a provider ID is bound via pending promotion.
                 if decision
@@ -1615,16 +1668,18 @@ pub fn apply_reconciliation_to_db(
                     .as_deref()
                     .is_some_and(|s| !s.is_empty())
                 {
-                    conn.prepare_cached(
-                        "DELETE FROM statement_promoted_pending WHERE transaction_id = ?1",
-                    )?
-                    .execute([existing_id])?;
-                    conn.prepare_cached(
-                        "UPDATE op_log SET undone_at = ?1
-                         WHERE undone_at IS NULL AND entity_type = 'transaction'
-                           AND entity_id = ?2 AND op_kind = 'create'",
-                    )?
-                    .execute(rusqlite::params![now, existing_id])?;
+                    if promoted_pending.remove(existing_id).is_some() {
+                        conn.prepare_cached(
+                            "DELETE FROM statement_promoted_pending WHERE transaction_id = ?1",
+                        )?
+                        .execute([existing_id])?;
+                    }
+                    invalidate_pending_create_op(
+                        conn,
+                        &mut pending_create_ops_cache,
+                        existing_id,
+                        &now,
+                    )?;
                 }
             }
             ReconcileAction::SkipDuplicate {
@@ -1635,7 +1690,10 @@ pub fn apply_reconciliation_to_db(
                 // H137: When the bank confirms the exact same external_id as posted
                 // (`is_pending == false`) with unchanged fields, clear statement-promotion
                 // provenance so a later removal cannot detach or overwrite this confirmed row.
-                if *stage == MatchStage::ExactExternalId && !decision.incoming.is_pending {
+                if *stage == MatchStage::ExactExternalId
+                    && !decision.incoming.is_pending
+                    && promoted_pending.remove(existing_id).is_some()
+                {
                     conn.prepare_cached(
                         "DELETE FROM statement_promoted_pending WHERE transaction_id = ?1",
                     )?
@@ -1650,11 +1708,10 @@ pub fn apply_reconciliation_to_db(
                     {
                         if decision.incoming.is_pending {
                             let is_unbound: bool = conn
-                                .query_row(
+                                .prepare_cached(
                                     "SELECT external_id IS NULL FROM transactions WHERE id = ?1 AND account_id = ?2",
-                                    rusqlite::params![existing_id, account_id],
-                                    |r| r.get(0),
-                                )
+                                )?
+                                .query_row(rusqlite::params![existing_id, account_id], |r| r.get(0))
                                 .optional()?
                                 .unwrap_or(false);
                             if is_unbound {
@@ -1673,18 +1730,21 @@ pub fn apply_reconciliation_to_db(
                              WHERE id = ?3 AND account_id = ?4 AND external_id IS NULL",
                         )?.execute(rusqlite::params![bank_id, now, existing_id, account_id, decision.incoming.is_pending, decision.incoming.authorized_date])?;
                         if bound_rows > 0 {
-                            conn.prepare_cached(
-                                "DELETE FROM statement_promoted_pending WHERE transaction_id = ?1",
-                            )?
-                            .execute([existing_id])?;
+                            if promoted_pending.remove(existing_id).is_some() {
+                                conn.prepare_cached(
+                                    "DELETE FROM statement_promoted_pending WHERE transaction_id = ?1",
+                                )?
+                                .execute([existing_id])?;
+                            }
                             // H119: Propagate `is_pending` immediately to split descendants too.
-                            if decision.incoming.is_pending {
+                            if decision.incoming.is_pending
+                                && is_split_parent(conn, &mut split_parents_cache, existing_id)?
+                            {
                                 let parent_meta: Option<(i64, String)> = conn
-                                    .query_row(
+                                    .prepare_cached(
                                         "SELECT amount_cents, posted_date FROM transactions WHERE id = ?1",
-                                        [existing_id],
-                                        |r| Ok((r.get(0)?, r.get(1)?)),
-                                    )
+                                    )?
+                                    .query_row([existing_id], |r| Ok((r.get(0)?, r.get(1)?)))
                                     .optional()?;
                                 if let Some((p_amt, p_date)) = parent_meta {
                                     let mut visited = HashSet::new();
@@ -1699,12 +1759,12 @@ pub fn apply_reconciliation_to_db(
                                     )?;
                                 }
                             }
-                            conn.prepare_cached(
-                                "UPDATE op_log SET undone_at = ?1
-                                 WHERE undone_at IS NULL AND entity_type = 'transaction'
-                                   AND entity_id = ?2 AND op_kind = 'create'",
-                            )?
-                            .execute(rusqlite::params![now, existing_id])?;
+                            invalidate_pending_create_op(
+                                conn,
+                                &mut pending_create_ops_cache,
+                                existing_id,
+                                &now,
+                            )?;
                         }
                     }
                 } else if *rebind_external_id {
@@ -1732,16 +1792,18 @@ pub fn apply_reconciliation_to_db(
                             account_id,
                         ])?;
                         if bound_rows > 0 {
-                            conn.prepare_cached(
-                                "DELETE FROM statement_promoted_pending WHERE transaction_id = ?1",
-                            )?
-                            .execute([existing_id])?;
-                            conn.prepare_cached(
-                                "UPDATE op_log SET undone_at = ?1
-                                 WHERE undone_at IS NULL AND entity_type = 'transaction'
-                                   AND entity_id = ?2 AND op_kind = 'create'",
-                            )?
-                            .execute(rusqlite::params![now, existing_id])?;
+                            if promoted_pending.remove(existing_id).is_some() {
+                                conn.prepare_cached(
+                                    "DELETE FROM statement_promoted_pending WHERE transaction_id = ?1",
+                                )?
+                                .execute([existing_id])?;
+                            }
+                            invalidate_pending_create_op(
+                                conn,
+                                &mut pending_create_ops_cache,
+                                existing_id,
+                                &now,
+                            )?;
                         }
                     }
                 }

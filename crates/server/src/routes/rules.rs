@@ -2,7 +2,8 @@
 
 use crate::auth::AuthUser;
 use crate::db_helpers::{
-    load_all_rules, load_visible_transactions, record_op_log, row_to_rule,
+    load_all_rules, load_visible_transactions, load_visible_transactions_without_tags,
+    record_op_log, row_to_rule,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -175,13 +176,16 @@ async fn reorder_rules(
 ) -> ApiResult<Json<Vec<Rule>>> {
     let db = state.lock_db()?;
     let now = Utc::now().to_rfc3339();
-    for (idx, rule_id) in req.rule_ids.iter().enumerate() {
-        let priority = ((idx + 1) * 10) as i32;
-        db.conn().execute(
-            "UPDATE rules SET priority = ?1, updated_at = ?2 WHERE id = ?3",
-            rusqlite::params![priority, now, rule_id],
-        )?;
+    let tx_guard = db.conn().unchecked_transaction()?;
+    {
+        let mut stmt =
+            tx_guard.prepare_cached("UPDATE rules SET priority = ?1, updated_at = ?2 WHERE id = ?3")?;
+        for (idx, rule_id) in req.rule_ids.iter().enumerate() {
+            let priority = ((idx + 1) * 10) as i32;
+            stmt.execute(rusqlite::params![priority, now, rule_id])?;
+        }
     }
+    tx_guard.commit()?;
     Ok(Json(load_all_rules(db.conn())?))
 }
 
@@ -218,7 +222,7 @@ async fn dry_run_rule(
     Json(req): Json<DryRunRequest>,
 ) -> ApiResult<Json<RuleDryRunResult>> {
     let db = state.lock_db()?;
-    let txs = load_visible_transactions(db.conn(), &user.id)?;
+    let txs = load_visible_transactions_without_tags(db.conn(), &user.id)?;
     let now = Utc::now().to_rfc3339();
     let candidate = Rule {
         id: "dry-run".to_string(),
@@ -250,15 +254,15 @@ async fn apply_rules_retroactively(
     let txs = load_visible_transactions(db.conn(), &user.id)?;
     let now = Utc::now().to_rfc3339();
     let mut before_changed: Vec<Transaction> = Vec::new();
+    let tx_guard = db.conn().unchecked_transaction()?;
 
     for tx in &txs {
         if tx.is_hidden {
             continue;
         }
-        let app = rules.apply(tx)?;
-        if app.matched_rule_ids.is_empty() {
+        let Some(app) = rules.apply_if_matched(tx)? else {
             continue;
-        }
+        };
         let changed = app.transaction.category_id != tx.category_id
             || app.transaction.merchant_name != tx.merchant_name
             || app.transaction.is_hidden != tx.is_hidden
@@ -267,25 +271,27 @@ async fn apply_rules_retroactively(
 
         if changed {
             before_changed.push(tx.clone());
-            db.conn().execute(
-                "UPDATE transactions
-                 SET category_id = ?1, merchant_name = ?2, is_hidden = ?3,
-                     is_reviewed = ?4, updated_at = ?5
-                 WHERE id = ?6",
-                rusqlite::params![
+            tx_guard
+                .prepare_cached(
+                    "UPDATE transactions
+                     SET category_id = ?1, merchant_name = ?2, is_hidden = ?3,
+                         is_reviewed = ?4, updated_at = ?5
+                     WHERE id = ?6",
+                )?
+                .execute(rusqlite::params![
                     app.transaction.category_id,
                     app.transaction.merchant_name,
                     i32::from(app.transaction.is_hidden),
                     i32::from(app.transaction.is_reviewed),
                     now,
                     tx.id,
-                ],
-            )?;
+                ])?;
             for tag_id in &app.transaction.tag_ids {
-                db.conn().execute(
-                    "INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id) VALUES (?1, ?2)",
-                    rusqlite::params![tx.id, tag_id],
-                )?;
+                tx_guard
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id) VALUES (?1, ?2)",
+                    )?
+                    .execute(rusqlite::params![tx.id, tag_id])?;
             }
         }
     }
@@ -293,7 +299,7 @@ async fn apply_rules_retroactively(
     let updated_count = before_changed.len();
     if updated_count > 0 {
         record_op_log(
-            db.conn(),
+            &tx_guard,
             &user.id,
             "transaction",
             "rules",
@@ -302,6 +308,7 @@ async fn apply_rules_retroactively(
             None,
         )?;
     }
+    tx_guard.commit()?;
 
     Ok(Json(ApplyRulesResponse { updated_count }))
 }

@@ -356,6 +356,7 @@ pub async fn run_categorization_pipeline(
             imported.contains(tx.parent_transaction_id.as_ref().unwrap_or(&tx.id))
         };
         let now = Utc::now().to_rfc3339();
+        let tx_guard = conn.unchecked_transaction()?;
 
         // Stage 1: Cross-account internal transfer pairing (±5 days).
         if opts.detect_transfers && all_txs.len() >= 2 {
@@ -421,30 +422,37 @@ pub async fn run_categorization_pipeline(
                         }
                     }
 
-                    conn.execute(
-                        "UPDATE transactions
-                         SET is_transfer = 1,
-                             transfer_pair_id = ?1,
-                             category_id = CASE
-                                 WHEN user_locked_category = 0 AND category_id IS NULL THEN COALESCE(?2, category_id)
-                                 ELSE category_id
-                             END,
-                             ai_suggested_category_id = CASE
-                                 WHEN user_locked_category = 0 AND category_id IS NULL AND ?2 IS NOT NULL THEN NULL
-                                 ELSE ai_suggested_category_id
-                             END,
-                             ai_confidence = CASE
-                                 WHEN user_locked_category = 0 AND category_id IS NULL AND ?2 IS NOT NULL THEN ?3
-                                 ELSE ai_confidence
-                             END,
-                             ai_provider_id = CASE
-                                 WHEN user_locked_category = 0 AND category_id IS NULL AND ?2 IS NOT NULL THEN 'deterministic:transfer-pair'
-                                 ELSE ai_provider_id
-                             END,
-                             updated_at = ?4
-                         WHERE id = ?5",
-                        rusqlite::params![peer_id, pair_cat_id, pair.confidence, now, tx.id],
-                    )?;
+                    tx_guard
+                        .prepare_cached(
+                            "UPDATE transactions
+                             SET is_transfer = 1,
+                                 transfer_pair_id = ?1,
+                                 category_id = CASE
+                                     WHEN user_locked_category = 0 AND category_id IS NULL THEN COALESCE(?2, category_id)
+                                     ELSE category_id
+                                 END,
+                                 ai_suggested_category_id = CASE
+                                     WHEN user_locked_category = 0 AND category_id IS NULL AND ?2 IS NOT NULL THEN NULL
+                                     ELSE ai_suggested_category_id
+                                 END,
+                                 ai_confidence = CASE
+                                     WHEN user_locked_category = 0 AND category_id IS NULL AND ?2 IS NOT NULL THEN ?3
+                                     ELSE ai_confidence
+                                 END,
+                                 ai_provider_id = CASE
+                                     WHEN user_locked_category = 0 AND category_id IS NULL AND ?2 IS NOT NULL THEN 'deterministic:transfer-pair'
+                                     ELSE ai_provider_id
+                                 END,
+                                 updated_at = ?4
+                             WHERE id = ?5",
+                        )?
+                        .execute(rusqlite::params![
+                            peer_id,
+                            pair_cat_id,
+                            pair.confidence,
+                            now,
+                            tx.id
+                        ])?;
                 }
                 summary.transfer_pairs_linked += 1;
             }
@@ -470,26 +478,27 @@ pub async fn run_categorization_pipeline(
         let mut ai_groups_map: HashMap<String, PendingAiGroup> = HashMap::new();
 
         for tx in targets {
-            // Stage 2: User-defined deterministic rules.
-            let app = rules.apply(&tx)?;
-            if !app.matched_rule_ids.is_empty() {
+            // Stage 2: User-defined deterministic rules (skip cloning tx when no rules match).
+            if let Some(app) = rules.apply_if_matched(&tx)? {
                 let mark_xfer = app
                     .transaction
                     .category_id
                     .as_deref()
                     .and_then(|cid| cat_by_id.get(cid))
                     .is_some_and(|c| c.is_transfer);
-                conn.execute(
-                    "UPDATE transactions
-                     SET category_id = ?1,
-                         merchant_name = ?2,
-                         is_hidden = ?3,
-                         is_reviewed = ?4,
-                         is_transfer = CASE WHEN ?5 = 1 THEN 1 ELSE is_transfer END,
-                         ai_suggested_category_id = CASE WHEN ?1 IS NOT NULL THEN NULL ELSE ai_suggested_category_id END,
-                         updated_at = ?6
-                     WHERE id = ?7",
-                    rusqlite::params![
+                tx_guard
+                    .prepare_cached(
+                        "UPDATE transactions
+                         SET category_id = ?1,
+                             merchant_name = ?2,
+                             is_hidden = ?3,
+                             is_reviewed = ?4,
+                             is_transfer = CASE WHEN ?5 = 1 THEN 1 ELSE is_transfer END,
+                             ai_suggested_category_id = CASE WHEN ?1 IS NOT NULL THEN NULL ELSE ai_suggested_category_id END,
+                             updated_at = ?6
+                         WHERE id = ?7",
+                    )?
+                    .execute(rusqlite::params![
                         app.transaction.category_id,
                         app.transaction.merchant_name,
                         i32::from(app.transaction.is_hidden),
@@ -497,8 +506,7 @@ pub async fn run_categorization_pipeline(
                         i32::from(mark_xfer),
                         now,
                         tx.id,
-                    ],
-                )?;
+                    ])?;
                 summary.rule_matched += 1;
                 continue;
             }
@@ -508,17 +516,18 @@ pub async fn run_categorization_pipeline(
             if !norm.is_empty() && !is_generic_merchant_key(&norm) {
                 if let Some(cid) = history_map.get(&(norm, tx.amount_cents < 0)) {
                     let mark_xfer = cat_by_id.get(cid).is_some_and(|c| c.is_transfer);
-                    conn.execute(
-                        "UPDATE transactions
-                         SET category_id = ?1,
-                             is_transfer = CASE WHEN ?2 = 1 THEN 1 ELSE is_transfer END,
-                             ai_suggested_category_id = NULL,
-                             ai_confidence = 0.96,
-                             ai_provider_id = 'merchant-history',
-                             updated_at = ?3
-                         WHERE id = ?4 AND user_locked_category = 0",
-                        rusqlite::params![cid, i32::from(mark_xfer), now, tx.id],
-                    )?;
+                    tx_guard
+                        .prepare_cached(
+                            "UPDATE transactions
+                             SET category_id = ?1,
+                                 is_transfer = CASE WHEN ?2 = 1 THEN 1 ELSE is_transfer END,
+                                 ai_suggested_category_id = NULL,
+                                 ai_confidence = 0.96,
+                                 ai_provider_id = 'merchant-history',
+                                 updated_at = ?3
+                             WHERE id = ?4 AND user_locked_category = 0",
+                        )?
+                        .execute(rusqlite::params![cid, i32::from(mark_xfer), now, tx.id])?;
                     summary.history_matched += 1;
                     continue;
                 }
@@ -527,25 +536,26 @@ pub async fn run_categorization_pipeline(
             // Stage 4: High-precision deterministic structural classifier.
             let acct_ctx = acct_ctx_by_id.get(&tx.account_id);
             if let Some(det) = classify_deterministic(&tx, acct_ctx, &categories) {
-                conn.execute(
-                    "UPDATE transactions
-                     SET category_id = ?1,
-                         is_transfer = CASE WHEN ?2 = 1 THEN 1 ELSE is_transfer END,
-                         ai_suggested_category_id = NULL,
-                         ai_confidence = ?3,
-                         ai_provider_id = ?4,
-                         ai_scores_json = NULL,
-                         updated_at = ?5
-                     WHERE id = ?6 AND user_locked_category = 0",
-                    rusqlite::params![
+                tx_guard
+                    .prepare_cached(
+                        "UPDATE transactions
+                         SET category_id = ?1,
+                             is_transfer = CASE WHEN ?2 = 1 THEN 1 ELSE is_transfer END,
+                             ai_suggested_category_id = NULL,
+                             ai_confidence = ?3,
+                             ai_provider_id = ?4,
+                             ai_scores_json = NULL,
+                             updated_at = ?5
+                         WHERE id = ?6 AND user_locked_category = 0",
+                    )?
+                    .execute(rusqlite::params![
                         det.category_id,
                         i32::from(det.mark_transfer),
                         det.confidence,
                         det.provider_id,
                         now,
                         tx.id,
-                    ],
-                )?;
+                    ])?;
                 summary.deterministic_categorized += 1;
                 continue;
             }
@@ -567,6 +577,8 @@ pub async fn run_categorization_pipeline(
                 );
             }
         }
+
+        tx_guard.commit()?;
 
         let mut all_groups: Vec<PendingAiGroup> = ai_groups_order
             .into_iter()
@@ -663,6 +675,9 @@ async fn run_ai_groups(
         Ok(guard) => guard.clone(),
         Err(_) => return,
     };
+    if decision_provider.provider_id() == "off" {
+        return;
+    }
 
     let cat_transfer_map: HashMap<String, bool> = categories
         .iter()
@@ -713,6 +728,13 @@ async fn run_ai_groups(
     }
     let conn = db.conn();
     let now_u = Utc::now().to_rfc3339();
+    let tx_guard = match conn.unchecked_transaction() {
+        Ok(t) => t,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to open transaction for AI categorization write-back");
+            return;
+        }
+    };
 
     for (merchant_label, tx_ids, res) in results.into_iter().flatten() {
         match res {
@@ -726,20 +748,21 @@ async fn run_ai_groups(
                 let scope_str = response.privacy_scope.as_str();
                 let latency_ms = i64::try_from(response.latency_ms).unwrap_or(0);
                 let mark_xfer = cat_transfer_map.get(&category_id).copied().unwrap_or(false);
-                for tx_id in &tx_ids {
-                    if let Err(err) = conn.execute(
-                        "UPDATE transactions
-                         SET category_id = ?1,
-                             is_transfer = CASE WHEN ?2 = 1 THEN 1 ELSE is_transfer END,
-                             ai_suggested_category_id = NULL,
-                             ai_confidence = ?3,
-                             ai_provider_id = ?4,
-                             ai_scores_json = ?5,
-                             ai_privacy_scope = ?6,
-                             ai_latency_ms = ?7,
-                             updated_at = ?8
-                         WHERE id = ?9 AND user_locked_category = 0",
-                        rusqlite::params![
+                if let Ok(mut stmt) = tx_guard.prepare_cached(
+                    "UPDATE transactions
+                     SET category_id = ?1,
+                         is_transfer = CASE WHEN ?2 = 1 THEN 1 ELSE is_transfer END,
+                         ai_suggested_category_id = NULL,
+                         ai_confidence = ?3,
+                         ai_provider_id = ?4,
+                         ai_scores_json = ?5,
+                         ai_privacy_scope = ?6,
+                         ai_latency_ms = ?7,
+                         updated_at = ?8
+                     WHERE id = ?9 AND user_locked_category = 0",
+                ) {
+                    for tx_id in &tx_ids {
+                        if let Err(err) = stmt.execute(rusqlite::params![
                             category_id,
                             i32::from(mark_xfer),
                             confidence,
@@ -749,9 +772,9 @@ async fn run_ai_groups(
                             latency_ms,
                             now_u,
                             tx_id,
-                        ],
-                    ) {
-                        tracing::warn!(tx_id = %tx_id, error = %err, "failed to persist auto-applied category");
+                        ]) {
+                            tracing::warn!(tx_id = %tx_id, error = %err, "failed to persist auto-applied category");
+                        }
                     }
                 }
                 summary.ai_auto_applied += tx_ids.len();
@@ -765,18 +788,19 @@ async fn run_ai_groups(
                 let scores_json = serialize_top_ai_scores(&response.scores);
                 let scope_str = response.privacy_scope.as_str();
                 let latency_ms = i64::try_from(response.latency_ms).unwrap_or(0);
-                for tx_id in &tx_ids {
-                    if let Err(err) = conn.execute(
-                        "UPDATE transactions
-                         SET ai_suggested_category_id = ?1,
-                             ai_confidence = ?2,
-                             ai_provider_id = ?3,
-                             ai_scores_json = ?4,
-                             ai_privacy_scope = ?5,
-                             ai_latency_ms = ?6,
-                             updated_at = ?7
-                         WHERE id = ?8 AND user_locked_category = 0",
-                        rusqlite::params![
+                if let Ok(mut stmt) = tx_guard.prepare_cached(
+                    "UPDATE transactions
+                     SET ai_suggested_category_id = ?1,
+                         ai_confidence = ?2,
+                         ai_provider_id = ?3,
+                         ai_scores_json = ?4,
+                         ai_privacy_scope = ?5,
+                         ai_latency_ms = ?6,
+                         updated_at = ?7
+                     WHERE id = ?8 AND user_locked_category = 0",
+                ) {
+                    for tx_id in &tx_ids {
+                        if let Err(err) = stmt.execute(rusqlite::params![
                             suggested_category_id,
                             confidence,
                             provider_id,
@@ -785,9 +809,9 @@ async fn run_ai_groups(
                             latency_ms,
                             now_u,
                             tx_id,
-                        ],
-                    ) {
-                        tracing::warn!(tx_id = %tx_id, error = %err, "failed to persist AI suggestion");
+                        ]) {
+                            tracing::warn!(tx_id = %tx_id, error = %err, "failed to persist AI suggestion");
+                        }
                     }
                 }
                 summary.ai_suggested += tx_ids.len();
@@ -804,5 +828,8 @@ async fn run_ai_groups(
                 summary.failed += tx_ids.len();
             }
         }
+    }
+    if let Err(err) = tx_guard.commit() {
+        tracing::warn!(error = %err, "failed to commit AI categorization write-back");
     }
 }

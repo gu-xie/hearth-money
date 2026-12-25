@@ -4,12 +4,16 @@ import type { Account, Category, Tag, Transaction } from "../../contracts/types"
 import { useApp } from "../../state/AppContext";
 import {
   CACHE_KEYS,
+  dedupeFetch,
   getCached,
   getDomainEpoch,
+  getFreshCached,
   invalidateCache,
   markLocalMutation,
+  METADATA_CACHE_TTL_MS,
   setCached,
   trackLocalMutation,
+  withSuppressedSseEcho,
 } from "../../state/dataCache";
 import { Icon } from "../shared/Icon";
 import { KeyboardHint } from "../shared/KeyboardHint";
@@ -144,6 +148,9 @@ export const TransactionsPage: React.FC = () => {
   const activeViewKey = `${filterMode}::${effectiveSearch.trim().toLowerCase()}`;
   const activeViewKeyRef = useRef(activeViewKey);
   activeViewKeyRef.current = activeViewKey;
+  const transactionsRef = useRef<Transaction[]>(transactions);
+  transactionsRef.current = transactions;
+  const fullLedgerLoadedRef = useRef(false);
 
   // Sync sidebar active sub-item with local filterMode & prune stale selection across view changes.
   useEffect(() => {
@@ -152,10 +159,13 @@ export const TransactionsPage: React.FC = () => {
 
   useEffect(() => {
     similarLookupSeqRef.current += 1;
+    if (activeViewKey !== "all::") {
+      fullLedgerLoadedRef.current = false;
+    }
     setSimilarPrompt(null);
     setSelectedIds(new Set());
     selectionAnchorIdRef.current = null;
-  }, [filterMode, effectiveSearch, refreshTick]);
+  }, [activeViewKey, filterMode, effectiveSearch, refreshTick]);
 
   // Prune any selected IDs that are no longer present in the visible transaction list.
   useEffect(() => {
@@ -196,19 +206,32 @@ export const TransactionsPage: React.FC = () => {
   }, [search, effectiveSearch]);
 
   // Fetch reference metadata (categories, accounts, tags) independently of search typing.
+  const lastMetaRefreshTickRef = useRef(refreshTick);
   useEffect(() => {
     let cancelled = false;
+    const isRefresh = lastMetaRefreshTickRef.current !== refreshTick;
+    lastMetaRefreshTickRef.current = refreshTick;
     (async () => {
       try {
+        const freshCats = !isRefresh
+          ? getFreshCached<Category[]>(CACHE_KEYS.categories, METADATA_CACHE_TTL_MS)
+          : undefined;
+        const freshTags = !isRefresh
+          ? getFreshCached<Tag[]>(CACHE_KEYS.tags, METADATA_CACHE_TTL_MS)
+          : undefined;
         const [cats, accts, tgs] = await Promise.all([
-          api.getCategories(),
-          api.getAccounts(),
-          api.getTags(),
+          freshCats
+            ? Promise.resolve(freshCats)
+            : dedupeFetch(CACHE_KEYS.categories, () => api.getCategories()),
+          dedupeFetch(CACHE_KEYS.accounts, () => api.getAccounts()),
+          freshTags
+            ? Promise.resolve(freshTags)
+            : dedupeFetch(CACHE_KEYS.tags, () => api.getTags()),
         ]);
         if (cancelled) return;
-        setCached(CACHE_KEYS.categories, cats);
+        if (!freshCats) setCached(CACHE_KEYS.categories, cats);
         setCached(CACHE_KEYS.accounts, accts);
-        setCached(CACHE_KEYS.tags, tgs);
+        if (!freshTags) setCached(CACHE_KEYS.tags, tgs);
         setCategories(cats);
         setAccounts(accts);
         setTags(tgs);
@@ -227,20 +250,27 @@ export const TransactionsPage: React.FC = () => {
   const loadTransactions = useCallback(async () => {
     const seq = ++txFetchSeqRef.current;
     const startEpoch = getDomainEpoch("transactions");
+    const isFullLedgerView = filterMode === "all" && !effectiveSearch.trim();
     const cacheKey = CACHE_KEYS.transactions(filterMode, effectiveSearch);
     const cached = getCached<Transaction[]>(cacheKey);
+    fullLedgerLoadedRef.current = false;
     if (cached !== undefined) {
+      transactionsRef.current = cached;
       setTransactions(cached);
       setFocusedIndex((idx) => (cached.length === 0 ? 0 : Math.min(idx, cached.length - 1)));
       setLoaded(true);
     }
     try {
-      const txs = await api.getTransactions({
-        q: effectiveSearch.trim() || undefined,
-        unreviewed_only: filterMode === "triage",
-      });
+      const txs = await dedupeFetch(cacheKey, () =>
+        api.getTransactions({
+          q: effectiveSearch.trim() || undefined,
+          unreviewed_only: filterMode === "triage",
+        }),
+      );
       if (txFetchSeqRef.current !== seq || getDomainEpoch("transactions") !== startEpoch) return;
       setCached(cacheKey, txs);
+      transactionsRef.current = txs;
+      fullLedgerLoadedRef.current = isFullLedgerView;
       setTransactions(txs);
       setFocusedIndex((idx) => (txs.length === 0 ? 0 : Math.min(idx, txs.length - 1)));
       if (filterMode === "triage" && !effectiveSearch.trim()) {
@@ -249,6 +279,7 @@ export const TransactionsPage: React.FC = () => {
       setLoaded(true);
     } catch (err) {
       if (txFetchSeqRef.current !== seq || getDomainEpoch("transactions") !== startEpoch) return;
+      fullLedgerLoadedRef.current = false;
       setLoaded(true);
       pushToast(err instanceof Error ? err.message : "Failed to load transactions");
     }
@@ -267,6 +298,16 @@ export const TransactionsPage: React.FC = () => {
     [transactions, sortOrder],
   );
   const showDateGroups = sortOrder === "date_desc" || sortOrder === "date_asc";
+  const dailyTotals = useMemo(() => {
+    const totals = new Map<string, number>();
+    if (!showDateGroups) return totals;
+    for (const item of displayedTransactions) {
+      if (!item.is_transfer) {
+        totals.set(item.posted_date, (totals.get(item.posted_date) ?? 0) + item.amount_cents);
+      }
+    }
+    return totals;
+  }, [displayedTransactions, showDateGroups]);
 
   const handleSortOrderChange = useCallback(
     (nextOrder: LedgerSortOrder) => {
@@ -336,6 +377,7 @@ export const TransactionsPage: React.FC = () => {
       }
       setTransactions((cur) => {
         const next = updater(cur);
+        transactionsRef.current = next;
         setCached(currentKey, next);
         setFocusedIndex((idx) => (next.length === 0 ? 0 : Math.min(idx, next.length - 1)));
         return next;
@@ -369,7 +411,10 @@ export const TransactionsPage: React.FC = () => {
 
       const seq = ++similarLookupSeqRef.current;
       try {
-        const candidates = await api.getTransactions({ q: lookupMerchant });
+        const candidates =
+          fullLedgerLoadedRef.current && activeViewKeyRef.current === "all::"
+            ? transactionsRef.current
+            : await api.getTransactions({ q: lookupMerchant });
         if (similarLookupSeqRef.current !== seq) return;
 
         const targetLower = lookupMerchant.toLowerCase();
@@ -913,10 +958,12 @@ export const TransactionsPage: React.FC = () => {
     if (categorizing) return;
     setCategorizing(true);
     try {
-      const res = await api.categorizeTransactions({
-        recategorize_suggested: retrySuggestions,
-        detect_transfers: true,
-      });
+      const res = await withSuppressedSseEcho("categorization_completed", () =>
+        api.categorizeTransactions({
+          recategorize_suggested: retrySuggestions,
+          detect_transfers: true,
+        }),
+      );
       invalidateCache(["transactions:", "accounts", "categories", ...ANALYTICS_CACHE_PREFIXES]);
       triggerRefresh();
       const autoApplied =
@@ -1509,19 +1556,7 @@ export const TransactionsPage: React.FC = () => {
             </div>
           )}
 
-          {(() => {
-            const dailyTotals = new Map<string, number>();
-            if (showDateGroups) {
-              for (const item of displayedTransactions) {
-                if (!item.is_transfer) {
-                  dailyTotals.set(
-                    item.posted_date,
-                    (dailyTotals.get(item.posted_date) ?? 0) + item.amount_cents,
-                  );
-                }
-              }
-            }
-            return displayedTransactions.map((tx, idx) => {
+          {displayedTransactions.map((tx, idx) => {
               const showDateHeader =
                 showDateGroups &&
                 (idx === 0 || displayedTransactions[idx - 1].posted_date !== tx.posted_date);
@@ -1532,10 +1567,11 @@ export const TransactionsPage: React.FC = () => {
               const cat = catById.get(tx.category_id ?? "") ?? null;
               const suggested = catById.get(tx.ai_suggested_category_id ?? "") ?? null;
               const acct = acctById.get(tx.account_id);
-              const txAiScores = tx.ai_scores
-                ? Object.entries(tx.ai_scores).sort((a, b) => b[1] - a[1])
-                : [];
-              const scoreByName = new Map(txAiScores);
+              const txAiScores =
+                isExpanded && tx.ai_scores
+                  ? Object.entries(tx.ai_scores).sort((a, b) => b[1] - a[1])
+                  : [];
+              const scoreByName = isExpanded && txAiScores.length > 0 ? new Map(txAiScores) : null;
 
               return (
                 <React.Fragment key={tx.id}>
@@ -1729,7 +1765,7 @@ export const TransactionsPage: React.FC = () => {
                               : "Uncategorized"}
                           </option>
                           {categories.map((c) => {
-                            const score = scoreByName.get(c.name);
+                            const score = scoreByName?.get(c.name);
                             return (
                               <option key={c.id} value={c.id}>
                                 {c.name}
@@ -1901,8 +1937,7 @@ export const TransactionsPage: React.FC = () => {
                   </div>
                 </React.Fragment>
               );
-            });
-          })()}
+            })}
 
           {loaded && transactions.length === 0 && (
             <div style={{ padding: 24 }}>

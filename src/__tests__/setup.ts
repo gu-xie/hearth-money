@@ -2,8 +2,10 @@ import "@testing-library/jest-dom/vitest";
 import { beforeEach } from "vitest";
 import { setDemoAdapterMode } from "../contracts/api";
 import { demoApi } from "../demo/demoApi";
+import { clearDataCache } from "../state/dataCache";
 
 beforeEach(() => {
+  clearDataCache();
   setDemoAdapterMode(true);
   demoApi.reset();
   window.location.hash = "";

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../contracts/api";
 import type {
   AiStatus,
@@ -8,19 +8,24 @@ import type {
   RuleConditions,
   RuleDirection,
   RuleDryRunResult,
+  Transaction,
 } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
 import {
   bumpDomainEpoch,
   CACHE_KEYS,
+  dedupeFetch,
   getCached,
   getDomainEpoch,
+  getFreshCached,
+  METADATA_CACHE_TTL_MS,
   setCached,
 } from "../../state/dataCache";
 import { Icon } from "../shared/Icon";
 import { formatCents, MoneyCell } from "../shared/MoneyCell";
 import { PrivacyBadge } from "../shared/PrivacyBadge";
 import { CategoriesManagerSection } from "../settings/CategoriesManagerSection";
+import { hasValidAiStatus } from "../settings/AiInferenceConfigSection";
 
 function formatRuleConditions(cond: RuleConditions): string {
   const parts: string[] = [];
@@ -127,25 +132,46 @@ export const RulesPage: React.FC = () => {
     })();
   }, [ruleDraftSeed, consumeRuleDraftSeed, pushToast]);
 
+  const lastRefreshTickRef = useRef(refreshTick);
+
   useEffect(() => {
     let cancelled = false;
+    const isRefresh = lastRefreshTickRef.current !== refreshTick;
+    lastRefreshTickRef.current = refreshTick;
     const startEpoch = getDomainEpoch("rules");
     (async () => {
       try {
+        const cachedAllTxs = getCached<Transaction[]>(CACHE_KEYS.transactions("all", ""));
+        const freshCats = !isRefresh
+          ? getFreshCached<Category[]>(CACHE_KEYS.categories, METADATA_CACHE_TTL_MS)
+          : undefined;
+        const freshAi = !isRefresh
+          ? getFreshCached<AiStatus>(CACHE_KEYS.aiStatus, METADATA_CACHE_TTL_MS)
+          : undefined;
+        const validFreshAi = freshAi && hasValidAiStatus(freshAi) ? freshAi : undefined;
         const [rs, cats, ai, txs] = await Promise.all([
           api.getRules(),
-          api.getCategories(),
-          api.getAiStatus(),
-          api.getTransactions(),
+          freshCats
+            ? Promise.resolve(freshCats)
+            : dedupeFetch(CACHE_KEYS.categories, () => api.getCategories()),
+          validFreshAi
+            ? Promise.resolve(validFreshAi)
+            : dedupeFetch(CACHE_KEYS.aiStatus, () => api.getAiStatus()),
+          cachedAllTxs
+            ? Promise.resolve(cachedAllTxs)
+            : api.getTransactions({ limit: 100 }),
         ]);
         if (cancelled) return;
         if (getDomainEpoch("rules") === startEpoch) {
           setCached(CACHE_KEYS.rules, rs);
           setRules(rs);
         }
-        setCached(CACHE_KEYS.categories, cats);
-        setCached(CACHE_KEYS.aiStatus, ai);
-        setCached(CACHE_KEYS.transactions("all", ""), txs);
+        if (!freshCats) {
+          setCached(CACHE_KEYS.categories, cats);
+        }
+        if (!validFreshAi && hasValidAiStatus(ai)) {
+          setCached(CACHE_KEYS.aiStatus, ai);
+        }
         setCategories(cats);
         setAiStatus(ai);
         if (cats.length > 0) {
@@ -318,17 +344,22 @@ export const RulesPage: React.FC = () => {
     setSaving(true);
     try {
       if (editingRuleId) {
-        await api.updateRule(editingRuleId, {
+        const updated = await api.updateRule(editingRuleId, {
           name: finalName,
           conditions: currentConditions,
           actions: actionsPayload,
         });
+        bumpDomainEpoch("rules");
+        setRules((prev) => {
+          const next = prev.map((r) => (r.id === updated.id ? updated : r));
+          setCached(CACHE_KEYS.rules, next);
+          return next;
+        });
         resetBuilder();
-        triggerRefresh();
         pushToast(`Updated rule "${finalName}"`);
       } else {
         const nextPriority = rules.reduce((max, r) => Math.max(max, r.priority), 0) + 10;
-        await api.createRule({
+        const created = await api.createRule({
           name: finalName,
           priority: nextPriority,
           is_enabled: true,
@@ -336,8 +367,13 @@ export const RulesPage: React.FC = () => {
           actions: actionsPayload,
           stop_processing: true,
         });
+        bumpDomainEpoch("rules");
+        setRules((prev) => {
+          const next = [...prev, created].sort((a, b) => a.priority - b.priority);
+          setCached(CACHE_KEYS.rules, next);
+          return next;
+        });
         resetBuilder();
-        triggerRefresh();
         pushToast(`Saved deterministic rule "${finalName}"`);
       }
     } catch (err) {
@@ -450,9 +486,14 @@ export const RulesPage: React.FC = () => {
     setDeletingId(id);
     try {
       await api.deleteRule(id);
+      bumpDomainEpoch("rules");
+      setRules((prev) => {
+        const next = prev.filter((r) => r.id !== id);
+        setCached(CACHE_KEYS.rules, next);
+        return next;
+      });
       if (editingRuleId === id) resetBuilder();
       setConfirmDeleteId(null);
-      triggerRefresh();
       pushToast("Deleted rule");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to delete rule");

@@ -3,7 +3,6 @@ import type {
   MonarchReceipt, PurgePreview, ReviewAnswer, ReviewQuestion, SavedImport,
 } from "./monarch";
 import type { AssetAccess, AssetAccessChange, AssetDetails, AssetEstimate, AssetIndex, AssetProvider, AssetSave } from "./assets";
-import { demoApi } from "../demo/demoApi";
 import { clearDataCache } from "../state/dataCache";
 import type {
   Account,
@@ -207,11 +206,54 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
-async function withFallback<T>(
+type DemoApiModule = typeof import("../demo/demoApi")["demoApi"];
+let demoApiLoaded: DemoApiModule | null = null;
+let demoApiPromise: Promise<DemoApiModule> | null = null;
+let pendingDemoReset = false;
+
+export function requestDemoReset(): void {
+  pendingDemoReset = true;
+  if (demoApiLoaded) {
+    demoApiLoaded.reset();
+    pendingDemoReset = false;
+  }
+}
+
+function loadDemoApi(): Promise<DemoApiModule> {
+  if (demoApiLoaded) {
+    if (pendingDemoReset) {
+      demoApiLoaded.reset();
+      pendingDemoReset = false;
+    }
+    return Promise.resolve(demoApiLoaded);
+  }
+  if (!demoApiPromise) {
+    demoApiPromise = import("../demo/demoApi").then((m) => {
+      demoApiLoaded = m.demoApi;
+      if (pendingDemoReset) {
+        demoApiLoaded.reset();
+        pendingDemoReset = false;
+      }
+      return demoApiLoaded;
+    });
+  }
+  return demoApiPromise;
+}
+
+function withFallback<T>(
   remote: () => Promise<T>,
-  fallback: () => Promise<T>,
+  fallback: (demo: DemoApiModule) => Promise<T>,
 ): Promise<T> {
-  if (forceDemoMode) return fallback();
+  if (forceDemoMode) {
+    if (demoApiLoaded) {
+      if (pendingDemoReset) {
+        demoApiLoaded.reset();
+        pendingDemoReset = false;
+      }
+      return fallback(demoApiLoaded);
+    }
+    return loadDemoApi().then((demo) => fallback(demo));
+  }
   return remote();
 }
 
@@ -251,18 +293,18 @@ export function getDecisionFailures(results: ReviewBatchResult): number | undefi
 
 export const api = {
   getAuthStatus: (): Promise<AuthStatus> =>
-    withFallback(() => fetchJson<AuthStatus>("/auth/status"), () => demoApi.getAuthStatus()),
+    withFallback(() => fetchJson<AuthStatus>("/auth/status"), (demo) => demo.getAuthStatus()),
 
   setupAdmin: (input: { email: string; display_name: string; password: string }): Promise<User> =>
     withFallback(
       () => fetchJson<User>("/auth/setup", { method: "POST", body: JSON.stringify(input) }),
-      () => demoApi.setupAdmin(input),
+      (demo) => demo.setupAdmin(input),
     ),
 
   login: (input: { email: string; password: string }): Promise<User> =>
     withFallback(
       () => fetchJson<User>("/auth/login", { method: "POST", body: JSON.stringify(input) }),
-      () => demoApi.login(input),
+      (demo) => demo.login(input),
     ),
 
   logout: (): Promise<void> =>
@@ -270,13 +312,13 @@ export const api = {
       async () => {
         await fetchJson("/auth/logout", { method: "POST" });
       },
-      () => demoApi.logout(),
+      (demo) => demo.logout(),
     ),
 
   switchDemoUser: (userId: string): Promise<User> =>
     withFallback(
       () => fetchJson<User>("/demo/switch-user", { method: "POST", body: JSON.stringify({ user_id: userId }) }),
-      () => demoApi.switchDemoUser(userId),
+      (demo) => demo.switchDemoUser(userId),
     ),
 
   resetDemo: (): Promise<void> =>
@@ -284,27 +326,27 @@ export const api = {
       async () => {
         await fetchJson("/demo/reset", { method: "POST" });
       },
-      async () => {
-        demoApi.reset();
+      async (demo) => {
+        demo.reset();
       },
     ),
 
   getSandboxStatus: (): Promise<SandboxStatus> =>
     withFallback(
       () => fetchJson<SandboxStatus>("/sandbox/status"),
-      () => demoApi.getSandboxStatus(),
+      (demo) => demo.getSandboxStatus(),
     ),
 
   seedSampleData: (): Promise<SandboxSeedSummary> =>
     withFallback(
       () => fetchJson<SandboxSeedSummary>("/sandbox/seed", { method: "POST" }),
-      () => demoApi.seedSampleData(),
+      (demo) => demo.seedSampleData(),
     ),
 
   clearSampleData: (): Promise<SandboxClearSummary> =>
     withFallback(
       () => fetchJson<SandboxClearSummary>("/sandbox/clear", { method: "POST" }),
-      () => demoApi.clearSampleData(),
+      (demo) => demo.clearSampleData(),
     ),
 
   simulateFlakyConnection: (input?: {
@@ -317,11 +359,11 @@ export const api = {
           method: "POST",
           body: JSON.stringify(input ?? {}),
         }),
-      () => demoApi.simulateFlakyConnection(input),
+      (demo) => demo.simulateFlakyConnection(input),
     ),
 
   getHouseholdUsers: (): Promise<User[]> =>
-    withFallback(() => fetchJson<User[]>("/household/users"), () => demoApi.getHouseholdUsers()),
+    withFallback(() => fetchJson<User[]>("/household/users"), (demo) => demo.getHouseholdUsers()),
 
   addHouseholdUser: (input: {
     email: string;
@@ -331,22 +373,22 @@ export const api = {
   }): Promise<User> =>
     withFallback(
       () => fetchJson<User>("/household/users", { method: "POST", body: JSON.stringify(input) }),
-      () => demoApi.addHouseholdUser(input),
+      (demo) => demo.addHouseholdUser(input),
     ),
 
   getAccounts: (): Promise<Account[]> =>
-    withFallback(() => fetchJson<Account[]>("/accounts"), () => demoApi.getAccounts()),
+    withFallback(() => fetchJson<Account[]>("/accounts"), (demo) => demo.getAccounts()),
 
   getAssets: (): Promise<AssetIndex> =>
-    withFallback(() => fetchJson<AssetIndex>("/accounts/assets"), () => demoApi.getAssets()),
+    withFallback(() => fetchJson<AssetIndex>("/accounts/assets"), (demo) => demo.getAssets()),
 
   getAsset: (id: string): Promise<AssetDetails> =>
-    withFallback(() => fetchJson<AssetDetails>("/accounts/assets/" + encodeURIComponent(id)), () => demoApi.getAsset(id)),
+    withFallback(() => fetchJson<AssetDetails>("/accounts/assets/" + encodeURIComponent(id)), (demo) => demo.getAsset(id)),
 
   saveAsset: (input: AssetSave): Promise<Account> =>
     withFallback(
       () => fetchJson<Account>("/accounts/assets", { method: "POST", body: JSON.stringify(input) }),
-      () => demoApi.saveAsset(input),
+      (demo) => demo.saveAsset(input),
     ),
 
   changeAssetAccess: (change: AssetAccessChange): Promise<AssetAccess> =>
@@ -371,7 +413,7 @@ export const api = {
   ): Promise<Account> =>
     withFallback(
       () => fetchJson<Account>(`/accounts/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
-      () => demoApi.updateAccount(id, patch),
+      (demo) => demo.updateAccount(id, patch),
     ),
 
   suggestAccountTypes: (): Promise<AccountTypeSuggestionsResponse> =>
@@ -380,7 +422,7 @@ export const api = {
         fetchJson<AccountTypeSuggestionsResponse>("/accounts/type-suggestions", {
           method: "POST",
         }),
-      () => demoApi.suggestAccountTypes(),
+      (demo) => demo.suggestAccountTypes(),
     ),
 
   createManualAccount: (input: {
@@ -392,7 +434,7 @@ export const api = {
   }): Promise<Account> =>
     withFallback(
       () => fetchJson<Account>("/accounts", { method: "POST", body: JSON.stringify({ ...input, is_manual: true }) }),
-      () => demoApi.createManualAccount(input),
+      (demo) => demo.createManualAccount(input),
     ),
 
   deleteAccount: (id: string): Promise<void> =>
@@ -400,28 +442,28 @@ export const api = {
       async () => {
         await fetchJson(`/accounts/${id}`, { method: "DELETE" });
       },
-      () => demoApi.deleteAccount(id),
+      (demo) => demo.deleteAccount(id),
     ),
 
   getNetWorth: (months: number | "all" = 12): Promise<NetWorthPoint[]> =>
     withFallback(
       () => fetchJson<NetWorthPoint[]>(months === "all" ? "/accounts/net-worth?all=true" : `/accounts/net-worth?months=${months}`),
-      () => demoApi.getNetWorth(months),
+      (demo) => demo.getNetWorth(months),
     ),
 
   getCategories: (): Promise<Category[]> =>
-    withFallback(() => fetchJson<Category[]>("/categories"), () => demoApi.getCategories()),
+    withFallback(() => fetchJson<Category[]>("/categories"), (demo) => demo.getCategories()),
 
   createCategory: (input: CreateCategoryInput): Promise<Category> =>
     withFallback(
       () => fetchJson<Category>("/categories", { method: "POST", body: JSON.stringify(input) }),
-      () => demoApi.createCategory(input),
+      (demo) => demo.createCategory(input),
     ),
 
   updateCategory: (id: string, patch: UpdateCategoryInput): Promise<Category> =>
     withFallback(
       () => fetchJson<Category>(`/categories/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
-      () => demoApi.updateCategory(id, patch),
+      (demo) => demo.updateCategory(id, patch),
     ),
 
   deleteCategory: (id: string, replacement_category_id?: string | null): Promise<DeleteCategoryResult> =>
@@ -432,34 +474,43 @@ export const api = {
           : "";
         return fetchJson<DeleteCategoryResult>(`/categories/${id}${qs}`, { method: "DELETE" });
       },
-      () => demoApi.deleteCategory(id, replacement_category_id),
+      (demo) => demo.deleteCategory(id, replacement_category_id),
     ),
 
   getTags: (): Promise<Tag[]> =>
-    withFallback(() => fetchJson<Tag[]>("/tags"), () => demoApi.getTags()),
+    withFallback(() => fetchJson<Tag[]>("/tags"), (demo) => demo.getTags()),
 
   createTag: (name: string, color?: string): Promise<Tag> =>
     withFallback(
       () => fetchJson<Tag>("/tags", { method: "POST", body: JSON.stringify({ name, color }) }),
-      () => demoApi.createTag(name, color),
+      (demo) => demo.createTag(name, color),
     ),
 
-  getTransactions: (params?: { q?: string; unreviewed_only?: boolean; account_id?: string }): Promise<Transaction[]> => {
+  getTransactions: (params?: {
+    q?: string;
+    unreviewed_only?: boolean;
+    account_id?: string;
+    limit?: number;
+  }): Promise<Transaction[]> => {
     const qs = new URLSearchParams();
     if (params?.q) qs.set("q", params.q);
     if (params?.unreviewed_only) qs.set("unreviewed_only", "true");
     if (params?.account_id) qs.set("account_id", params.account_id);
+    if (params?.limit !== undefined) qs.set("limit", String(params.limit));
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return withFallback(
       () => fetchJson<Transaction[]>(`/transactions${suffix}`),
-      () => demoApi.getTransactions(params),
+      async (demo) => {
+        const rows = await demo.getTransactions(params);
+        return params?.limit !== undefined ? rows.slice(0, params.limit) : rows;
+      },
     );
   },
 
   createTransaction: (input: CreateTransactionInput): Promise<Transaction> =>
     withFallback(
       () => fetchJson<Transaction>("/transactions", { method: "POST", body: JSON.stringify(input) }),
-      () => demoApi.createTransaction(input),
+      (demo) => demo.createTransaction(input),
     ),
 
   updateTransaction: (
@@ -468,7 +519,7 @@ export const api = {
   ): Promise<Transaction> =>
     withFallback(
       () => fetchJson<Transaction>(`/transactions/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
-      () => demoApi.updateTransaction(id, patch),
+      (demo) => demo.updateTransaction(id, patch),
     ),
 
   deleteTransaction: (id: string): Promise<void> =>
@@ -476,13 +527,13 @@ export const api = {
       async () => {
         await fetchJson(`/transactions/${id}`, { method: "DELETE" });
       },
-      () => demoApi.deleteTransaction(id),
+      (demo) => demo.deleteTransaction(id),
     ),
 
   splitTransaction: (id: string, splits: TransactionSplitInput[]): Promise<Transaction[]> =>
     withFallback(
       () => fetchJson<Transaction[]>(`/transactions/${id}/split`, { method: "POST", body: JSON.stringify({ splits }) }),
-      () => demoApi.splitTransaction(id, splits),
+      (demo) => demo.splitTransaction(id, splits),
     ),
 
   bulkUpdateTransactions: (
@@ -491,7 +542,7 @@ export const api = {
   ): Promise<number> =>
     withFallback(
       () => fetchJson<number>("/transactions/bulk", { method: "POST", body: JSON.stringify({ ids, ...patch }) }),
-      () => demoApi.bulkUpdateTransactions(ids, patch),
+      (demo) => demo.bulkUpdateTransactions(ids, patch),
     ),
 
   categorizeTransactions: (opts?: {
@@ -504,17 +555,17 @@ export const api = {
           method: "POST",
           body: JSON.stringify(opts ?? { recategorize_suggested: true, detect_transfers: true }),
         }),
-      () => demoApi.categorizeTransactions(opts),
+      (demo) => demo.categorizeTransactions(opts),
     ),
 
   undo: (): Promise<{ undone: boolean; description?: string }> =>
     withFallback(
       () => fetchJson<{ undone: boolean; description?: string }>("/undo", { method: "POST" }),
-      () => demoApi.undo(),
+      (demo) => demo.undo(),
     ),
 
   getConnections: (): Promise<Connection[]> =>
-    withFallback(() => fetchJson<Connection[]>("/connections"), () => demoApi.getConnections()),
+    withFallback(() => fetchJson<Connection[]>("/connections"), (demo) => demo.getConnections()),
 
   addConnection: (input: {
     connector_kind: ConnectorKind;
@@ -524,37 +575,43 @@ export const api = {
   }): Promise<Connection> =>
     withFallback(
       () => fetchJson<Connection>("/connections", { method: "POST", body: JSON.stringify(input) }),
-      () => demoApi.addConnection(input),
+      (demo) => demo.addConnection(input),
     ),
 
   syncAllConnections: (): Promise<SyncResult> =>
     withFallback(
       () => fetchJson<SyncResult>("/connections/sync-all", { method: "POST" }),
-      () => demoApi.syncAllConnections(),
+      (demo) => demo.syncAllConnections(),
     ),
 
   syncConnection: (id: string): Promise<SyncResult> =>
     withFallback(
       () => fetchJson<SyncResult>(`/connections/${id}/sync`, { method: "POST" }),
-      () => demoApi.syncConnection(id),
+      (demo) => demo.syncConnection(id),
     ),
 
   checkConnectionHealth: (id: string): Promise<ConnectorHealth> =>
     withFallback(
       () => fetchJson<ConnectorHealth>(`/connections/${id}/health`),
-      () => demoApi.checkConnectionHealth(id),
+      (demo) => demo.checkConnectionHealth(id),
     ),
 
   getConnectionPurgePreview: (id: string): Promise<ConnectionPurgePreview> =>
     withFallback(
       () => fetchJson<ConnectionPurgePreview>(`/connections/${id}/purge-preview`),
-      () => demoApi.getConnectionPurgePreview(id),
+      (demo) => demo.getConnectionPurgePreview(id),
+    ),
+
+  getAllConnectionLinks: (): Promise<ConnectionAccountLinkInfo[]> =>
+    withFallback(
+      () => fetchJson<ConnectionAccountLinkInfo[]>("/connections/links"),
+      (demo) => demo.getAllConnectionLinks(),
     ),
 
   getConnectionLinks: (id: string): Promise<ConnectionAccountLinkInfo[]> =>
     withFallback(
       () => fetchJson<ConnectionAccountLinkInfo[]>(`/connections/${id}/links`),
-      () => demoApi.getConnectionLinks(id),
+      (demo) => demo.getConnectionLinks(id),
     ),
 
   separateConnectionLink: (
@@ -567,7 +624,7 @@ export const api = {
           `/connections/${id}/links/separate`,
           { method: "POST", body: JSON.stringify({ external_id }) },
         ),
-      () => demoApi.separateConnectionLink(id, external_id),
+      (demo) => demo.separateConnectionLink(id, external_id),
     ),
 
   deleteConnection: (
@@ -584,13 +641,13 @@ export const api = {
           method: "DELETE",
         });
       },
-      () => demoApi.deleteConnection(id, opts),
+      (demo) => demo.deleteConnection(id, opts),
     ),
 
   getAccountDuplicates: (): Promise<DuplicateAccountSuggestion[]> =>
     withFallback(
       () => fetchJson<DuplicateAccountSuggestion[]>("/accounts/duplicates"),
-      () => demoApi.getAccountDuplicates(),
+      (demo) => demo.getAccountDuplicates(),
     ),
 
   mergeDuplicateAccount: (
@@ -609,8 +666,7 @@ export const api = {
               : { primary_account_id, duplicate_account_id, merge_revision },
           ),
         }),
-      () =>
-        demoApi.mergeDuplicateAccount(
+      (demo) => demo.mergeDuplicateAccount(
           primary_account_id,
           duplicate_account_id,
           merge_revision,
@@ -621,7 +677,7 @@ export const api = {
   getSyncSettings: (): Promise<SyncSettings> =>
     withFallback(
       () => fetchJson<SyncSettings>("/connections/sync-settings"),
-      () => demoApi.getSyncSettings(),
+      (demo) => demo.getSyncSettings(),
     ),
 
   updateSyncSettings: (patch: Partial<SyncSettings>): Promise<SyncSettings> =>
@@ -631,7 +687,7 @@ export const api = {
           method: "PATCH",
           body: JSON.stringify(patch),
         }),
-      () => demoApi.updateSyncSettings(patch),
+      (demo) => demo.updateSyncSettings(patch),
     ),
 
   claimSimpleFinToken: (input: {
@@ -647,13 +703,13 @@ export const api = {
           method: "POST",
           body: JSON.stringify(input),
         }),
-      () => demoApi.claimSimpleFinToken(input),
+      (demo) => demo.claimSimpleFinToken(input),
     ),
 
   getVaultPlaidConfig: (): Promise<VaultPlaidConfig> =>
     withFallback(
       () => fetchJson<VaultPlaidConfig>("/connections/plaid/config"),
-      () => demoApi.getVaultPlaidConfig(),
+      (demo) => demo.getVaultPlaidConfig(),
     ),
 
   updateVaultPlaidConfig: (input: {
@@ -667,7 +723,7 @@ export const api = {
           method: "PUT",
           body: JSON.stringify(input),
         }),
-      () => demoApi.updateVaultPlaidConfig(input),
+      (demo) => demo.updateVaultPlaidConfig(input),
     ),
 
   createVaultPlaidLinkToken: (input?: {
@@ -681,7 +737,7 @@ export const api = {
           method: "POST",
           body: JSON.stringify(input ?? {}),
         }),
-      () => demoApi.createVaultPlaidLinkToken(input),
+      (demo) => demo.createVaultPlaidLinkToken(input),
     ),
 
   exchangeVaultPlaidToken: (input: {
@@ -696,7 +752,7 @@ export const api = {
           method: "POST",
           body: JSON.stringify(input),
         }),
-      () => demoApi.exchangeVaultPlaidToken(input),
+      (demo) => demo.exchangeVaultPlaidToken(input),
     ),
 
   getManagedPlaidStatus: async (): Promise<ManagedPlaidStatus> => {
@@ -756,35 +812,45 @@ export const api = {
     if (params.pace_adjusted !== undefined) qs.set("pace_adjusted", String(params.pace_adjusted));
     return withFallback(
       () => fetchJson<SpendPulseReport>(`/spend-pulse?${qs.toString()}`),
-      () => demoApi.getSpendPulse(params),
+      (demo) => demo.getSpendPulse(params),
     );
   },
 
-  getCashFlow: (month?: string): Promise<CashFlowReport> =>
-    withFallback(
-      () => fetchJson<CashFlowReport>(`/analytics/cash-flow${month ? `?month=${month}` : ""}`),
-      () => demoApi.getCashFlow(month),
-    ),
+  getCashFlow: (
+    month?: string,
+    opts?: { includeIncomeHistory?: number },
+  ): Promise<CashFlowReport> => {
+    const qs = new URLSearchParams();
+    if (month) qs.set("month", month);
+    if (opts?.includeIncomeHistory !== undefined) {
+      qs.set("include_income_history", String(opts.includeIncomeHistory));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return withFallback(
+      () => fetchJson<CashFlowReport>(`/analytics/cash-flow${suffix}`),
+      (demo) => demo.getCashFlow(month, opts),
+    );
+  },
 
   getRules: (): Promise<Rule[]> =>
-    withFallback(() => fetchJson<Rule[]>("/rules"), () => demoApi.getRules()),
+    withFallback(() => fetchJson<Rule[]>("/rules"), (demo) => demo.getRules()),
 
   dryRunRule: (rule: Pick<Rule, "conditions" | "actions">): Promise<RuleDryRunResult> =>
     withFallback(
       () => fetchJson<RuleDryRunResult>("/rules/dry-run", { method: "POST", body: JSON.stringify(rule) }),
-      () => demoApi.dryRunRule(rule),
+      (demo) => demo.dryRunRule(rule),
     ),
 
   createRule: (input: Omit<Rule, "id" | "created_at" | "updated_at">): Promise<Rule> =>
     withFallback(
       () => fetchJson<Rule>("/rules", { method: "POST", body: JSON.stringify(input) }),
-      () => demoApi.createRule(input),
+      (demo) => demo.createRule(input),
     ),
 
   updateRule: (id: string, patch: Partial<Rule>): Promise<Rule> =>
     withFallback(
       () => fetchJson<Rule>(`/rules/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
-      () => demoApi.updateRule(id, patch),
+      (demo) => demo.updateRule(id, patch),
     ),
 
   deleteRule: (id: string): Promise<void> =>
@@ -792,43 +858,43 @@ export const api = {
       async () => {
         await fetchJson(`/rules/${id}`, { method: "DELETE" });
       },
-      () => demoApi.deleteRule(id),
+      (demo) => demo.deleteRule(id),
     ),
 
   reorderRules: (rule_ids: string[]): Promise<Rule[]> =>
     withFallback(
       () => fetchJson<Rule[]>("/rules/reorder", { method: "POST", body: JSON.stringify({ rule_ids }) }),
-      () => demoApi.reorderRules(rule_ids),
+      (demo) => demo.reorderRules(rule_ids),
     ),
 
   applyRules: (): Promise<ApplyRulesResponse> =>
     withFallback(
       () => fetchJson<ApplyRulesResponse>("/rules/apply", { method: "POST" }),
-      () => demoApi.applyRules(),
+      (demo) => demo.applyRules(),
     ),
 
   draftRule: (prompt: string): Promise<DraftRuleResponse> =>
     withFallback(
       () => fetchJson<DraftRuleResponse>("/ai/draft-rule", { method: "POST", body: JSON.stringify({ prompt }) }),
-      () => demoApi.draftRule(prompt),
+      (demo) => demo.draftRule(prompt),
     ),
 
   getRecurring: (): Promise<RecurringSeries[]> =>
-    withFallback(() => fetchJson<RecurringSeries[]>("/recurring"), () => demoApi.getRecurring()),
+    withFallback(() => fetchJson<RecurringSeries[]>("/recurring"), (demo) => demo.getRecurring()),
 
   detectRecurring: (): Promise<RecurringSeries[]> =>
     withFallback(
       () => fetchJson<RecurringSeries[]>("/recurring/detect", { method: "POST" }),
-      () => demoApi.detectRecurring(),
+      (demo) => demo.detectRecurring(),
     ),
 
   getSavedReports: (): Promise<SavedReport[]> =>
-    withFallback(() => fetchJson<SavedReport[]>("/reports"), () => demoApi.getSavedReports()),
+    withFallback(() => fetchJson<SavedReport[]>("/reports"), (demo) => demo.getSavedReports()),
 
   createSavedReport: (input: { name: string; report_type: string; query_json: string }): Promise<SavedReport> =>
     withFallback(
       () => fetchJson<SavedReport>("/reports", { method: "POST", body: JSON.stringify(input) }),
-      () => demoApi.createSavedReport(input),
+      (demo) => demo.createSavedReport(input),
     ),
 
   deleteSavedReport: (id: string): Promise<void> =>
@@ -836,16 +902,16 @@ export const api = {
       async () => {
         await fetchJson(`/reports/${id}`, { method: "DELETE" });
       },
-      () => demoApi.deleteSavedReport(id),
+      (demo) => demo.deleteSavedReport(id),
     ),
 
   getAiStatus: (): Promise<AiStatus> =>
-    withFallback(() => fetchJson<AiStatus>("/ai/status"), () => demoApi.getAiStatus()),
+    withFallback(() => fetchJson<AiStatus>("/ai/status"), (demo) => demo.getAiStatus()),
 
   updateAiConfig: (input: UpdateAiConfig): Promise<AiStatus> =>
     withFallback(
       () => fetchJson<AiStatus>("/ai/config", { method: "PATCH", body: JSON.stringify(input) }),
-      () => demoApi.updateAiConfig(input),
+      (demo) => demo.updateAiConfig(input),
     ),
 
   discoverAiServers: (host?: string | null): Promise<AiDiscoveryResult> =>
@@ -855,7 +921,7 @@ export const api = {
           method: "POST",
           body: JSON.stringify({ host: host?.trim() || null }),
         }),
-      () => demoApi.discoverAiServers(host),
+      (demo) => demo.discoverAiServers(host),
     ),
 
   listAiModels: (input: {
@@ -871,7 +937,7 @@ export const api = {
         });
         return res.models;
       },
-      () => demoApi.listAiModels(input),
+      (demo) => demo.listAiModels(input),
     ),
 
   checkAiProvider: (input: CheckAiProviderInput): Promise<AiConnectivityResult> =>
@@ -881,13 +947,13 @@ export const api = {
           method: "POST",
           body: JSON.stringify(input),
         }),
-      () => demoApi.checkAiProvider(input),
+      (demo) => demo.checkAiProvider(input),
     ),
 
   testAiDecision: (req: DecisionRequest): Promise<DecisionResponse> =>
     withFallback(
       () => fetchJson<DecisionResponse>("/ai/test-decision", { method: "POST", body: JSON.stringify(req) }),
-      () => demoApi.testAiDecision(req),
+      (demo) => demo.testAiDecision(req),
     ),
 
   askHearth: (question: string, history?: AskHistoryTurn[]): Promise<InsightsAnswer> =>
@@ -897,25 +963,25 @@ export const api = {
           method: "POST",
           body: JSON.stringify(history && history.length > 0 ? { question, history } : { question }),
         }),
-      () => demoApi.askHearth(question, history),
+      (demo) => demo.askHearth(question, history),
     ),
 
   getNetworkLog: (scopeFilter?: PrivacyScope | "all"): Promise<NetworkLogEntry[]> =>
     withFallback(
       () => fetchJson<NetworkLogEntry[]>(`/privacy/network-log${scopeFilter && scopeFilter !== "all" ? `?scope=${scopeFilter}` : ""}`),
-      () => demoApi.getNetworkLog(scopeFilter),
+      (demo) => demo.getNetworkLog(scopeFilter),
     ),
 
   setLocalOnlyMode: (enabled: boolean): Promise<{ local_only_mode: boolean }> =>
     withFallback(
       () => fetchJson<{ local_only_mode: boolean }>("/privacy/local-only", { method: "PATCH", body: JSON.stringify({ local_only_mode: enabled }) }),
-      () => demoApi.setLocalOnlyMode(enabled),
+      (demo) => demo.setLocalOnlyMode(enabled),
     ),
 
   getVaultSummary: (): Promise<VaultResetSummary> =>
     withFallback(
       () => fetchJson<VaultResetSummary>("/privacy/vault-summary"),
-      () => demoApi.getVaultSummary(),
+      (demo) => demo.getVaultSummary(),
     ),
 
   resetVault: (payload: {
@@ -931,16 +997,16 @@ export const api = {
           method: "POST",
           body: JSON.stringify(payload),
         }),
-      () => demoApi.resetVault(payload),
+      (demo) => demo.resetVault(payload),
     ),
 
   getMonarchOptions: (): Promise<MonarchOptions> =>
-    withFallback(() => fetchJson<MonarchOptions>("/import/monarch"), () => demoApi.getMonarchOptions()),
+    withFallback(() => fetchJson<MonarchOptions>("/import/monarch"), (demo) => demo.getMonarchOptions()),
 
   suggestBank: (id: string, signal?: AbortSignal): Promise<AccountCandidate | null> =>
     withFallback(
       () => fetchJson<AccountCandidate | null>("/import/monarch/suggestions/" + encodeURIComponent(id), { signal }),
-      () => demoApi.suggestBank(id),
+      (demo) => demo.suggestBank(id),
     ),
 
   previewMonarch: (input: MonarchInput, signal?: AbortSignal, savedSource?: string): Promise<MonarchPreview> =>
@@ -948,7 +1014,7 @@ export const api = {
       () => fetchJson<MonarchPreview>("/import/monarch/preview", {
         method: "POST", signal, body: JSON.stringify(savedSource ? { ...input, files: [], saved_source: savedSource } : input),
       }),
-      () => demoApi.previewMonarch(input),
+      (demo) => demo.previewMonarch(input),
     ),
 
   getMonarchHistory: () => importRequest<ImportHistoryItem[]>("history"),
@@ -1001,19 +1067,19 @@ export const api = {
           draft,
         }),
       }),
-      () => demoApi.commitMonarch(input, revision),
+      (demo) => demo.commitMonarch(input, revision),
     ),
 
   previewImport: (content: string, format: ImportPreviewResponse["format"] = "monarch_csv"): Promise<ImportPreviewResponse> =>
     withFallback(
       () => fetchJson<ImportPreviewResponse>("/import/preview", { method: "POST", body: JSON.stringify({ content, format }) }),
-      () => demoApi.previewImport(content, format),
+      (demo) => demo.previewImport(content, format),
     ),
 
   commitImport: (preview: ImportPreviewResponse): Promise<ImportCommitResponse> =>
     withFallback(
       () => fetchJson<ImportCommitResponse>("/import/commit", { method: "POST", body: JSON.stringify(preview) }),
-      () => demoApi.commitImport(preview),
+      (demo) => demo.commitImport(preview),
     ),
 
   getExportJsonUrl: (): string => `${API_BASE}/export/json`,

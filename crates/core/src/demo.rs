@@ -175,6 +175,26 @@ pub fn seed_demo_data_as_of(
     conn: &Connection,
     as_of: NaiveDate,
 ) -> Result<DemoSeedSummary, DemoError> {
+    conn.execute_batch("SAVEPOINT hearth_seed_demo_data;")?;
+    match seed_demo_data_as_of_inner(conn, as_of) {
+        Ok(summary) => {
+            conn.execute_batch("RELEASE SAVEPOINT hearth_seed_demo_data;")?;
+            Ok(summary)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT hearth_seed_demo_data;
+                 RELEASE SAVEPOINT hearth_seed_demo_data;",
+            );
+            Err(err)
+        }
+    }
+}
+
+fn seed_demo_data_as_of_inner(
+    conn: &Connection,
+    as_of: NaiveDate,
+) -> Result<DemoSeedSummary, DemoError> {
     let mut rng = DetRng::new(0x4845_4152_5448_2026);
     let ts = format!("{}T12:00:00Z", as_of.format("%Y-%m-%d"));
     let pw_hash = demo_password_hash()?;
@@ -1593,34 +1613,27 @@ pub fn sample_data_status(
     conn: &Connection,
     user_id: &str,
 ) -> Result<SampleDataStatus, DemoError> {
-    let sample_accounts: usize = conn.query_row(
-        "SELECT count(*) FROM accounts
-         WHERE (id LIKE '%-sample-%' OR id LIKE 'sample-%')
-           AND (visibility = 'shared' OR owner_user_id = ?1)",
-        [user_id],
-        |r| r.get(0),
-    )?;
-    let sample_transactions: usize = conn.query_row(
-        "SELECT count(*) FROM transactions t
-         JOIN accounts a ON a.id = t.account_id
-         WHERE (t.id LIKE '%-sample-%' OR t.id LIKE 'sample-%')
-           AND (a.visibility = 'shared' OR a.owner_user_id = ?1)",
-        [user_id],
-        |r| r.get(0),
-    )?;
-    let sample_connections: usize = conn.query_row(
-        "SELECT count(*) FROM connections c
-         WHERE (c.id LIKE '%-sample-%' OR c.id LIKE 'sample-%')
-           AND (
-             c.owner_user_id = ?1
-             OR EXISTS (
-               SELECT 1 FROM accounts a
-               WHERE a.connection_id = c.id AND a.visibility = 'shared'
-             )
-           )",
-        [user_id],
-        |r| r.get(0),
-    )?;
+    let (sample_accounts, sample_transactions, sample_connections): (usize, usize, usize) = conn
+        .prepare_cached(
+            "SELECT
+                (SELECT count(*) FROM accounts
+                 WHERE (id LIKE '%-sample-%' OR id LIKE 'sample-%')
+                   AND (visibility = 'shared' OR owner_user_id = ?1)),
+                (SELECT count(*) FROM transactions t
+                 JOIN accounts a ON a.id = t.account_id
+                 WHERE (t.id LIKE '%-sample-%' OR t.id LIKE 'sample-%')
+                   AND (a.visibility = 'shared' OR a.owner_user_id = ?1)),
+                (SELECT count(*) FROM connections c
+                 WHERE (c.id LIKE '%-sample-%' OR c.id LIKE 'sample-%')
+                   AND (
+                     c.owner_user_id = ?1
+                     OR EXISTS (
+                       SELECT 1 FROM accounts a
+                       WHERE a.connection_id = c.id AND a.visibility = 'shared'
+                     )
+                   ))",
+        )?
+        .query_row([user_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     Ok(SampleDataStatus {
         has_sample_data: sample_accounts > 0 || sample_transactions > 0 || sample_connections > 0,
         sample_accounts,
@@ -2007,8 +2020,8 @@ fn seed_sample_data_for_user_inner(
         let date_str = date.format("%Y-%m-%d").to_string();
         let fp = demo_fingerprint(account_id, &date_str, amount_cents, merchant_name, tx_seq);
         let created = format!("{date_str}T14:00:00Z");
-        let resolved_cat = category_key.map(&cid);
-        let resolved_suggested = ai_suggested_key.map(&cid);
+        let resolved_cat = category_key.map(cid);
+        let resolved_suggested = ai_suggested_key.map(cid);
         conn.execute(
             "INSERT INTO transactions (
                 id, account_id, external_id, fingerprint, posted_date, authorized_date,

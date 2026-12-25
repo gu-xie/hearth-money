@@ -1,6 +1,5 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
-import { api, ApiError, isUsingDemoAdapter, setDemoAdapterMode } from "../contracts/api";
-import { demoApi } from "../demo/demoApi";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { api, ApiError, isUsingDemoAdapter, requestDemoReset, setDemoAdapterMode } from "../contracts/api";
 import type {
   CloudHouseholdSummary,
   EntitlementSummary,
@@ -15,11 +14,13 @@ import { readPendingPlaidOAuth } from "../utils/plaidLink";
 import {
   CACHE_KEYS,
   clearDataCache,
+  dedupeFetch,
   getDomainEpoch,
   invalidateCache,
   setCached,
   shouldSuppressSseEcho,
   waitForPendingMutations,
+  withSuppressedSseEcho,
 } from "./dataCache";
 
 export type VaultConnectionPhase = "idle" | "connecting" | "online" | "offline";
@@ -148,6 +149,7 @@ interface AppContextValue {
   setUnreviewedCountExact: (count: number) => void;
   refreshTick: number;
   triggerRefresh: () => void;
+  refreshHouseholdMeta: () => void;
   setupAdmin: (input: { email: string; display_name: string; password: string }) => Promise<User>;
   login: (input: { email: string; password: string }) => Promise<User>;
   logout: () => Promise<void>;
@@ -250,6 +252,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
   const [unreviewedCount, setUnreviewedCount] = useState(0);
   const [authRefreshTick, setAuthRefreshTick] = useState(0);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [metaRefreshTick, setMetaRefreshTick] = useState(0);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -394,6 +397,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     }
   }, [demoMode, currentUser]);
 
+  const refreshHouseholdMeta = useCallback(() => {
+    setMetaRefreshTick((t) => t + 1);
+  }, []);
+
   const adjustUnreviewedCount = useCallback((delta: number) => {
     setUnreviewedCount((c) => Math.max(0, c + delta));
   }, []);
@@ -404,7 +411,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
 
   const enterInteractiveDemo = useCallback(() => {
     clearDataCache();
-    demoApi.reset();
+    requestDemoReset();
     try {
       window.sessionStorage.setItem(INTERACTIVE_DEMO_STORAGE_KEY, "1");
     } catch {
@@ -617,7 +624,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     };
   }, [authRefreshTick]);
 
-  // Effect 2: Lightweight household & unreviewed badge sync (runs when authenticated or on data refresh).
+  // Effect 2a: Lightweight unreviewed badge sync (runs on auth or data refresh).
   useEffect(() => {
     if (authLoading || !isAuthenticated) {
       return;
@@ -626,14 +633,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     const startEpoch = getDomainEpoch("transactions");
     (async () => {
       try {
-        const [household, unreviewed, sbStatus] = await Promise.all([
-          api.getHouseholdUsers(),
+        const unreviewed = await dedupeFetch(CACHE_KEYS.transactions("triage", ""), () =>
           api.getTransactions({ unreviewed_only: true }),
-          !demoMode ? api.getSandboxStatus().catch(() => null) : Promise.resolve(null),
-        ]);
+        );
         if (cancelled) return;
-        setUsers(household);
-        setSandboxStatus(sbStatus);
         // Discard stale unreviewed list if a local optimistic mutation occurred mid-flight.
         if (getDomainEpoch("transactions") === startEpoch) {
           setUnreviewedCount(unreviewed.length);
@@ -663,7 +666,49 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     return () => {
       cancelled = true;
     };
-  }, [authLoading, isAuthenticated, demoMode, currentUser?.id, refreshTick, pushToast]);
+  }, [authLoading, isAuthenticated, currentUser?.id, refreshTick, pushToast]);
+
+  // Effect 2b: Household member list & sandbox status (runs on auth/user change or explicit
+  // metadata refresh — never re-queried on unrelated transaction/rule/account refreshes).
+  useEffect(() => {
+    if (authLoading || !isAuthenticated) {
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const [household, sbStatus] = await Promise.all([
+          api.getHouseholdUsers(),
+          !demoMode ? api.getSandboxStatus().catch(() => null) : Promise.resolve(null),
+        ]);
+        if (cancelled) return;
+        setUsers(household);
+        setSandboxStatus(sbStatus);
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 401) {
+          clearDataCache();
+          setCurrentUser(null);
+          setUsers([]);
+          setUnreviewedCount(0);
+          setSandboxStatus(null);
+        } else if (
+          err instanceof ApiError &&
+          (err.code === "vault_not_paired" || err.code === "vault_offline")
+        ) {
+          clearDataCache();
+          setUsers([]);
+          setUnreviewedCount(0);
+          setSandboxStatus(null);
+        } else {
+          pushToast(err instanceof Error ? err.message : "Failed to load household data");
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [authLoading, isAuthenticated, demoMode, currentUser?.id, authRefreshTick, metaRefreshTick, pushToast]);
 
   type VaultOverviewFetchOutcome =
     | { status: "ok"; data: VaultListResponse }
@@ -762,6 +807,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
           }
           if (res.connected) {
             setVaultConnectionPhase("online");
+            refreshHouseholdMeta();
             triggerRefresh();
             pushToast(
               primary?.device_name
@@ -786,7 +832,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
         void checkOnce();
       }, 600);
     },
-    [pushToast, refreshVaultOverview, triggerRefresh],
+    [pushToast, refreshHouseholdMeta, refreshVaultOverview, triggerRefresh],
   );
 
   const triggerVaultUpdate = useCallback(
@@ -869,6 +915,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
                   ? `Hearth Vault updated to v${primary.app_version}`
                   : "Hearth Vault updated",
               );
+              refreshHouseholdMeta();
               triggerRefresh();
               return;
             }
@@ -905,7 +952,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
         pushToast(errMsg);
       }
     },
-    [pushToast, refreshVaultOverview, triggerRefresh, vaultOverview?.latest_release?.version],
+    [
+      pushToast,
+      refreshHouseholdMeta,
+      refreshVaultOverview,
+      triggerRefresh,
+      vaultOverview?.latest_release?.version,
+    ],
   );
 
   useEffect(() => {
@@ -918,6 +971,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
       return;
     }
     const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
       void refreshVaultOverview();
     }, 5 * 60 * 1000);
     return () => window.clearInterval(timer);
@@ -949,13 +1005,55 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
       "accounts_updated",
     ]);
     let coalesceTimer: number | null = null;
+    const pendingEvents = new Set<string>();
     const unsubscribe = api.subscribeEvents((eventName) => {
       if (!refreshEvents.has(eventName)) return;
       if (shouldSuppressSseEcho(eventName)) return;
+      pendingEvents.add(eventName);
       if (coalesceTimer !== null) return;
       coalesceTimer = window.setTimeout(() => {
         coalesceTimer = null;
-        invalidateCache();
+        const events = Array.from(pendingEvents).filter((ev) => !shouldSuppressSseEcho(ev));
+        pendingEvents.clear();
+        if (events.length === 0) return;
+        const fullInvalidationEvents = new Set([
+          "sync_completed",
+          "categorization_completed",
+          "import_completed",
+          "demo_reset",
+          "sandbox_updated",
+          "vault_reset",
+        ]);
+        if (events.some((ev) => fullInvalidationEvents.has(ev))) {
+          invalidateCache();
+        } else {
+          const prefixes = new Set<string>();
+          for (const ev of events) {
+            if (ev === "transaction_updated") {
+              prefixes.add("transactions:");
+              prefixes.add("cash-flow:");
+              prefixes.add("spend-pulse:");
+            } else if (ev === "accounts_updated") {
+              prefixes.add("accounts");
+              prefixes.add("net-worth:");
+              prefixes.add("connections");
+            } else if (ev === "connection_health" || ev === "sync_error") {
+              prefixes.add("connections");
+            } else if (ev === "privacy_updated") {
+              prefixes.add("ai-status");
+            }
+          }
+          if (prefixes.size > 0) {
+            invalidateCache(Array.from(prefixes));
+          }
+        }
+        if (
+          events.some(
+            (ev) => ev === "sandbox_updated" || ev === "vault_reset" || ev === "demo_reset",
+          )
+        ) {
+          refreshHouseholdMeta();
+        }
         triggerRefresh();
       }, 250);
     });
@@ -965,7 +1063,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
       }
       unsubscribe();
     };
-  }, [isAuthenticated, demoMode, triggerRefresh]);
+  }, [isAuthenticated, demoMode, refreshHouseholdMeta, triggerRefresh]);
 
   const setThemePreference = useCallback((next: ThemePreference) => {
     setThemePreferenceState(next);
@@ -1045,7 +1143,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
 
   const simulateSync = useCallback(async () => {
     try {
-      const res = await api.syncAllConnections();
+      const res = await withSuppressedSseEcho(["sync_completed", "sync_error"], () =>
+        api.syncAllConnections(),
+      );
       invalidateCache();
       triggerRefresh();
       if (
@@ -1069,6 +1169,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
         );
       }
     } catch (err) {
+      invalidateCache();
+      triggerRefresh();
       pushToast(err instanceof Error ? err.message : "Connection sync failed");
     }
   }, [pushToast, triggerRefresh]);
@@ -1076,7 +1178,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
   const simulateFlaky = useCallback(
     async (input?: { connection_id?: string; mode?: MockConnectorMode }) => {
       try {
-        const conn = await api.simulateFlakyConnection(input);
+        const conn = await withSuppressedSseEcho("connection_health", () =>
+          api.simulateFlakyConnection(input),
+        );
+        invalidateCache(["connections"]);
         triggerRefresh();
         pushToast(`Simulated ${conn.status} on ${conn.display_name}`);
       } catch (err) {
@@ -1088,26 +1193,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
 
   const resetDemo = useCallback(async () => {
     try {
-      await api.resetDemo();
-      clearDataCache();
+      await withSuppressedSseEcho("demo_reset", () => api.resetDemo());
+      invalidateCache();
+      refreshHouseholdMeta();
       triggerRefresh();
       pushToast("Demo household dataset reset to initial state");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to reset demo dataset");
     }
-  }, [pushToast, triggerRefresh]);
+  }, [pushToast, refreshHouseholdMeta, triggerRefresh]);
 
   const loadSampleData = useCallback(async () => {
     setSandboxBusy(true);
     try {
-      const summary = await api.seedSampleData();
+      const summary = await withSuppressedSseEcho("sandbox_updated", () => api.seedSampleData());
       setSandboxStatus({
         has_sample_data: summary.accounts > 0 || summary.transactions > 0,
         sample_accounts: summary.accounts,
         sample_transactions: summary.transactions,
         sample_connections: summary.connections,
       });
-      clearDataCache();
+      invalidateCache();
       triggerRefresh();
       pushToast(
         `Loaded 12-month sample dataset (${summary.accounts} accounts, ${summary.transactions} transactions)`,
@@ -1122,14 +1228,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
   const clearSampleData = useCallback(async () => {
     setSandboxBusy(true);
     try {
-      await api.clearSampleData();
+      await withSuppressedSseEcho("sandbox_updated", () => api.clearSampleData());
       setSandboxStatus({
         has_sample_data: false,
         sample_accounts: 0,
         sample_transactions: 0,
         sample_connections: 0,
       });
-      clearDataCache();
+      invalidateCache();
       triggerRefresh();
       pushToast("Cleared sample dataset — real accounts untouched");
     } catch (err) {
@@ -1325,99 +1431,182 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     toggleTheme,
   ]);
 
+  const contextValue = useMemo<AppContextValue>(
+    () => ({
+      route,
+      setRoute,
+      theme,
+      themePreference,
+      setThemePreference,
+      toggleTheme,
+      privacyBlur,
+      togglePrivacyBlur,
+      currentUser,
+      edition,
+      authMode,
+      entitlement,
+      cloudHousehold,
+      demoMode,
+      interactiveDemo,
+      enterInteractiveDemo,
+      exitInteractiveDemo,
+      authLoading,
+      authInitialized,
+      isWritable,
+      setupRequired,
+      authError,
+      users,
+      unreviewedCount,
+      adjustUnreviewedCount,
+      setUnreviewedCountExact,
+      refreshTick,
+      triggerRefresh,
+      refreshHouseholdMeta,
+      setupAdmin,
+      login,
+      logout,
+      switchUser,
+      simulateSync,
+      simulateFlaky,
+      resetDemo,
+      sandboxStatus,
+      sandboxBusy,
+      loadSampleData,
+      clearSampleData,
+      transactionSearchSeed,
+      transactionsMode,
+      setTransactionsMode,
+      navigateToTransactions,
+      consumeTransactionSearchSeed,
+      accountBucketFilter,
+      setAccountBucketFilter,
+      navigateToAccounts,
+      newTxModalOpen,
+      setNewTxModalOpen,
+      askHearthOpen,
+      setAskHearthOpen,
+      askHearthSeed,
+      openAskHearth,
+      consumeAskHearthSeed,
+      ruleDraftSeed,
+      navigateToRulesDraft,
+      consumeRuleDraftSeed,
+      manualAccountModalOpen,
+      setManualAccountModalOpen,
+      openManualAccountModal,
+      pendingMonarchFiles,
+      pendingNetWorthHistory,
+      pendingConnectionHealth,
+      setNavigationGuard,
+      connectionModalOpen,
+      setConnectionModalOpen,
+      openConnectionModal,
+      toasts,
+      pushToast,
+      dismissToast,
+      performUndo,
+      commandPaletteOpen,
+      setCommandPaletteOpen,
+      shortcutsOpen,
+      setShortcutsOpen,
+      vaultConnectionPhase,
+      connectingVaultName,
+      beginVaultConnectionWatch,
+      stopVaultConnectionWatch,
+      vaultOverview,
+      refreshVaultOverview,
+      vaultUpdateProgress,
+      dismissVaultUpdateProgress,
+      triggerVaultUpdate,
+    }),
+    [
+      route,
+      setRoute,
+      theme,
+      themePreference,
+      setThemePreference,
+      toggleTheme,
+      privacyBlur,
+      togglePrivacyBlur,
+      currentUser,
+      edition,
+      authMode,
+      entitlement,
+      cloudHousehold,
+      demoMode,
+      interactiveDemo,
+      enterInteractiveDemo,
+      exitInteractiveDemo,
+      authLoading,
+      authInitialized,
+      isWritable,
+      setupRequired,
+      authError,
+      users,
+      unreviewedCount,
+      adjustUnreviewedCount,
+      setUnreviewedCountExact,
+      refreshTick,
+      triggerRefresh,
+      refreshHouseholdMeta,
+      setupAdmin,
+      login,
+      logout,
+      switchUser,
+      simulateSync,
+      simulateFlaky,
+      resetDemo,
+      sandboxStatus,
+      sandboxBusy,
+      loadSampleData,
+      clearSampleData,
+      transactionSearchSeed,
+      transactionsMode,
+      navigateToTransactions,
+      consumeTransactionSearchSeed,
+      accountBucketFilter,
+      navigateToAccounts,
+      newTxModalOpen,
+      askHearthOpen,
+      askHearthSeed,
+      openAskHearth,
+      consumeAskHearthSeed,
+      ruleDraftSeed,
+      navigateToRulesDraft,
+      consumeRuleDraftSeed,
+      manualAccountModalOpen,
+      openManualAccountModal,
+      setNavigationGuard,
+      connectionModalOpen,
+      openConnectionModal,
+      toasts,
+      pushToast,
+      dismissToast,
+      performUndo,
+      commandPaletteOpen,
+      shortcutsOpen,
+      vaultConnectionPhase,
+      connectingVaultName,
+      beginVaultConnectionWatch,
+      stopVaultConnectionWatch,
+      vaultOverview,
+      refreshVaultOverview,
+      vaultUpdateProgress,
+      dismissVaultUpdateProgress,
+      triggerVaultUpdate,
+    ],
+  );
+
   return (
-    <AppContext.Provider
-      value={{
-        route,
-        setRoute,
-        theme,
-        themePreference,
-        setThemePreference,
-        toggleTheme,
-        privacyBlur,
-        togglePrivacyBlur,
-        currentUser,
-        edition,
-        authMode,
-        entitlement,
-        cloudHousehold,
-        demoMode,
-        interactiveDemo,
-        enterInteractiveDemo,
-        exitInteractiveDemo,
-        authLoading,
-        authInitialized,
-        isWritable,
-        setupRequired,
-        authError,
-        users,
-        unreviewedCount,
-        adjustUnreviewedCount,
-        setUnreviewedCountExact,
-        refreshTick,
-        triggerRefresh,
-        setupAdmin,
-        login,
-        logout,
-        switchUser,
-        simulateSync,
-        simulateFlaky,
-        resetDemo,
-        sandboxStatus,
-        sandboxBusy,
-        loadSampleData,
-        clearSampleData,
-        transactionSearchSeed,
-        transactionsMode,
-        setTransactionsMode,
-        navigateToTransactions,
-        consumeTransactionSearchSeed,
-        accountBucketFilter,
-        setAccountBucketFilter,
-        navigateToAccounts,
-        newTxModalOpen,
-        setNewTxModalOpen,
-        askHearthOpen,
-        setAskHearthOpen,
-        askHearthSeed,
-        openAskHearth,
-        consumeAskHearthSeed,
-        ruleDraftSeed,
-        navigateToRulesDraft,
-        consumeRuleDraftSeed,
-        manualAccountModalOpen,
-        setManualAccountModalOpen,
-        openManualAccountModal,
-        pendingMonarchFiles,
-        pendingNetWorthHistory,
-        pendingConnectionHealth,
-        setNavigationGuard,
-        connectionModalOpen,
-        setConnectionModalOpen,
-        openConnectionModal,
-        toasts,
-        pushToast,
-        dismissToast,
-        performUndo,
-        commandPaletteOpen,
-        setCommandPaletteOpen,
-        shortcutsOpen,
-        setShortcutsOpen,
-        vaultConnectionPhase,
-        connectingVaultName,
-        beginVaultConnectionWatch,
-        stopVaultConnectionWatch,
-        vaultOverview,
-        refreshVaultOverview,
-        vaultUpdateProgress,
-        dismissVaultUpdateProgress,
-        triggerVaultUpdate,
-      }}
-    >
-      {children}
-    </AppContext.Provider>
+    <PrivacyBlurContext.Provider value={privacyBlur}>
+      <AppContext.Provider value={contextValue}>
+        {children}
+      </AppContext.Provider>
+    </PrivacyBlurContext.Provider>
   );
 };
+
+const PrivacyBlurContext = createContext<boolean>(false);
 
 export function useApp(): AppContextValue {
   const ctx = useContext(AppContext);
@@ -1428,6 +1617,5 @@ export function useApp(): AppContextValue {
 }
 
 export function usePrivacyBlurOptional(): boolean {
-  const ctx = useContext(AppContext);
-  return ctx?.privacyBlur ?? false;
+  return useContext(PrivacyBlurContext);
 }

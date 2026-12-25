@@ -2,7 +2,15 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError } from "../../contracts/api";
 import type { AiStatus, CloudVaultInfo, LatestVaultRelease } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
-import { clearDataCache } from "../../state/dataCache";
+import {
+  CACHE_KEYS,
+  clearDataCache,
+  dedupeFetch,
+  getFreshCached,
+  invalidateCache,
+  METADATA_CACHE_TTL_MS,
+  setCached,
+} from "../../state/dataCache";
 import {
   canonicalizePairCode,
   clearPendingPairCode,
@@ -227,14 +235,28 @@ export const VaultPage: React.FC<VaultPageProps> = ({ onOpenAiTab }) => {
       setAiStatus(null);
       return;
     }
+    const freshAi = getFreshCached<AiStatus>(CACHE_KEYS.aiStatus, METADATA_CACHE_TTL_MS);
+    if (freshAi && hasValidAiStatus(freshAi)) {
+      setAiStatus(freshAi);
+      return;
+    }
     let cancelled = false;
-    api
-      .getAiStatus()
+    dedupeFetch(CACHE_KEYS.aiStatus, () => api.getAiStatus())
       .then((status) => {
-        if (!cancelled) setAiStatus(hasValidAiStatus(status) ? status : null);
+        if (cancelled) return;
+        if (hasValidAiStatus(status)) {
+          setCached(CACHE_KEYS.aiStatus, status);
+          setAiStatus(status);
+        } else {
+          invalidateCache(CACHE_KEYS.aiStatus);
+          setAiStatus(null);
+        }
       })
       .catch(() => {
-        if (!cancelled) setAiStatus(null);
+        if (!cancelled) {
+          invalidateCache(CACHE_KEYS.aiStatus);
+          setAiStatus(null);
+        }
       });
     return () => {
       cancelled = true;

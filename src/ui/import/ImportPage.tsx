@@ -2,6 +2,14 @@ import React, { useEffect, useRef, useState } from "react";
 import { api } from "../../contracts/api";
 import type { AiStatus, ImportPreviewResponse } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
+import {
+  CACHE_KEYS,
+  dedupeFetch,
+  getFreshCached,
+  invalidateCache,
+  METADATA_CACHE_TTL_MS,
+  setCached,
+} from "../../state/dataCache";
 import { hasValidAiStatus, isAiInferenceConfigured } from "../settings/AiInferenceConfigSection";
 import { Icon } from "../shared/Icon";
 import { MonarchWizard } from "./MonarchWizard";
@@ -35,14 +43,28 @@ const ImportWorkspace: React.FC = () => {
 
   useEffect(() => {
     if (demoMode || currentUser?.role !== "admin") return;
+    const freshAi = getFreshCached<AiStatus>(CACHE_KEYS.aiStatus, METADATA_CACHE_TTL_MS);
+    if (freshAi && hasValidAiStatus(freshAi)) {
+      setAiStatus(freshAi);
+      return;
+    }
     let cancelled = false;
-    api
-      .getAiStatus()
+    dedupeFetch(CACHE_KEYS.aiStatus, () => api.getAiStatus())
       .then((status) => {
-        if (!cancelled) setAiStatus(hasValidAiStatus(status) ? status : null);
+        if (cancelled) return;
+        if (hasValidAiStatus(status)) {
+          setCached(CACHE_KEYS.aiStatus, status);
+          setAiStatus(status);
+        } else {
+          invalidateCache(CACHE_KEYS.aiStatus);
+          setAiStatus(null);
+        }
       })
       .catch(() => {
-        if (!cancelled) setAiStatus(null);
+        if (!cancelled) {
+          invalidateCache(CACHE_KEYS.aiStatus);
+          setAiStatus(null);
+        }
       });
     return () => {
       cancelled = true;

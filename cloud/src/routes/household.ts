@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { isValidEmail, normalizeEmail } from "../crypto";
+import { releaseStoreDb } from "../db";
 import { buildHouseholdInviteMessage } from "../email";
 import { enforceWritableEntitlement } from "../entitlements";
 import type { EmailSender, Env, HouseholdRole } from "../types";
@@ -30,10 +31,11 @@ export function createHouseholdRouter(getEmailSender: (env?: Env) => EmailSender
 
   router.get("/invites", async (c) => {
     const session = c.get("session")!;
-    const invites = await c.get("store").listHouseholdInvites(session.household.id);
-    const seatsUsed = await c
-      .get("store")
-      .countHouseholdSeatsUsed(session.household.id, new Date().toISOString());
+    const store = c.get("store");
+    const [invites, seatsUsed] = await Promise.all([
+      store.listHouseholdInvites(session.household.id),
+      store.countHouseholdSeatsUsed(session.household.id, new Date().toISOString()),
+    ]);
     return c.json({
       invites,
       seats_used: seatsUsed,
@@ -63,12 +65,14 @@ export function createHouseholdRouter(getEmailSender: (env?: Env) => EmailSender
     const store = c.get("store");
     const nowIso = new Date().toISOString();
 
-    const members = await store.listHouseholdMembers(session.household.id);
+    const [members, seatsUsed] = await Promise.all([
+      store.listHouseholdMembers(session.household.id),
+      store.countHouseholdSeatsUsed(session.household.id, nowIso),
+    ]);
     if (members.some((m) => m.email === email)) {
       return c.json({ error: "this email is already a member of your household" }, 409);
     }
 
-    const seatsUsed = await store.countHouseholdSeatsUsed(session.household.id, nowIso);
     if (seatsUsed >= session.household.max_members) {
       return c.json(
         {
@@ -96,6 +100,7 @@ export function createHouseholdRouter(getEmailSender: (env?: Env) => EmailSender
       throw err;
     }
 
+    await releaseStoreDb(store);
     const publicUrl = c.env?.PUBLIC_URL?.trim() || "https://hearthmoney.app";
     await getEmailSender(c.env).sendHouseholdInvite({
       to: email,

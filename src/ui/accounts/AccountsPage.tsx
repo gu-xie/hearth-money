@@ -18,10 +18,14 @@ import { useApp } from "../../state/AppContext";
 import {
   bumpDomainEpoch,
   CACHE_KEYS,
+  dedupeFetch,
   getCached,
   getDomainEpoch,
+  getFreshCached,
   invalidateCache,
+  METADATA_CACHE_TTL_MS,
   setCached,
+  withSuppressedSseEcho,
 } from "../../state/dataCache";
 import {
   clearPendingPlaidOAuth,
@@ -193,15 +197,26 @@ export const AccountsPage: React.FC = () => {
   const [purgeAck, setPurgeAck] = useState(false);
   const [removingConn, setRemovingConn] = useState(false);
 
+  const lastSyncSettingsMetaRef = useRef({ refreshTick, userId: currentUser?.id });
+
   useEffect(() => {
     let cancelled = false;
+    const isMetaRefresh =
+      lastSyncSettingsMetaRef.current.refreshTick !== refreshTick ||
+      lastSyncSettingsMetaRef.current.userId !== currentUser?.id;
+    lastSyncSettingsMetaRef.current = { refreshTick, userId: currentUser?.id };
+    const freshSyncSettings = !isMetaRefresh
+      ? getFreshCached<SyncSettings>(CACHE_KEYS.syncSettings, METADATA_CACHE_TTL_MS)
+      : undefined;
     const startEpoch = getDomainEpoch("accounts");
     (async () => {
       try {
         const [accts, conns, settings, dupes] = await Promise.all([
           api.getAccounts(),
           api.getConnections(),
-          api.getSyncSettings().catch(() => null),
+          freshSyncSettings
+            ? Promise.resolve(freshSyncSettings)
+            : dedupeFetch(CACHE_KEYS.syncSettings, () => api.getSyncSettings()).catch(() => null),
           api.getAccountDuplicates().catch(() => []),
         ]);
         if (!cancelled) {
@@ -216,23 +231,54 @@ export const AccountsPage: React.FC = () => {
           setCached(CACHE_KEYS.connections, conns);
           setConnections(conns);
           if (settings && typeof settings.enabled === "boolean") {
+            if (!freshSyncSettings) {
+              setCached(CACHE_KEYS.syncSettings, settings);
+            }
             setSyncSettings(settings);
           }
           // Load deduplicated joint-account links for remote connections in the background.
+          // Batch across multiple connections via GET /connections/links (1 request vs C),
+          // falling back to per-connection calls for single-connection setups or older vaults.
           const remoteConns = conns.filter((c) => c.connector_kind !== "manual" && c.connector_kind !== "import");
-          if (remoteConns.length > 0) {
-            const linkEntries = await Promise.all(
-              remoteConns.map(async (c) => {
-                const links = await api.getConnectionLinks(c.id).catch(() => []);
-                return [c.id, Array.isArray(links) ? links : []] as const;
-              }),
-            );
+          if (remoteConns.length === 1) {
+            const singleId = remoteConns[0].id;
+            const links = await api.getConnectionLinks(singleId).catch(() => []);
             if (!cancelled) {
-              const nextLinks: Record<string, ConnectionAccountLinkInfo[]> = {};
-              for (const [cid, list] of linkEntries) {
-                nextLinks[cid] = list;
+              setConnLinks({ [singleId]: Array.isArray(links) ? links : [] });
+            }
+          } else if (remoteConns.length > 1) {
+            let batched: ConnectionAccountLinkInfo[] | null = null;
+            try {
+              const res = await api.getAllConnectionLinks();
+              if (Array.isArray(res)) batched = res;
+            } catch {
+              batched = null;
+            }
+            if (batched !== null) {
+              if (!cancelled) {
+                const nextLinks: Record<string, ConnectionAccountLinkInfo[]> = {};
+                for (const c of remoteConns) nextLinks[c.id] = [];
+                for (const item of batched) {
+                  if (item.connection_id in nextLinks) {
+                    nextLinks[item.connection_id].push(item);
+                  }
+                }
+                setConnLinks(nextLinks);
               }
-              setConnLinks(nextLinks);
+            } else {
+              const linkEntries = await Promise.all(
+                remoteConns.map(async (c) => {
+                  const links = await api.getConnectionLinks(c.id).catch(() => []);
+                  return [c.id, Array.isArray(links) ? links : []] as const;
+                }),
+              );
+              if (!cancelled) {
+                const nextLinks: Record<string, ConnectionAccountLinkInfo[]> = {};
+                for (const [cid, list] of linkEntries) {
+                  nextLinks[cid] = list;
+                }
+                setConnLinks(nextLinks);
+              }
             }
           } else if (!cancelled) {
             setConnLinks({});
@@ -443,10 +489,13 @@ export const AccountsPage: React.FC = () => {
     try {
       const updated = await api.updateAccount(acct.id, { name: cleaned });
       bumpDomainEpoch("accounts");
-      setAccounts((prev) => prev.map((a) => (a.id === acct.id ? updated : a)));
-      invalidateCache(["accounts", "transactions"]);
+      setAccounts((prev) => {
+        const next = prev.map((a) => (a.id === acct.id ? updated : a));
+        setCached(CACHE_KEYS.accounts, next);
+        return next;
+      });
+      invalidateCache(["transactions"]);
       setEditingNameId(null);
-      triggerRefresh();
       pushToast(`Renamed account to ${updated.name}`);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to rename account");
@@ -461,10 +510,13 @@ export const AccountsPage: React.FC = () => {
     try {
       const updated = await api.updateAccount(acct.id, { reset_name: true });
       bumpDomainEpoch("accounts");
-      setAccounts((prev) => prev.map((a) => (a.id === acct.id ? updated : a)));
-      invalidateCache(["accounts", "transactions"]);
+      setAccounts((prev) => {
+        const next = prev.map((a) => (a.id === acct.id ? updated : a));
+        setCached(CACHE_KEYS.accounts, next);
+        return next;
+      });
+      invalidateCache(["transactions"]);
       setEditingNameId(null);
-      triggerRefresh();
       pushToast(`Restored bank name: ${updated.name}`);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to restore bank name");
@@ -495,10 +547,15 @@ export const AccountsPage: React.FC = () => {
     const nextCents = Math.round(signed * 100);
     setSavingBalance(true);
     try {
-      await api.updateAccount(acct.id, { current_balance_cents: nextCents });
-      invalidateCache(["net-worth:", "accounts"]);
+      const updated = await api.updateAccount(acct.id, { current_balance_cents: nextCents });
+      bumpDomainEpoch("accounts");
+      setAccounts((prev) => {
+        const next = prev.map((a) => (a.id === acct.id ? updated : a));
+        setCached(CACHE_KEYS.accounts, next);
+        return next;
+      });
+      invalidateCache(["net-worth:"]);
       setEditingBalanceId(null);
-      triggerRefresh();
       pushToast(
         privacyBlur
           ? `Updated ${acct.name} balance`
@@ -515,10 +572,18 @@ export const AccountsPage: React.FC = () => {
     if (nextType === acct.account_type || savingTypeId === acct.id) return;
     setSavingTypeId(acct.id);
     try {
-      await api.updateAccount(acct.id, { account_type: nextType });
+      const updated = await api.updateAccount(acct.id, { account_type: nextType });
+      bumpDomainEpoch("accounts");
+      setAccounts((prev) => {
+        const next = prev.map((a) => (a.id === acct.id ? updated : a));
+        setCached(CACHE_KEYS.accounts, next);
+        return next;
+      });
       setTypeSuggestions((prev) => prev.filter((s) => s.account_id !== acct.id));
-      invalidateCache(["net-worth:", "accounts", "cash-flow:", "spend-pulse:"]);
-      triggerRefresh();
+      invalidateCache(["net-worth:", "cash-flow:", "spend-pulse:"]);
+      if (assetIndex?.assets.some((a) => a.loan_id === acct.id)) {
+        void api.getAssets().then(setAssetIndex).catch(() => {});
+      }
       pushToast(`Updated ${acct.name} to ${formatAccountTypeLabel(nextType)}`);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to update account type");
@@ -561,10 +626,18 @@ export const AccountsPage: React.FC = () => {
     if (savingTypeId === sug.account_id || acceptingAllTypes) return;
     setSavingTypeId(sug.account_id);
     try {
-      await api.updateAccount(sug.account_id, { account_type: sug.suggested_type });
+      const updated = await api.updateAccount(sug.account_id, { account_type: sug.suggested_type });
+      bumpDomainEpoch("accounts");
+      setAccounts((prev) => {
+        const next = prev.map((a) => (a.id === sug.account_id ? updated : a));
+        setCached(CACHE_KEYS.accounts, next);
+        return next;
+      });
       setTypeSuggestions((prev) => prev.filter((s) => s.account_id !== sug.account_id));
-      invalidateCache(["net-worth:", "accounts", "cash-flow:", "spend-pulse:"]);
-      triggerRefresh();
+      invalidateCache(["net-worth:", "cash-flow:", "spend-pulse:"]);
+      if (assetIndex?.assets.some((a) => a.loan_id === sug.account_id)) {
+        void api.getAssets().then(setAssetIndex).catch(() => {});
+      }
       pushToast(`Updated ${sug.account_name} to ${formatAccountTypeLabel(sug.suggested_type)}`);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to update account type");
@@ -630,7 +703,10 @@ export const AccountsPage: React.FC = () => {
   const handleSyncOne = async (conn: Connection) => {
     setBusyConnId(conn.id);
     try {
-      const res = await api.syncConnection(conn.id);
+      const res = await withSuppressedSseEcho(["sync_completed", "sync_error"], () =>
+        api.syncConnection(conn.id),
+      );
+      invalidateCache();
       triggerRefresh();
       const dedupText = res.deduplicated_accounts
         ? `, ${res.deduplicated_accounts} joint deduplicated`
@@ -640,6 +716,7 @@ export const AccountsPage: React.FC = () => {
         `Synced ${conn.display_name}: +${res.added} new, ${res.updated_accounts} updated${dedupText}${warningText}`,
       );
     } catch (err) {
+      invalidateCache(["connections"]);
       triggerRefresh();
       pushToast(err instanceof Error ? err.message : `Failed to sync ${conn.display_name}`);
     } finally {
@@ -828,10 +905,12 @@ export const AccountsPage: React.FC = () => {
     if (mergingDupId || mergingAllDups || dir.blockers.length > 0) return;
     setMergingDupId(dir.duplicateId);
     try {
-      const res = await api.mergeDuplicateAccount(
-        dir.primaryId,
-        dir.duplicateId,
-        dir.revision,
+      const res = await withSuppressedSseEcho("accounts_updated", () =>
+        api.mergeDuplicateAccount(
+          dir.primaryId,
+          dir.duplicateId,
+          dir.revision,
+        ),
       );
       invalidateCache(["net-worth:", "accounts", "connections", "cash-flow:", "spend-pulse:", "transactions"]);
       triggerRefresh();
@@ -871,11 +950,13 @@ export const AccountsPage: React.FC = () => {
     const target = keepPrimaryTarget;
     setMergingDupId(target.duplicateId);
     try {
-      const res = await api.mergeDuplicateAccount(
-        target.primaryId,
-        target.duplicateId,
-        target.revision,
-        "keep_primary",
+      const res = await withSuppressedSseEcho("accounts_updated", () =>
+        api.mergeDuplicateAccount(
+          target.primaryId,
+          target.duplicateId,
+          target.revision,
+          "keep_primary",
+        ),
       );
       setKeepPrimaryTarget(null);
       invalidateCache(["net-worth:", "accounts", "connections", "cash-flow:", "spend-pulse:", "transactions"]);
@@ -920,15 +1001,17 @@ export const AccountsPage: React.FC = () => {
     let failedCount = 0;
     let lastErr: string | null = null;
     try {
-      for (const { dir } of ready) {
-        try {
-          await api.mergeDuplicateAccount(dir.primaryId, dir.duplicateId, dir.revision);
-          mergedCount += 1;
-        } catch (err) {
-          failedCount += 1;
-          lastErr = err instanceof Error ? err.message : "Could not merge duplicate accounts";
+      await withSuppressedSseEcho("accounts_updated", async () => {
+        for (const { dir } of ready) {
+          try {
+            await api.mergeDuplicateAccount(dir.primaryId, dir.duplicateId, dir.revision);
+            mergedCount += 1;
+          } catch (err) {
+            failedCount += 1;
+            lastErr = err instanceof Error ? err.message : "Could not merge duplicate accounts";
+          }
         }
-      }
+      });
       invalidateCache(["net-worth:", "accounts", "connections", "cash-flow:", "spend-pulse:", "transactions"]);
       triggerRefresh();
       if (mergedCount > 0 && failedCount > 0) {
@@ -1014,6 +1097,7 @@ export const AccountsPage: React.FC = () => {
           ? { enabled: false }
           : { enabled: true, interval_minutes: Number(value) };
       const updated = await api.updateSyncSettings(patch);
+      setCached(CACHE_KEYS.syncSettings, updated);
       setSyncSettings(updated);
       pushToast(
         updated.enabled
@@ -1077,6 +1161,7 @@ export const AccountsPage: React.FC = () => {
       });
       closeManualModal();
       if (propertyOnly && acctType !== "loan" && acctType !== "mortgage") setAccountBucketFilter("all");
+      invalidateCache(["accounts", "net-worth:"]);
       triggerRefresh();
       pushToast(propertyOnly && isLiability ? "Loan added. Open Value & history on your asset to link it." : `Created manual account ${trimmedName}`);
     } catch (err) {

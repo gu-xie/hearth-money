@@ -174,7 +174,12 @@ struct ChatCompletionRequest<'a> {
     model: &'a str,
     messages: Vec<ChatMessage>,
     temperature: f32,
+    max_tokens: u32,
 }
+
+const MAX_INSIGHTS_RESPONSE_BYTES: usize = 1024 * 1024;
+const PLAN_MAX_TOKENS: u32 = 384;
+const SUMMARY_MAX_TOKENS: u32 = 512;
 
 #[derive(Debug, Deserialize)]
 struct ChatCompletionResponse {
@@ -261,6 +266,7 @@ impl OpenAiCompatibleInsightsProvider {
         &self,
         system_prompt: &str,
         user_prompt: &str,
+        max_tokens: u32,
     ) -> Result<(String, PrivacyScope, u64), InsightsError> {
         if !self.config.enabled {
             return Err(InsightsError::Disabled);
@@ -301,6 +307,7 @@ impl OpenAiCompatibleInsightsProvider {
                 },
             ],
             temperature: 0.0,
+            max_tokens,
         };
 
         let body_bytes =
@@ -336,7 +343,21 @@ impl OpenAiCompatibleInsightsProvider {
         };
 
         let status = resp.status();
+        if let Some(len) = resp.content_length() {
+            if len as usize > MAX_INSIGHTS_RESPONSE_BYTES {
+                return Err(InsightsError::InvalidResponse(format!(
+                    "response exceeded {} bytes",
+                    MAX_INSIGHTS_RESPONSE_BYTES
+                )));
+            }
+        }
         let resp_bytes = resp.bytes().await?;
+        if resp_bytes.len() > MAX_INSIGHTS_RESPONSE_BYTES {
+            return Err(InsightsError::InvalidResponse(format!(
+                "response exceeded {} bytes",
+                MAX_INSIGHTS_RESPONSE_BYTES
+            )));
+        }
         let elapsed_ms = started.elapsed().as_millis() as u64;
 
         self.record_network(RecordNetworkRequest {
@@ -450,7 +471,9 @@ impl InsightsProvider for OpenAiCompatibleInsightsProvider {
             serde_json::to_string(&categories).unwrap_or_else(|_| "[]".to_string()),
         );
 
-        let (plan_text, scope, _) = self.chat_complete(plan_system, &plan_user).await?;
+        let (plan_text, scope, _) = self
+            .chat_complete(plan_system, &plan_user, PLAN_MAX_TOKENS)
+            .await?;
         let spec: QuerySpec = serde_json::from_str(extract_json_block(&plan_text))
             .unwrap_or_else(|_| {
                 infer_query_spec_from_question_with_context(
@@ -466,21 +489,32 @@ impl InsightsProvider for OpenAiCompatibleInsightsProvider {
             execute_query_spec(guard.conn(), user_id, &spec)?
         };
 
-        let summary_system = "You are Hearth Money's grounded personal finance assistant. \
-            Write a crisp, helpful Markdown response summarizing the verified ledger data below. \
-            Rules:\n\
-            - Start with a direct 1-sentence takeaway with **bold** key USD figures and dates.\n\
-            - Follow with 2-3 short bullet points highlighting the most useful insights (top drivers, shares, savings rate, or price hikes).\n\
-            - Use ONLY the exact pre-formatted `amount_usd` and metric values provided — NEVER invent, estimate, or alter any number.\n\
-            - Do NOT output raw JSON or huge tables (the UI already displays an interactive visual breakdown and transactions table right below your text).";
-        let summary_user = format!(
-            "Question: {question}\nVerified Ledger Data: {}",
-            format_summary_context_for_llm(&spec, &result)
-        );
+        // Skip the second LLM narration call when no matching rows exist (except NetWorthTrend,
+        // which may still synthesize a balance snapshot when transaction_count == 0).
+        let answer = if result.transaction_count == 0
+            && result.metric != hearth_core::types::QueryMetric::NetWorthTrend
+        {
+            format_grounded_answer(&spec, &result)
+        } else {
+            let summary_system = "You are Hearth Money's grounded personal finance assistant. \
+                Write a crisp, helpful Markdown response summarizing the verified ledger data below. \
+                Rules:\n\
+                - Start with a direct 1-sentence takeaway with **bold** key USD figures and dates.\n\
+                - Follow with 2-3 short bullet points highlighting the most useful insights (top drivers, shares, savings rate, or price hikes).\n\
+                - Use ONLY the exact pre-formatted `amount_usd` and metric values provided — NEVER invent, estimate, or alter any number.\n\
+                - Do NOT output raw JSON or huge tables (the UI already displays an interactive visual breakdown and transactions table right below your text).";
+            let summary_user = format!(
+                "Question: {question}\nVerified Ledger Data: {}",
+                format_summary_context_for_llm(&spec, &result)
+            );
 
-        let answer = match self.chat_complete(summary_system, &summary_user).await {
-            Ok((text, _, _)) if !text.trim().is_empty() => text.trim().to_string(),
-            _ => format_grounded_answer(&spec, &result),
+            match self
+                .chat_complete(summary_system, &summary_user, SUMMARY_MAX_TOKENS)
+                .await
+            {
+                Ok((text, _, _)) if !text.trim().is_empty() => text.trim().to_string(),
+                _ => format_grounded_answer(&spec, &result),
+            }
         };
         let structured = build_structured_result(&spec, &result);
 
@@ -517,7 +551,7 @@ impl InsightsProvider for OpenAiCompatibleInsightsProvider {
             serde_json::to_string(&cat_catalog).unwrap_or_default()
         );
 
-        let (raw, scope, _) = self.chat_complete(system, &user).await?;
+        let (raw, scope, _) = self.chat_complete(system, &user, PLAN_MAX_TOKENS).await?;
         let json_str = extract_json_block(&raw);
 
         #[derive(Deserialize)]

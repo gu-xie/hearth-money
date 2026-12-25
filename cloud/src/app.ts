@@ -1,6 +1,11 @@
 import { Hono, type MiddlewareHandler } from "hono";
 import { defaultGoogleOAuthClient } from "./crypto";
-import { probeDatabase, resolveConnectionString, withDbClient } from "./db";
+import {
+  probeDatabase,
+  registerStoreReleaser,
+  resolveConnectionString,
+  withDbClient,
+} from "./db";
 import { resolveEmailSender } from "./email";
 import { enforceWritableEntitlement } from "./entitlements";
 import { createAdminRouter } from "./routes/admin";
@@ -97,6 +102,7 @@ export function createApp(options: CreateAppOptions = {}) {
       ? ["privacy_vault", "cloud_vault"]
       : ["privacy_vault"];
 
+    c.header("Cache-Control", "public, max-age=300, s-maxage=300");
     return c.json({
       name: "Hearth Money",
       edition,
@@ -129,7 +135,9 @@ export function createApp(options: CreateAppOptions = {}) {
       return c.json({ error: "control plane database is not configured" }, 503);
     }
     return withDbClient(c.env ?? {}, async (db) => {
-      c.set("store", new PostgresControlPlaneStore(db));
+      const store = new PostgresControlPlaneStore(db);
+      registerStoreReleaser(store, () => db.release());
+      c.set("store", store);
       await next();
     });
   };
@@ -166,7 +174,7 @@ export function createApp(options: CreateAppOptions = {}) {
   const onlyVaultProxied =
     (mw: MiddlewareHandler<AppEnv>): MiddlewareHandler<AppEnv> =>
     async (c, next) => {
-      if (!isVaultProxiedPath(new URL(c.req.url).pathname)) {
+      if (!isVaultProxiedPath(c.req.path)) {
         return next();
       }
       return mw(c, next);

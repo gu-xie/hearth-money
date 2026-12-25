@@ -1,4 +1,5 @@
 import { Hono, type Context } from "hono";
+import { releaseStoreDb } from "../db";
 import { computeEntitlement } from "../entitlements";
 import type { Env } from "../types";
 import type { AppEnv } from "./auth";
@@ -73,6 +74,8 @@ export function createCloudAiRouter(upstreamFetch: UpstreamFetch = fetch) {
       );
     }
 
+    await releaseStoreDb(c.get("store"));
+
     const bodyText = await c.req.text();
     const headers: Record<string, string> = {
       "Content-Type": c.req.header("content-type") || "application/json",
@@ -87,11 +90,10 @@ export function createCloudAiRouter(upstreamFetch: UpstreamFetch = fetch) {
         headers,
         body: bodyText,
       });
-      const respBody = await upstreamResp.arrayBuffer();
       const respHeaders = new Headers();
       const ct = upstreamResp.headers.get("content-type");
       if (ct) respHeaders.set("Content-Type", ct);
-      return new Response(respBody, {
+      return new Response(upstreamResp.body, {
         status: upstreamResp.status,
         headers: respHeaders,
       });

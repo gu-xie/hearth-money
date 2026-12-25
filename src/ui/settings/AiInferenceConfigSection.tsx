@@ -11,6 +11,7 @@ import type {
   UpdateAiConfig,
 } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
+import { CACHE_KEYS, setCached } from "../../state/dataCache";
 import { Icon } from "../shared/Icon";
 import { PrivacyBadge } from "../shared/PrivacyBadge";
 
@@ -295,7 +296,7 @@ export const AiInferenceConfigSection: React.FC<AiInferenceConfigSectionProps> =
   onSkip,
   saveLabel,
 }) => {
-  const { currentUser, edition, triggerRefresh, pushToast } = useApp();
+  const { currentUser, edition, pushToast } = useApp();
   const isAdmin = currentUser?.role === "admin";
   const isOnboarding = variant === "onboarding";
 
@@ -549,7 +550,7 @@ export const AiInferenceConfigSection: React.FC<AiInferenceConfigSectionProps> =
       setDecisionApiKey("");
       setInsightsApiKey("");
       onAiStatusChange(updated);
-      triggerRefresh();
+      setCached(CACHE_KEYS.aiStatus, updated);
       pushToast("Saved AI provider configuration");
       onSaved?.(updated);
     } catch (err) {

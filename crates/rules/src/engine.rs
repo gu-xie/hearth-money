@@ -234,9 +234,86 @@ fn compile_pattern(pattern: &str) -> Result<Regex, RuleError> {
     })
 }
 
+struct PreparedRule {
+    rule: Rule,
+    compiled_regex: Option<Regex>,
+    merchant_contains_lower: Option<String>,
+    raw_name_contains_lower: Option<String>,
+    is_empty: bool,
+}
+
+impl PreparedRule {
+    fn matches(
+        &self,
+        tx: &Transaction,
+        merchant_lower: &mut Option<String>,
+        raw_lower: &mut Option<String>,
+    ) -> bool {
+        if self.is_empty {
+            return false;
+        }
+        let cond = &self.rule.conditions;
+
+        if let Some(needle) = self.merchant_contains_lower.as_deref() {
+            let ml = merchant_lower.get_or_insert_with(|| tx.merchant_name.to_ascii_lowercase());
+            if !ml.contains(needle) {
+                return false;
+            }
+        }
+
+        if let Some(re) = self.compiled_regex.as_ref() {
+            if !re.is_match(&tx.merchant_name) {
+                return false;
+            }
+        }
+
+        if let Some(needle) = self.raw_name_contains_lower.as_deref() {
+            let rl = raw_lower.get_or_insert_with(|| tx.raw_name.to_ascii_lowercase());
+            if !rl.contains(needle) {
+                return false;
+            }
+        }
+
+        if let Some(account_ids) = cond.account_ids.as_ref().filter(|ids| !ids.is_empty()) {
+            if !account_ids.iter().any(|id| id == &tx.account_id) {
+                return false;
+            }
+        }
+
+        if let Some(direction) = cond.direction {
+            match direction {
+                RuleDirection::Outflow if tx.amount_cents >= 0 => return false,
+                RuleDirection::Inflow if tx.amount_cents <= 0 => return false,
+                RuleDirection::Outflow | RuleDirection::Inflow | RuleDirection::Any => {}
+            }
+        }
+
+        let use_signed = cond.amount_min_cents.is_some_and(|v| v < 0)
+            || cond.amount_max_cents.is_some_and(|v| v < 0);
+        let tx_val = if use_signed {
+            tx.amount_cents
+        } else {
+            tx.amount_cents.saturating_abs()
+        };
+
+        if let Some(min_cents) = cond.amount_min_cents {
+            if tx_val < min_cents {
+                return false;
+            }
+        }
+        if let Some(max_cents) = cond.amount_max_cents {
+            if tx_val > max_cents {
+                return false;
+            }
+        }
+
+        true
+    }
+}
+
 /// Sort enabled rules and compile merchant patterns once per batch. A large
 /// migration can evaluate the same conditions tens of thousands of times.
-pub struct PreparedRules(Vec<(Rule, Option<Regex>)>);
+pub struct PreparedRules(Vec<PreparedRule>);
 
 impl PreparedRules {
     pub fn new(mut rules: Vec<Rule>) -> Result<Self, RuleError> {
@@ -249,7 +326,7 @@ impl PreparedRules {
         });
         let mut prepared = Vec::with_capacity(rules.len());
         for rule in rules {
-            let re = rule
+            let compiled_regex = rule
                 .conditions
                 .merchant_regex
                 .as_deref()
@@ -257,7 +334,28 @@ impl PreparedRules {
                 .filter(|s| !s.is_empty())
                 .map(compile_pattern)
                 .transpose()?;
-            prepared.push((rule, re));
+            let merchant_contains_lower = rule
+                .conditions
+                .merchant_contains
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase);
+            let raw_name_contains_lower = rule
+                .conditions
+                .raw_name_contains
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase);
+            let is_empty = conditions_are_empty(&rule.conditions);
+            prepared.push(PreparedRule {
+                rule,
+                compiled_regex,
+                merchant_contains_lower,
+                raw_name_contains_lower,
+                is_empty,
+            });
         }
         Ok(Self(prepared))
     }
@@ -266,47 +364,56 @@ impl PreparedRules {
         self.0.is_empty()
     }
 
-    pub fn apply(&self, tx: &Transaction) -> Result<RuleApplication, RuleError> {
-        let mut current = tx.clone();
+    /// Evaluates rules against `tx`, returning `None` without cloning `tx` when zero rules match.
+    pub fn apply_if_matched(&self, tx: &Transaction) -> Result<Option<RuleApplication>, RuleError> {
+        let mut current: Option<Transaction> = None;
         let mut matched_rule_ids = Vec::new();
         let mut splits: Option<Vec<TransactionSplitInput>> = None;
+        let mut merchant_lower: Option<String> = None;
+        let mut raw_lower: Option<String> = None;
 
-        for (rule, compiled) in &self.0 {
-            if !matches_prepared(&rule.conditions, &current, compiled.as_ref())? {
+        for prep in &self.0 {
+            let candidate = current.as_ref().unwrap_or(tx);
+            if !prep.matches(candidate, &mut merchant_lower, &mut raw_lower) {
                 continue;
             }
 
+            let rule = &prep.rule;
             matched_rule_ids.push(rule.id.clone());
+            let cur = current.get_or_insert_with(|| tx.clone());
 
             if let Some(cat_id) = rule.actions.set_category_id.as_ref() {
-                if !current.user_locked_category {
-                    current.category_id = Some(cat_id.clone());
+                if !cur.user_locked_category {
+                    cur.category_id = Some(cat_id.clone());
                 }
             }
 
             if let Some(new_merchant) = rule.actions.rename_merchant.as_ref() {
-                current.merchant_name = new_merchant.clone();
+                if cur.merchant_name != *new_merchant {
+                    cur.merchant_name = new_merchant.clone();
+                    merchant_lower = None;
+                }
             }
 
             if let Some(tag_ids) = rule.actions.add_tag_ids.as_ref() {
                 for tag_id in tag_ids {
-                    if !current.tag_ids.iter().any(|existing| existing == tag_id) {
-                        current.tag_ids.push(tag_id.clone());
+                    if !cur.tag_ids.iter().any(|existing| existing == tag_id) {
+                        cur.tag_ids.push(tag_id.clone());
                     }
                 }
             }
 
             if let Some(hidden) = rule.actions.set_hidden {
-                current.is_hidden = hidden;
+                cur.is_hidden = hidden;
             }
 
             if let Some(reviewed) = rule.actions.mark_reviewed {
-                current.is_reviewed = reviewed;
+                cur.is_reviewed = reviewed;
             }
 
             if let Some(split_specs) = rule.actions.split_percentages.as_ref() {
                 if !split_specs.is_empty() {
-                    splits = Some(compute_splits(current.amount_cents, split_specs)?);
+                    splits = Some(compute_splits(cur.amount_cents, split_specs)?);
                 }
             }
 
@@ -315,13 +422,30 @@ impl PreparedRules {
             }
         }
 
-        let changed = current != *tx || splits.is_some();
-        Ok(RuleApplication {
-            matched_rule_ids,
-            transaction: current,
-            splits,
-            changed,
-        })
+        match current {
+            None => Ok(None),
+            Some(cur) => {
+                let changed = cur != *tx || splits.is_some();
+                Ok(Some(RuleApplication {
+                    matched_rule_ids,
+                    transaction: cur,
+                    splits,
+                    changed,
+                }))
+            }
+        }
+    }
+
+    pub fn apply(&self, tx: &Transaction) -> Result<RuleApplication, RuleError> {
+        match self.apply_if_matched(tx)? {
+            Some(app) => Ok(app),
+            None => Ok(RuleApplication {
+                matched_rule_ids: Vec::new(),
+                transaction: tx.clone(),
+                splits: None,
+                changed: false,
+            }),
+        }
     }
 }
 
@@ -337,8 +461,7 @@ pub fn dry_run(
 
     let prepared = PreparedRules::new(rules.to_vec())?;
     for tx in transactions {
-        let app = prepared.apply(tx)?;
-        if !app.matched_rule_ids.is_empty() {
+        if let Some(app) = prepared.apply_if_matched(tx)? {
             matched_count += 1;
             if previews.len() < preview_limit {
                 previews.push(RuleMatchPreview {

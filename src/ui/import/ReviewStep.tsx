@@ -47,9 +47,10 @@ function AccountTotals({ w, plan }: { w: Wizard; plan: MonarchPreview }) {
       </div>
       {(() => {
         const accountMap = new Map(plan.accounts.map((item) => [item.name, item]));
+        const optionAccountsById = new Map(w.options.accounts.map((item) => [item.id, item]));
         const byKey = buildCanonicalAccountLookup(plan.accounts, w.input.mappings);
         return plan.accounts.map((a) => {
-          const target = w.options.accounts.find((item) => item.id === a.target);
+          const target = a.target ? optionAccountsById.get(a.target) : undefined;
           const skip = a.target === "skip" || (a.transactions === a.excluded_rows && (!a.balances || a.skip_balances));
           const combined = a.target?.startsWith("source:")
             ? resolveDestinationRoot(a.name, accountMap, w.input.mappings, byKey)

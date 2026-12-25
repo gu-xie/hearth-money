@@ -425,8 +425,14 @@ pub fn compute_spend_pulse_from_db(
     opts: &SpendPulseOptions,
 ) -> Result<SpendPulseReport, SpendPulseError> {
     let target_ym = YearMonth::parse(&opts.month)?;
-    // Earliest month needed is 12 months back (for SameMonthLastYear) or 6 months back.
-    let earliest_ym = target_ym.sub_months(12);
+    // SameMonthLastYear requires 12 months back; all other windows need at most 6 months
+    // (covering Avg6m baseline and the 6-month sparkline).
+    let lookback_months = if opts.baseline_window == BaselineWindow::SameMonthLastYear {
+        12
+    } else {
+        6
+    };
+    let earliest_ym = target_ym.sub_months(lookback_months);
     let earliest_date = format!("{:04}-{:02}-01", earliest_ym.year, earliest_ym.month);
     let latest_date = format!(
         "{:04}-{:02}-{:02}",
@@ -435,7 +441,7 @@ pub fn compute_spend_pulse_from_db(
         target_ym.days_in_month()
     );
 
-    let mut cat_stmt = conn.prepare(
+    let mut cat_stmt = conn.prepare_cached(
         "SELECT id, group_name, name, icon, color, is_income, is_transfer, is_system, sort_order
          FROM categories ORDER BY sort_order ASC",
     )?;
@@ -455,7 +461,7 @@ pub fn compute_spend_pulse_from_db(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut base_stmt = conn.prepare(
+    let mut base_stmt = conn.prepare_cached(
         "SELECT category_id, default_baseline_window, optional_soft_cap_cents, excluded_from_pulse
          FROM category_baselines",
     )?;
@@ -477,14 +483,11 @@ pub fn compute_spend_pulse_from_db(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut tx_stmt = conn.prepare(
-        "SELECT t.id, t.account_id, t.external_id, t.fingerprint, t.posted_date, t.authorized_date,
-                t.amount_cents, t.currency, t.raw_name, t.merchant_name, t.category_id, t.notes,
-                t.is_pending, t.is_reviewed, t.is_hidden, t.is_transfer, t.transfer_pair_id,
-                t.parent_transaction_id, t.ai_confidence, t.ai_provider_id, t.ai_suggested_category_id,
-                t.user_locked_category, t.created_at, t.updated_at,
-                t.ai_scores_json, t.ai_privacy_scope, t.ai_latency_ms,
-                t.provider_category, t.payment_channel
+    // Select only the 8 columns read by compute_spend_pulse (skipping 21 unused columns
+    // and per-row ai_scores_json deserialization).
+    let mut tx_stmt = conn.prepare_cached(
+        "SELECT t.id, t.posted_date, t.amount_cents, t.merchant_name,
+                t.category_id, t.is_hidden, t.is_transfer, t.parent_transaction_id
          FROM transactions t
          JOIN accounts a ON a.id = t.account_id
          WHERE a.is_hidden = 0
@@ -495,47 +498,37 @@ pub fn compute_spend_pulse_from_db(
 
     let transactions: Vec<Transaction> = tx_stmt
         .query_map(rusqlite::params![user_id, earliest_date, latest_date], |r| {
-            let ai_scores_raw: Option<String> = r.get(24)?;
-            let ai_scores = ai_scores_raw
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok());
-            let ai_scope_raw: Option<String> = r.get(25)?;
-            let ai_privacy_scope = ai_scope_raw
-                .as_deref()
-                .and_then(hearth_core::types::PrivacyScope::from_db_str);
-            let ai_latency_raw: Option<i64> = r.get(26)?;
-            let ai_latency_ms = ai_latency_raw.and_then(|v| u64::try_from(v).ok());
             Ok(Transaction {
                 id: r.get(0)?,
-                account_id: r.get(1)?,
-                external_id: r.get(2)?,
-                fingerprint: r.get(3)?,
-                posted_date: r.get(4)?,
-                authorized_date: r.get(5)?,
-                amount_cents: r.get(6)?,
-                currency: r.get(7)?,
-                raw_name: r.get(8)?,
-                merchant_name: r.get(9)?,
-                category_id: r.get(10)?,
-                notes: r.get(11)?,
-                is_pending: r.get::<_, i64>(12)? != 0,
-                is_reviewed: r.get::<_, i64>(13)? != 0,
-                is_hidden: r.get::<_, i64>(14)? != 0,
-                is_transfer: r.get::<_, i64>(15)? != 0,
-                transfer_pair_id: r.get(16)?,
-                parent_transaction_id: r.get(17)?,
-                ai_confidence: r.get(18)?,
-                ai_provider_id: r.get(19)?,
-                ai_suggested_category_id: r.get(20)?,
-                ai_scores,
-                ai_privacy_scope,
-                ai_latency_ms,
-                provider_category: r.get(27)?,
-                payment_channel: r.get(28)?,
-                user_locked_category: r.get::<_, i64>(21)? != 0,
+                account_id: String::new(),
+                external_id: None,
+                fingerprint: String::new(),
+                posted_date: r.get(1)?,
+                authorized_date: None,
+                amount_cents: r.get(2)?,
+                currency: String::new(),
+                raw_name: String::new(),
+                merchant_name: r.get(3)?,
+                category_id: r.get(4)?,
+                notes: String::new(),
+                is_pending: false,
+                is_reviewed: false,
+                is_hidden: r.get::<_, i64>(5)? != 0,
+                is_transfer: r.get::<_, i64>(6)? != 0,
+                transfer_pair_id: None,
+                parent_transaction_id: r.get(7)?,
+                ai_confidence: None,
+                ai_provider_id: None,
+                ai_suggested_category_id: None,
+                ai_scores: None,
+                ai_privacy_scope: None,
+                ai_latency_ms: None,
+                provider_category: None,
+                payment_channel: None,
+                user_locked_category: false,
                 tag_ids: Vec::new(),
-                created_at: r.get(22)?,
-                updated_at: r.get(23)?,
+                created_at: String::new(),
+                updated_at: String::new(),
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
