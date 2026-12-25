@@ -2,7 +2,14 @@ import React, { useEffect, useMemo, useState } from "react";
 import { api } from "../../contracts/api";
 import type { Account, Category } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
-import { invalidateCache, markLocalMutation } from "../../state/dataCache";
+import {
+  CACHE_KEYS,
+  dedupeFetch,
+  getCached,
+  invalidateCache,
+  markLocalMutation,
+  setCached,
+} from "../../state/dataCache";
 import { Icon } from "./Icon";
 import { formatCents } from "./MoneyCell";
 
@@ -53,18 +60,39 @@ export const NewTransactionModal: React.FC = () => {
       return;
     }
     let cancelled = false;
-    setLoading(true);
     setError(null);
     setPostedDate(getTodayLocalIso());
+    const applyLoaded = (accts: Account[], cats: Category[]) => {
+      const active = accts.filter((a) => !a.is_hidden);
+      setHiddenAccountCount(accts.length - active.length);
+      setAccounts(active);
+      setCategories(cats);
+      setAccountId((prev) => (prev && active.some((a) => a.id === prev) ? prev : active[0]?.id ?? ""));
+    };
+    const cachedAccts = getCached<Account[]>(CACHE_KEYS.accounts);
+    const cachedCats = getCached<Category[]>(CACHE_KEYS.categories);
+    if (cachedAccts && cachedCats) {
+      applyLoaded(cachedAccts, cachedCats);
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
     (async () => {
       try {
-        const [accts, cats] = await Promise.all([api.getAccounts(), api.getCategories()]);
+        const [accts, cats] = await Promise.all([
+          cachedAccts
+            ? Promise.resolve(cachedAccts)
+            : dedupeFetch(CACHE_KEYS.accounts, () => api.getAccounts()).then((res) =>
+                setCached(CACHE_KEYS.accounts, res),
+              ),
+          cachedCats
+            ? Promise.resolve(cachedCats)
+            : dedupeFetch(CACHE_KEYS.categories, () => api.getCategories()).then((res) =>
+                setCached(CACHE_KEYS.categories, res),
+              ),
+        ]);
         if (cancelled) return;
-        const active = accts.filter((a) => !a.is_hidden);
-        setHiddenAccountCount(accts.length - active.length);
-        setAccounts(active);
-        setCategories(cats);
-        setAccountId((prev) => (prev && active.some((a) => a.id === prev) ? prev : active[0]?.id ?? ""));
+        applyLoaded(accts, cats);
       } catch (err) {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : "Failed to load accounts");

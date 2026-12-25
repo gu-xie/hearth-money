@@ -2,6 +2,7 @@ import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useStat
 import { api } from "../../contracts/api";
 import type { Account, RouteId } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
+import { CACHE_KEYS, dedupeFetch, getCached, setCached } from "../../state/dataCache";
 import { AccountTypeTile } from "../shared/BoardPrimitives";
 import { HearthEmblem } from "../shared/HearthEmblem";
 import { Icon, type IconName } from "../shared/Icon";
@@ -176,10 +177,15 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     if (!commandPaletteOpen) return;
     setCmdQuery("");
     setCmdActiveIndex(0);
+    const cached = getCached<Account[]>(CACHE_KEYS.accounts);
+    if (cached) {
+      setPaletteAccounts(cached.filter((a) => !a.is_hidden));
+      return;
+    }
     let cancelled = false;
-    api
-      .getAccounts()
+    dedupeFetch(CACHE_KEYS.accounts, () => api.getAccounts())
       .then((accts) => {
+        setCached(CACHE_KEYS.accounts, accts);
         if (!cancelled) setPaletteAccounts(accts.filter((a) => !a.is_hidden));
       })
       .catch(() => {

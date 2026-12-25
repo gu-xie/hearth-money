@@ -148,6 +148,7 @@ interface AppContextValue {
   setUnreviewedCountExact: (count: number) => void;
   refreshTick: number;
   triggerRefresh: () => void;
+  refreshHouseholdMeta: () => void;
   setupAdmin: (input: { email: string; display_name: string; password: string }) => Promise<User>;
   login: (input: { email: string; password: string }) => Promise<User>;
   logout: () => Promise<void>;
@@ -250,6 +251,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
   const [unreviewedCount, setUnreviewedCount] = useState(0);
   const [authRefreshTick, setAuthRefreshTick] = useState(0);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [metaRefreshTick, setMetaRefreshTick] = useState(0);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -393,6 +395,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
       setAuthRefreshTick((t) => t + 1);
     }
   }, [demoMode, currentUser]);
+
+  const refreshHouseholdMeta = useCallback(() => {
+    setMetaRefreshTick((t) => t + 1);
+  }, []);
 
   const adjustUnreviewedCount = useCallback((delta: number) => {
     setUnreviewedCount((c) => Math.max(0, c + delta));
@@ -617,7 +623,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     };
   }, [authRefreshTick]);
 
-  // Effect 2: Lightweight household & unreviewed badge sync (runs when authenticated or on data refresh).
+  // Effect 2a: Lightweight unreviewed badge sync (runs on auth or data refresh).
   useEffect(() => {
     if (authLoading || !isAuthenticated) {
       return;
@@ -626,16 +632,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     const startEpoch = getDomainEpoch("transactions");
     (async () => {
       try {
-        const [household, unreviewed, sbStatus] = await Promise.all([
-          api.getHouseholdUsers(),
-          dedupeFetch(CACHE_KEYS.transactions("triage", ""), () =>
-            api.getTransactions({ unreviewed_only: true }),
-          ),
-          !demoMode ? api.getSandboxStatus().catch(() => null) : Promise.resolve(null),
-        ]);
+        const unreviewed = await dedupeFetch(CACHE_KEYS.transactions("triage", ""), () =>
+          api.getTransactions({ unreviewed_only: true }),
+        );
         if (cancelled) return;
-        setUsers(household);
-        setSandboxStatus(sbStatus);
         // Discard stale unreviewed list if a local optimistic mutation occurred mid-flight.
         if (getDomainEpoch("transactions") === startEpoch) {
           setUnreviewedCount(unreviewed.length);
@@ -665,7 +665,49 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     return () => {
       cancelled = true;
     };
-  }, [authLoading, isAuthenticated, demoMode, currentUser?.id, refreshTick, pushToast]);
+  }, [authLoading, isAuthenticated, currentUser?.id, refreshTick, pushToast]);
+
+  // Effect 2b: Household member list & sandbox status (runs on auth/user change or explicit
+  // metadata refresh — never re-queried on unrelated transaction/rule/account refreshes).
+  useEffect(() => {
+    if (authLoading || !isAuthenticated) {
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const [household, sbStatus] = await Promise.all([
+          api.getHouseholdUsers(),
+          !demoMode ? api.getSandboxStatus().catch(() => null) : Promise.resolve(null),
+        ]);
+        if (cancelled) return;
+        setUsers(household);
+        setSandboxStatus(sbStatus);
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 401) {
+          clearDataCache();
+          setCurrentUser(null);
+          setUsers([]);
+          setUnreviewedCount(0);
+          setSandboxStatus(null);
+        } else if (
+          err instanceof ApiError &&
+          (err.code === "vault_not_paired" || err.code === "vault_offline")
+        ) {
+          clearDataCache();
+          setUsers([]);
+          setUnreviewedCount(0);
+          setSandboxStatus(null);
+        } else {
+          pushToast(err instanceof Error ? err.message : "Failed to load household data");
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [authLoading, isAuthenticated, demoMode, currentUser?.id, authRefreshTick, metaRefreshTick, pushToast]);
 
   type VaultOverviewFetchOutcome =
     | { status: "ok"; data: VaultListResponse }
@@ -764,6 +806,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
           }
           if (res.connected) {
             setVaultConnectionPhase("online");
+            refreshHouseholdMeta();
             triggerRefresh();
             pushToast(
               primary?.device_name
@@ -788,7 +831,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
         void checkOnce();
       }, 600);
     },
-    [pushToast, refreshVaultOverview, triggerRefresh],
+    [pushToast, refreshHouseholdMeta, refreshVaultOverview, triggerRefresh],
   );
 
   const triggerVaultUpdate = useCallback(
@@ -871,6 +914,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
                   ? `Hearth Vault updated to v${primary.app_version}`
                   : "Hearth Vault updated",
               );
+              refreshHouseholdMeta();
               triggerRefresh();
               return;
             }
@@ -907,7 +951,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
         pushToast(errMsg);
       }
     },
-    [pushToast, refreshVaultOverview, triggerRefresh, vaultOverview?.latest_release?.version],
+    [
+      pushToast,
+      refreshHouseholdMeta,
+      refreshVaultOverview,
+      triggerRefresh,
+      vaultOverview?.latest_release?.version,
+    ],
   );
 
   useEffect(() => {
@@ -995,6 +1045,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
             invalidateCache(Array.from(prefixes));
           }
         }
+        if (
+          events.some(
+            (ev) => ev === "sandbox_updated" || ev === "vault_reset" || ev === "demo_reset",
+          )
+        ) {
+          refreshHouseholdMeta();
+        }
         triggerRefresh();
       }, 250);
     });
@@ -1004,7 +1061,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
       }
       unsubscribe();
     };
-  }, [isAuthenticated, demoMode, triggerRefresh]);
+  }, [isAuthenticated, demoMode, refreshHouseholdMeta, triggerRefresh]);
 
   const setThemePreference = useCallback((next: ThemePreference) => {
     setThemePreferenceState(next);
@@ -1129,12 +1186,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
     try {
       await api.resetDemo();
       clearDataCache();
+      refreshHouseholdMeta();
       triggerRefresh();
       pushToast("Demo household dataset reset to initial state");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to reset demo dataset");
     }
-  }, [pushToast, triggerRefresh]);
+  }, [pushToast, refreshHouseholdMeta, triggerRefresh]);
 
   const loadSampleData = useCallback(async () => {
     setSandboxBusy(true);
@@ -1394,6 +1452,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
       setUnreviewedCountExact,
       refreshTick,
       triggerRefresh,
+      refreshHouseholdMeta,
       setupAdmin,
       login,
       logout,
@@ -1480,6 +1539,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
       setUnreviewedCountExact,
       refreshTick,
       triggerRefresh,
+      refreshHouseholdMeta,
       setupAdmin,
       login,
       logout,

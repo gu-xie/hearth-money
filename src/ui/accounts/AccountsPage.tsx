@@ -1132,6 +1132,7 @@ export const AccountsPage: React.FC = () => {
       });
       closeManualModal();
       if (propertyOnly && acctType !== "loan" && acctType !== "mortgage") setAccountBucketFilter("all");
+      invalidateCache(["accounts", "net-worth:"]);
       triggerRefresh();
       pushToast(propertyOnly && isLiability ? "Loan added. Open Value & history on your asset to link it." : `Created manual account ${trimmedName}`);
     } catch (err) {

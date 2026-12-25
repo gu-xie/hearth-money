@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../../contracts/api";
+import { CACHE_KEYS, invalidateCache } from "../../state/dataCache";
 import type {
   AutoMappedCategoryEntry,
   CategoryMode,
@@ -176,6 +177,7 @@ export function CategoryStep({ w, plan }: StepProps) {
         is_income: newCatKind === "income",
         is_transfer: newCatKind === "transfer",
       });
+      invalidateCache(CACHE_KEYS.categories);
       await w.refreshOptions();
       // If the newly created category matches any previously auto-mapped Monarch source name,
       // clean up stale autoMapped/fallback state and bind cleanly to the new category ID.

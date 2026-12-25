@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useState } from "react";
 import { api } from "../../contracts/api";
 import type { ImportCommitResponse, ImportPreviewResponse } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
+import { invalidateCache } from "../../state/dataCache";
 import { readFile } from "./files";
 import { Icon } from "../shared/Icon";
 import { MoneyCell } from "../shared/MoneyCell";
@@ -129,6 +130,7 @@ export const StatementImport: React.FC<{
       setPreview(null);
       setRawContent("");
       setLoadedFileName(null);
+      invalidateCache();
       triggerRefresh();
       pushToast(
         `Imported ${res.imported_count} transactions (${res.skipped_duplicates} duplicates skipped)`,

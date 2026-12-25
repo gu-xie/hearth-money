@@ -31,7 +31,7 @@ function categoryKindLabel(kind: CategoryKind): string {
 }
 
 export const CategoriesManagerSection: React.FC = () => {
-  const { isWritable, refreshTick, triggerRefresh, pushToast } = useApp();
+  const { isWritable, refreshTick, pushToast } = useApp();
   const [categories, setCategories] = useState<Category[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
@@ -109,9 +109,8 @@ export const CategoriesManagerSection: React.FC = () => {
 
   const syncCategories = (next: Category[]) => {
     setCategories(next);
+    invalidateCache(["transactions", "spend-pulse:", "cash-flow:", "rules"]);
     setCached(CACHE_KEYS.categories, next);
-    invalidateCache(["categories", "transactions", "spend-pulse:", "cash-flow:", "rules"]);
-    triggerRefresh();
   };
 
   const handleCreate = async (e: React.FormEvent) => {

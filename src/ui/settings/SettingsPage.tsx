@@ -9,6 +9,7 @@ import type {
   UserRole,
 } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
+import { CACHE_KEYS, setCached } from "../../state/dataCache";
 import { Icon, type IconName } from "../shared/Icon";
 import { PrivacyBadge } from "../shared/PrivacyBadge";
 import { VaultPage } from "../vault/VaultPairPage";
@@ -54,7 +55,7 @@ export const SettingsPage: React.FC = () => {
     clearSampleData,
     logout,
     refreshTick,
-    triggerRefresh,
+    refreshHouseholdMeta,
     pushToast,
     vaultOverview,
   } = useApp();
@@ -80,6 +81,7 @@ export const SettingsPage: React.FC = () => {
   const effectiveTab: SettingsTab = !showVaultSection && activeTab === "vault" ? "ai" : activeTab;
 
   const [users, setUsers] = useState<User[]>([]);
+  const [householdRefreshTick, setHouseholdRefreshTick] = useState(0);
   const [inviteSummary, setInviteSummary] = useState<HouseholdInvitesResponse | null>(null);
   const [lastInviteMessage, setLastInviteMessage] = useState<string | null>(null);
   const [confirmRevokeInviteId, setConfirmRevokeInviteId] = useState<string | null>(null);
@@ -142,7 +144,7 @@ export const SettingsPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [effectiveTab, refreshTick, usesGoogleIdentity, pushToast]);
+  }, [effectiveTab, refreshTick, householdRefreshTick, usesGoogleIdentity, pushToast]);
 
   useEffect(() => {
     if (effectiveTab !== "ai" && effectiveTab !== "privacy") return;
@@ -151,7 +153,11 @@ export const SettingsPage: React.FC = () => {
       try {
         const ai = await api.getAiStatus();
         if (!cancelled) {
-          setAiStatus(ai && ai.decision_profile && ai.insights_profile ? ai : null);
+          const validAi = ai && ai.decision_profile && ai.insights_profile ? ai : null;
+          setAiStatus(validAi);
+          if (validAi) {
+            setCached(CACHE_KEYS.aiStatus, validAi);
+          }
         }
       } catch (err) {
         if (!cancelled) {
@@ -204,8 +210,9 @@ export const SettingsPage: React.FC = () => {
     setLocalOnlySaving(true);
     try {
       await api.setLocalOnlyMode(next);
-      setAiStatus((prev) => (prev ? { ...prev, local_only_mode: next } : prev));
-      triggerRefresh();
+      const updatedStatus = { ...aiStatus, local_only_mode: next };
+      setAiStatus(updatedStatus);
+      setCached(CACHE_KEYS.aiStatus, updatedStatus);
       pushToast(
         next
           ? "Local-Only Mode enabled — external_host calls are now blocked"
@@ -248,7 +255,7 @@ export const SettingsPage: React.FC = () => {
         setMemberEmail("");
         setMemberRole("member");
         setLastInviteMessage(res.invite_message);
-        triggerRefresh();
+        setHouseholdRefreshTick((t) => t + 1);
         pushToast(`Invited ${res.invite.email} — they can sign in with Google without a password`);
       } catch (err) {
         setMemberError(err instanceof Error ? err.message : "Failed to invite household member");
@@ -280,7 +287,8 @@ export const SettingsPage: React.FC = () => {
       setMemberEmail("");
       setMemberRole("member");
       setMemberPassword("");
-      triggerRefresh();
+      setHouseholdRefreshTick((t) => t + 1);
+      refreshHouseholdMeta();
       pushToast(`Added household member ${created.display_name}`);
     } catch (err) {
       setMemberError(err instanceof Error ? err.message : "Failed to add household member");
@@ -294,7 +302,7 @@ export const SettingsPage: React.FC = () => {
     try {
       await api.revokeHouseholdInvite(inviteId);
       setConfirmRevokeInviteId(null);
-      triggerRefresh();
+      setHouseholdRefreshTick((t) => t + 1);
       pushToast("Invite revoked");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to revoke invite");
