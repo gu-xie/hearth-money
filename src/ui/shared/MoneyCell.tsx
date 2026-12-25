@@ -10,24 +10,29 @@ interface MoneyCellProps {
   blurOverride?: boolean;
 }
 
+const CURRENCY_FORMATTER = new Intl.NumberFormat("en-US", {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+const COMPACT_INT_FORMATTER = new Intl.NumberFormat("en-US", {
+  maximumFractionDigits: 0,
+});
+
 export function formatCents(cents: number, opts?: { showSign?: boolean; compact?: boolean }): string {
   const neg = cents < 0;
   const absDollars = Math.abs(cents) / 100;
   const formatted = opts?.compact
     ? absDollars >= 1000
       ? `$${(absDollars / 1000).toFixed(1)}k`
-      : `$${Math.round(absDollars).toLocaleString("en-US")}`
-    : `$${absDollars.toLocaleString("en-US", {
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2,
-      })}`;
+      : `$${COMPACT_INT_FORMATTER.format(Math.round(absDollars))}`
+    : `$${CURRENCY_FORMATTER.format(absDollars)}`;
 
   if (neg) return `-${formatted}`;
   if (opts?.showSign && cents > 0) return `+${formatted}`;
   return formatted;
 }
 
-export const MoneyCell: React.FC<MoneyCellProps> = ({
+export const MoneyCell: React.FC<MoneyCellProps> = React.memo(({
   cents,
   showSign = false,
   colorize = false,
@@ -54,4 +59,4 @@ export const MoneyCell: React.FC<MoneyCellProps> = ({
       {formatCents(cents, { showSign, compact })}
     </span>
   );
-};
+});

@@ -270,6 +270,16 @@ export const TransactionsPage: React.FC = () => {
     [transactions, sortOrder],
   );
   const showDateGroups = sortOrder === "date_desc" || sortOrder === "date_asc";
+  const dailyTotals = useMemo(() => {
+    const totals = new Map<string, number>();
+    if (!showDateGroups) return totals;
+    for (const item of displayedTransactions) {
+      if (!item.is_transfer) {
+        totals.set(item.posted_date, (totals.get(item.posted_date) ?? 0) + item.amount_cents);
+      }
+    }
+    return totals;
+  }, [displayedTransactions, showDateGroups]);
 
   const handleSortOrderChange = useCallback(
     (nextOrder: LedgerSortOrder) => {
@@ -1512,19 +1522,7 @@ export const TransactionsPage: React.FC = () => {
             </div>
           )}
 
-          {(() => {
-            const dailyTotals = new Map<string, number>();
-            if (showDateGroups) {
-              for (const item of displayedTransactions) {
-                if (!item.is_transfer) {
-                  dailyTotals.set(
-                    item.posted_date,
-                    (dailyTotals.get(item.posted_date) ?? 0) + item.amount_cents,
-                  );
-                }
-              }
-            }
-            return displayedTransactions.map((tx, idx) => {
+          {displayedTransactions.map((tx, idx) => {
               const showDateHeader =
                 showDateGroups &&
                 (idx === 0 || displayedTransactions[idx - 1].posted_date !== tx.posted_date);
@@ -1535,10 +1533,11 @@ export const TransactionsPage: React.FC = () => {
               const cat = catById.get(tx.category_id ?? "") ?? null;
               const suggested = catById.get(tx.ai_suggested_category_id ?? "") ?? null;
               const acct = acctById.get(tx.account_id);
-              const txAiScores = tx.ai_scores
-                ? Object.entries(tx.ai_scores).sort((a, b) => b[1] - a[1])
-                : [];
-              const scoreByName = new Map(txAiScores);
+              const txAiScores =
+                isExpanded && tx.ai_scores
+                  ? Object.entries(tx.ai_scores).sort((a, b) => b[1] - a[1])
+                  : [];
+              const scoreByName = isExpanded && txAiScores.length > 0 ? new Map(txAiScores) : null;
 
               return (
                 <React.Fragment key={tx.id}>
@@ -1732,7 +1731,7 @@ export const TransactionsPage: React.FC = () => {
                               : "Uncategorized"}
                           </option>
                           {categories.map((c) => {
-                            const score = scoreByName.get(c.name);
+                            const score = scoreByName?.get(c.name);
                             return (
                               <option key={c.id} value={c.id}>
                                 {c.name}
@@ -1904,8 +1903,7 @@ export const TransactionsPage: React.FC = () => {
                   </div>
                 </React.Fragment>
               );
-            });
-          })()}
+            })}
 
           {loaded && transactions.length === 0 && (
             <div style={{ padding: 24 }}>

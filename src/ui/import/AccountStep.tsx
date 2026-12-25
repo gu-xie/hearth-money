@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Account, AccountVisibility } from "../../contracts/types";
 import { assetKindOf, assetLabels } from "../../contracts/assets";
 import type { AccountMapping, MonarchAccount, MonarchInput, MonarchPreview } from "../../contracts/monarch";
@@ -139,16 +139,15 @@ function typeHint(account: MonarchAccount, advisor: Advisor) {
 function shortDestination(
   row: MonarchAccount,
   accounts: Map<string, Account>,
-  planAccounts: MonarchAccount[],
+  planAccountMap: Map<string, MonarchAccount>,
+  canonicalLookup: ReturnType<typeof buildCanonicalAccountLookup>,
   mappings: Record<string, AccountMapping>,
 ) {
   if (!row.target) return "Choose a destination";
   if (row.target === "skip") return "Skipped";
   if (row.target === "new") return row.asset_kind ? "New · " + assetLabels[row.asset_kind] : "New manual account";
   if (row.target.startsWith("source:")) {
-    const accountMap = new Map(planAccounts.map((a) => [a.name, a]));
-    const byKey = buildCanonicalAccountLookup(planAccounts, mappings);
-    return "Same as " + resolveDestinationRoot(row.name, accountMap, mappings, byKey);
+    return "Same as " + resolveDestinationRoot(row.name, planAccountMap, mappings, canonicalLookup);
   }
   const acct = accounts.get(row.target);
   return acct ? [acct.name, acct.mask && "••" + acct.mask].filter(Boolean).join(" ") : "Check destination";
@@ -497,12 +496,26 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
   const searchInputRef = useRef<HTMLInputElement>(null);
   const active = rows.find((a) => a.name === current) ?? rows.find((a) => !w.isReviewed(a)) ?? rows[0];
   const index = rows.indexOf(active);
-  const accounts = new Map(w.options.accounts.map((a) => [a.id, a]));
+  const accounts = useMemo(
+    () => new Map(w.options.accounts.map((a) => [a.id, a])),
+    [w.options.accounts],
+  );
+  const planAccountMap = useMemo(() => new Map(rows.map((a) => [a.name, a])), [rows]);
+  const canonicalLookup = useMemo(
+    () => buildCanonicalAccountLookup(rows, w.input.mappings),
+    [rows, w.input.mappings],
+  );
   const matched = rows.filter((a) => a.target && accounts.has(a.target)).length;
   const reviewed = rows.filter(w.isReviewed).length;
   const unreviewedCount = rows.length - reviewed;
   const query = filter.trim().toLowerCase();
-  const shown = rows.map((a, index) => ({ a, index })).filter(({ a }) => [a.name, shortDestination(a, accounts, rows, w.input.mappings)].some((v) => v.toLowerCase().includes(query)));
+  const shown = rows
+    .map((a, index) => ({ a, index }))
+    .filter(({ a }) =>
+      [a.name, shortDestination(a, accounts, planAccountMap, canonicalLookup, w.input.mappings)].some((v) =>
+        v.toLowerCase().includes(query),
+      ),
+    );
   const pending = rows.slice(index + 1).concat(rows.slice(0, index)).find((a) => !w.isReviewed(a));
   const next = plan.rows.some((r) => r.status !== "excluded") ? "categories" : "review";
   const canProceed = active?.target && !active.issues?.length && !w.checking && !w.stale && !w.optionsError &&
@@ -683,7 +696,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
             <progress aria-label="Accounts reviewed" value={reviewed} max={rows.length} />
           </div>
           <select className="select match-jump" aria-label="Jump to account" value={active.name} onChange={(e) => setCurrent(e.target.value)}>
-            {rows.map((a, i) => <option key={a.name} value={a.name}>{i + 1}. {a.name} · {w.isReviewed(a) ? "Reviewed" : shortDestination(a, accounts, rows, w.input.mappings)}</option>)}
+            {rows.map((a, i) => <option key={a.name} value={a.name}>{i + 1}. {a.name} · {w.isReviewed(a) ? "Reviewed" : shortDestination(a, accounts, planAccountMap, canonicalLookup, w.input.mappings)}</option>)}
           </select>
           {rows.length > 5 && <input ref={searchInputRef} className="input" type="search" placeholder="Search accounts" aria-label="Find an account"
             value={filter} onChange={(e) => setFilter(e.target.value)} />}
@@ -698,7 +711,7 @@ export function AccountStep({ w, plan, connect }: { w: Wizard; plan: MonarchPrev
                   <span className="match-index">{w.isReviewed(a) ? <Icon name="check" size={15} /> : !a.target || a.issues?.length ? "!" : index + 1}</span>
                   <span>
                     <strong>{a.name}</strong>
-                    <small>{typeHint(a, advisor) && a.target === "new" ? "Suggested · " + typeLabel(typeHint(a, advisor)!.label) : shortDestination(a, accounts, rows, w.input.mappings)}</small>
+                    <small>{typeHint(a, advisor) && a.target === "new" ? "Suggested · " + typeLabel(typeHint(a, advisor)!.label) : shortDestination(a, accounts, planAccountMap, canonicalLookup, w.input.mappings)}</small>
                     {badge && <span className="autofill-badge">{autoFillBadgeText(badge)}</span>}
                   </span>
                 </button>

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { assetKindOf, assetLabels, assetSource, type AssetIndex } from "../../contracts/assets";
 import type { Account, AssetKind } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
@@ -26,9 +26,26 @@ interface Props {
 export function AssetSection({ accounts, index, open, hide, remove, dedicated }: Props) {
   const { isWritable, currentUser, setRoute } = useApp();
   const [confirm, setConfirm] = useState<string | null>(null);
-  const tracked = accounts.filter(assetKindOf);
-  const convertible = accounts.filter((a) => a.is_manual && !a.connection_id && a.account_type === "other"
-    && a.currency === "USD" && !assetKindOf(a) && a.current_balance_cents >= 0 && a.owner_user_id === currentUser?.id);
+  const tracked = useMemo(() => accounts.filter(assetKindOf), [accounts]);
+  const convertible = useMemo(
+    () =>
+      accounts.filter(
+        (a) =>
+          a.is_manual &&
+          !a.connection_id &&
+          a.account_type === "other" &&
+          a.currency === "USD" &&
+          !assetKindOf(a) &&
+          a.current_balance_cents >= 0 &&
+          a.owner_user_id === currentUser?.id,
+      ),
+    [accounts, currentUser?.id],
+  );
+  const assetInfoByAccountId = useMemo(
+    () => new Map((index?.assets ?? []).map((a) => [a.account_id, a])),
+    [index?.assets],
+  );
+  const accountById = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
   if (!dedicated && !tracked.length) return null;
   return (
     <section className="card asset-section" aria-label="Tracked assets">
@@ -53,8 +70,12 @@ export function AssetSection({ accounts, index, open, hide, remove, dedicated }:
         <div className="asset-grid">
           {tracked.map((account) => {
             const kind = assetKindOf(account)!;
-            const info = index?.assets.find((a) => a.account_id === account.id);
-            const loan = accounts.find((a) => a.id === info?.loan_id && a.visibility === account.visibility);
+            const info = assetInfoByAccountId.get(account.id);
+            const loanCandidate = info?.loan_id ? accountById.get(info.loan_id) : undefined;
+            const loan =
+              loanCandidate && loanCandidate.visibility === account.visibility
+                ? loanCandidate
+                : undefined;
             const mine = isWritable && account.owner_user_id === currentUser?.id;
             return (
               <article className="asset-card" key={account.id}>
