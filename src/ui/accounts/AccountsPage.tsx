@@ -18,9 +18,12 @@ import { useApp } from "../../state/AppContext";
 import {
   bumpDomainEpoch,
   CACHE_KEYS,
+  dedupeFetch,
   getCached,
   getDomainEpoch,
+  getFreshCached,
   invalidateCache,
+  METADATA_CACHE_TTL_MS,
   setCached,
   withSuppressedSseEcho,
 } from "../../state/dataCache";
@@ -194,15 +197,26 @@ export const AccountsPage: React.FC = () => {
   const [purgeAck, setPurgeAck] = useState(false);
   const [removingConn, setRemovingConn] = useState(false);
 
+  const lastSyncSettingsMetaRef = useRef({ refreshTick, userId: currentUser?.id });
+
   useEffect(() => {
     let cancelled = false;
+    const isMetaRefresh =
+      lastSyncSettingsMetaRef.current.refreshTick !== refreshTick ||
+      lastSyncSettingsMetaRef.current.userId !== currentUser?.id;
+    lastSyncSettingsMetaRef.current = { refreshTick, userId: currentUser?.id };
+    const freshSyncSettings = !isMetaRefresh
+      ? getFreshCached<SyncSettings>(CACHE_KEYS.syncSettings, METADATA_CACHE_TTL_MS)
+      : undefined;
     const startEpoch = getDomainEpoch("accounts");
     (async () => {
       try {
         const [accts, conns, settings, dupes] = await Promise.all([
           api.getAccounts(),
           api.getConnections(),
-          api.getSyncSettings().catch(() => null),
+          freshSyncSettings
+            ? Promise.resolve(freshSyncSettings)
+            : dedupeFetch(CACHE_KEYS.syncSettings, () => api.getSyncSettings()).catch(() => null),
           api.getAccountDuplicates().catch(() => []),
         ]);
         if (!cancelled) {
@@ -217,6 +231,9 @@ export const AccountsPage: React.FC = () => {
           setCached(CACHE_KEYS.connections, conns);
           setConnections(conns);
           if (settings && typeof settings.enabled === "boolean") {
+            if (!freshSyncSettings) {
+              setCached(CACHE_KEYS.syncSettings, settings);
+            }
             setSyncSettings(settings);
           }
           // Load deduplicated joint-account links for remote connections in the background.
@@ -1080,6 +1097,7 @@ export const AccountsPage: React.FC = () => {
           ? { enabled: false }
           : { enabled: true, interval_minutes: Number(value) };
       const updated = await api.updateSyncSettings(patch);
+      setCached(CACHE_KEYS.syncSettings, updated);
       setSyncSettings(updated);
       pushToast(
         updated.enabled

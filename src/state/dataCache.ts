@@ -230,6 +230,7 @@ export const CACHE_KEYS = {
   recurring: "recurring",
   savedReports: "saved-reports",
   aiStatus: "ai-status",
+  syncSettings: "sync-settings",
   netWorth: (months: number | "all") => `net-worth:${months}`,
   cashFlow: (month: string) => `cash-flow:${month}`,
   spendPulse: (month: string, baseline: string, paceAdjusted: boolean) =>

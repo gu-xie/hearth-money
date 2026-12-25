@@ -4,10 +4,19 @@ import type { AccountMapping, MonarchAccount, MonarchFile, MonarchInput, Monarch
 import type { AutoFillAccountEntry, AutoMappedCategoryEntry, ClearedField, ImportProgress, MonarchStep, ReviewQueue, SavedImport } from "../../contracts/monarch";
 import { useImportDraft } from "./useImportDraft";
 import { dict, proposedInput, reviewKey, setOwn, stripAutoFilledEvidence } from "./accountReview";
-import type { Connection, SyncSettings } from "../../contracts/types";
+import type { AiStatus, Connection, SyncSettings } from "../../contracts/types";
 import { SAMPLE_MONARCH_CSV } from "../../demo/sampleMonarchCsv";
 import { useApp } from "../../state/AppContext";
-import { invalidateCache, withSuppressedSseEcho } from "../../state/dataCache";
+import {
+  CACHE_KEYS,
+  dedupeFetch,
+  getFreshCached,
+  invalidateCache,
+  METADATA_CACHE_TTL_MS,
+  setCached,
+  withSuppressedSseEcho,
+} from "../../state/dataCache";
+import { hasValidAiStatus } from "../settings/AiInferenceConfigSection";
 import { readMonarchFiles, validateBatch } from "./files";
 
 export type Step = MonarchStep | "done";
@@ -232,17 +241,35 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     return () => onSelection(false);
   }, [onSelection, selected]);
 
-  const refreshOptions = useCallback(async () => {
+  const refreshOptions = useCallback(async (optsArg?: { allowCachedMetadata?: boolean }) => {
     const version = ++optionsVersion.current;
     setOptionsError("");
+    const allowCached = Boolean(optsArg?.allowCachedMetadata);
+    const freshSync = allowCached
+      ? getFreshCached<SyncSettings>(CACHE_KEYS.syncSettings, METADATA_CACHE_TTL_MS)
+      : undefined;
+    const rawFreshAi = allowCached
+      ? getFreshCached<AiStatus>(CACHE_KEYS.aiStatus, METADATA_CACHE_TTL_MS)
+      : undefined;
+    const freshAi = rawFreshAi && hasValidAiStatus(rawFreshAi) ? rawFreshAi : undefined;
     try {
       const [opts, settings, status, providers] = await Promise.all([
         api.getMonarchOptions(),
-        api.getSyncSettings().catch(() => null),
-        api.getAiStatus().catch(() => null),
+        freshSync
+          ? Promise.resolve(freshSync)
+          : dedupeFetch(CACHE_KEYS.syncSettings, () => api.getSyncSettings()).catch(() => null),
+        freshAi
+          ? Promise.resolve(freshAi)
+          : dedupeFetch(CACHE_KEYS.aiStatus, () => api.getAiStatus()).catch(() => null),
         api.getConnections().catch(() => []),
       ]);
       if (version !== optionsVersion.current) return;
+      if (!freshSync && settings && typeof settings.enabled === "boolean") {
+        setCached(CACHE_KEYS.syncSettings, settings);
+      }
+      if (!freshAi && status && hasValidAiStatus(status)) {
+        setCached(CACHE_KEYS.aiStatus, status);
+      }
       setOptions(opts);
       setSync(settings);
       setLocalOnly(status?.local_only_mode ?? null);
@@ -374,7 +401,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
   }, [cancel, check]);
 
   useEffect(() => {
-    void refreshOptions();
+    void refreshOptions({ allowCachedMetadata: true });
     if (sample) check({ ...blank(), files: sampleFiles() }, "review");
     else if (initialFiles?.length) void addFiles(initialFiles, blank());
     return () => {

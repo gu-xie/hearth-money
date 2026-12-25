@@ -1,8 +1,15 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../contracts/api";
 import type { Category } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
-import { CACHE_KEYS, invalidateCache, setCached } from "../../state/dataCache";
+import {
+  CACHE_KEYS,
+  dedupeFetch,
+  getFreshCached,
+  invalidateCache,
+  METADATA_CACHE_TTL_MS,
+  setCached,
+} from "../../state/dataCache";
 import { Icon } from "../shared/Icon";
 
 const COLOR_SWATCHES = [
@@ -57,11 +64,22 @@ export const CategoriesManagerSection: React.FC = () => {
   const [replacementId, setReplacementId] = useState<string>("");
   const [submittingDelete, setSubmittingDelete] = useState(false);
 
+  const lastRefreshTickRef = useRef(refreshTick);
+
   useEffect(() => {
+    const isRefresh = lastRefreshTickRef.current !== refreshTick;
+    lastRefreshTickRef.current = refreshTick;
+    if (!isRefresh) {
+      const freshCats = getFreshCached<Category[]>(CACHE_KEYS.categories, METADATA_CACHE_TTL_MS);
+      if (freshCats) {
+        setCategories(freshCats);
+        setLoading(false);
+        return;
+      }
+    }
     let cancelled = false;
     setLoading(true);
-    api
-      .getCategories()
+    dedupeFetch(CACHE_KEYS.categories, () => api.getCategories())
       .then((cats) => {
         if (!cancelled) {
           setCategories(cats);

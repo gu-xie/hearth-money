@@ -148,6 +148,9 @@ export const TransactionsPage: React.FC = () => {
   const activeViewKey = `${filterMode}::${effectiveSearch.trim().toLowerCase()}`;
   const activeViewKeyRef = useRef(activeViewKey);
   activeViewKeyRef.current = activeViewKey;
+  const transactionsRef = useRef<Transaction[]>(transactions);
+  transactionsRef.current = transactions;
+  const fullLedgerLoadedRef = useRef(false);
 
   // Sync sidebar active sub-item with local filterMode & prune stale selection across view changes.
   useEffect(() => {
@@ -156,10 +159,13 @@ export const TransactionsPage: React.FC = () => {
 
   useEffect(() => {
     similarLookupSeqRef.current += 1;
+    if (activeViewKey !== "all::") {
+      fullLedgerLoadedRef.current = false;
+    }
     setSimilarPrompt(null);
     setSelectedIds(new Set());
     selectionAnchorIdRef.current = null;
-  }, [filterMode, effectiveSearch, refreshTick]);
+  }, [activeViewKey, filterMode, effectiveSearch, refreshTick]);
 
   // Prune any selected IDs that are no longer present in the visible transaction list.
   useEffect(() => {
@@ -244,9 +250,12 @@ export const TransactionsPage: React.FC = () => {
   const loadTransactions = useCallback(async () => {
     const seq = ++txFetchSeqRef.current;
     const startEpoch = getDomainEpoch("transactions");
+    const isFullLedgerView = filterMode === "all" && !effectiveSearch.trim();
     const cacheKey = CACHE_KEYS.transactions(filterMode, effectiveSearch);
     const cached = getCached<Transaction[]>(cacheKey);
+    fullLedgerLoadedRef.current = false;
     if (cached !== undefined) {
+      transactionsRef.current = cached;
       setTransactions(cached);
       setFocusedIndex((idx) => (cached.length === 0 ? 0 : Math.min(idx, cached.length - 1)));
       setLoaded(true);
@@ -260,6 +269,8 @@ export const TransactionsPage: React.FC = () => {
       );
       if (txFetchSeqRef.current !== seq || getDomainEpoch("transactions") !== startEpoch) return;
       setCached(cacheKey, txs);
+      transactionsRef.current = txs;
+      fullLedgerLoadedRef.current = isFullLedgerView;
       setTransactions(txs);
       setFocusedIndex((idx) => (txs.length === 0 ? 0 : Math.min(idx, txs.length - 1)));
       if (filterMode === "triage" && !effectiveSearch.trim()) {
@@ -268,6 +279,7 @@ export const TransactionsPage: React.FC = () => {
       setLoaded(true);
     } catch (err) {
       if (txFetchSeqRef.current !== seq || getDomainEpoch("transactions") !== startEpoch) return;
+      fullLedgerLoadedRef.current = false;
       setLoaded(true);
       pushToast(err instanceof Error ? err.message : "Failed to load transactions");
     }
@@ -365,6 +377,7 @@ export const TransactionsPage: React.FC = () => {
       }
       setTransactions((cur) => {
         const next = updater(cur);
+        transactionsRef.current = next;
         setCached(currentKey, next);
         setFocusedIndex((idx) => (next.length === 0 ? 0 : Math.min(idx, next.length - 1)));
         return next;
@@ -398,7 +411,10 @@ export const TransactionsPage: React.FC = () => {
 
       const seq = ++similarLookupSeqRef.current;
       try {
-        const candidates = await api.getTransactions({ q: lookupMerchant });
+        const candidates =
+          fullLedgerLoadedRef.current && activeViewKeyRef.current === "all::"
+            ? transactionsRef.current
+            : await api.getTransactions({ q: lookupMerchant });
         if (similarLookupSeqRef.current !== seq) return;
 
         const targetLower = lookupMerchant.toLowerCase();
