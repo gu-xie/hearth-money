@@ -219,20 +219,48 @@ export const AccountsPage: React.FC = () => {
             setSyncSettings(settings);
           }
           // Load deduplicated joint-account links for remote connections in the background.
+          // Batch across multiple connections via GET /connections/links (1 request vs C),
+          // falling back to per-connection calls for single-connection setups or older vaults.
           const remoteConns = conns.filter((c) => c.connector_kind !== "manual" && c.connector_kind !== "import");
-          if (remoteConns.length > 0) {
-            const linkEntries = await Promise.all(
-              remoteConns.map(async (c) => {
-                const links = await api.getConnectionLinks(c.id).catch(() => []);
-                return [c.id, Array.isArray(links) ? links : []] as const;
-              }),
-            );
+          if (remoteConns.length === 1) {
+            const singleId = remoteConns[0].id;
+            const links = await api.getConnectionLinks(singleId).catch(() => []);
             if (!cancelled) {
-              const nextLinks: Record<string, ConnectionAccountLinkInfo[]> = {};
-              for (const [cid, list] of linkEntries) {
-                nextLinks[cid] = list;
+              setConnLinks({ [singleId]: Array.isArray(links) ? links : [] });
+            }
+          } else if (remoteConns.length > 1) {
+            let batched: ConnectionAccountLinkInfo[] | null = null;
+            try {
+              const res = await api.getAllConnectionLinks();
+              if (Array.isArray(res)) batched = res;
+            } catch {
+              batched = null;
+            }
+            if (batched !== null) {
+              if (!cancelled) {
+                const nextLinks: Record<string, ConnectionAccountLinkInfo[]> = {};
+                for (const c of remoteConns) nextLinks[c.id] = [];
+                for (const item of batched) {
+                  if (item.connection_id in nextLinks) {
+                    nextLinks[item.connection_id].push(item);
+                  }
+                }
+                setConnLinks(nextLinks);
               }
-              setConnLinks(nextLinks);
+            } else {
+              const linkEntries = await Promise.all(
+                remoteConns.map(async (c) => {
+                  const links = await api.getConnectionLinks(c.id).catch(() => []);
+                  return [c.id, Array.isArray(links) ? links : []] as const;
+                }),
+              );
+              if (!cancelled) {
+                const nextLinks: Record<string, ConnectionAccountLinkInfo[]> = {};
+                for (const [cid, list] of linkEntries) {
+                  nextLinks[cid] = list;
+                }
+                setConnLinks(nextLinks);
+              }
             }
           } else if (!cancelled) {
             setConnLinks({});

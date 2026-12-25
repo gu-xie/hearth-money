@@ -296,6 +296,7 @@ export interface CashFlowReport {
   savings_rate_pct: number;
   income_sources: CashFlowNode[];
   expense_groups: CashFlowNode[];
+  income_history_cents?: number[];
 }
 
 export type RecurringCadence =

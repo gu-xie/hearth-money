@@ -78,9 +78,17 @@ export const DashboardPage: React.FC = () => {
   const [connections, setConnections] = useState<Connection[]>(() => cachedConnections ?? []);
   const [cashFlow, setCashFlow] = useState<CashFlowReport | null>(() => cachedCashFlow ?? null);
   const [incomeHistory, setIncomeHistory] = useState<number[]>(() =>
-    cachedCashFlow ? [cachedCashFlow.income_cents] : [],
+    Array.isArray(cachedCashFlow?.income_history_cents) && cachedCashFlow.income_history_cents.length > 0
+      ? cachedCashFlow.income_history_cents
+      : cachedCashFlow
+        ? [cachedCashFlow.income_cents]
+        : [],
   );
-  const [prevMonthIncomeCents, setPrevMonthIncomeCents] = useState<number | null>(null);
+  const [prevMonthIncomeCents, setPrevMonthIncomeCents] = useState<number | null>(() =>
+    Array.isArray(cachedCashFlow?.income_history_cents) && cachedCashFlow.income_history_cents.length >= 2
+      ? cachedCashFlow.income_history_cents[cachedCashFlow.income_history_cents.length - 2]
+      : null,
+  );
   const [recurring, setRecurring] = useState<RecurringSeries[]>(() =>
     Array.isArray(cachedRecurring) ? cachedRecurring : [],
   );
@@ -139,7 +147,7 @@ export const DashboardPage: React.FC = () => {
           api.getAccounts(),
           api.getNetWorth(12),
           api.getConnections(),
-          api.getCashFlow(currentMonth),
+          api.getCashFlow(currentMonth, { includeIncomeHistory: 6 }),
           api.getRecurring(),
         ]);
         if (cancelled) return;
@@ -181,35 +189,42 @@ export const DashboardPage: React.FC = () => {
           setAiStatus(null);
         }
 
-        // Non-blocking enrichment for 6-month income sparkline (reusing cached prior months).
+        // Non-blocking enrichment for 6-month income sparkline.
+        // Prefer inline `income_history_cents` returned by getCashFlow (1 request vs 6),
+        // falling back to 5 cached prior-month requests only for older vault servers.
         if (safeAccts.length > 0) {
-          const baseMonth = cf.month || currentMonth;
-          const priorMonths = [5, 4, 3, 2, 1].map((offset) => shiftYearMonth(baseMonth, -offset));
-          const priorCashFlows = await Promise.all(
-            priorMonths.map((m) => {
-              const cachedPrior = getCached<CashFlowReport>(CACHE_KEYS.cashFlow(m));
-              if (cachedPrior) return Promise.resolve(cachedPrior);
-              return dedupeFetch(CACHE_KEYS.cashFlow(m), () => api.getCashFlow(m))
-                .then((res) => {
-                  setCached(CACHE_KEYS.cashFlow(m), res);
-                  return res;
-                })
-                .catch(() => null);
-            }),
-          );
-          if (cancelled) return;
+          if (Array.isArray(cf.income_history_cents) && cf.income_history_cents.length >= 2) {
+            setIncomeHistory(cf.income_history_cents);
+            setPrevMonthIncomeCents(cf.income_history_cents[cf.income_history_cents.length - 2]);
+          } else {
+            const baseMonth = cf.month || currentMonth;
+            const priorMonths = [5, 4, 3, 2, 1].map((offset) => shiftYearMonth(baseMonth, -offset));
+            const priorCashFlows = await Promise.all(
+              priorMonths.map((m) => {
+                const cachedPrior = getCached<CashFlowReport>(CACHE_KEYS.cashFlow(m));
+                if (cachedPrior) return Promise.resolve(cachedPrior);
+                return dedupeFetch(CACHE_KEYS.cashFlow(m), () => api.getCashFlow(m))
+                  .then((res) => {
+                    setCached(CACHE_KEYS.cashFlow(m), res);
+                    return res;
+                  })
+                  .catch(() => null);
+              }),
+            );
+            if (cancelled) return;
 
-          const hist = [
-            ...priorCashFlows.map((item) => item?.income_cents ?? 0),
-            cf.income_cents,
-          ];
-          setIncomeHistory(hist);
-          const prevMonthCf = priorCashFlows[priorCashFlows.length - 1];
-          setPrevMonthIncomeCents(
-            prevMonthCf && typeof prevMonthCf.income_cents === "number"
-              ? prevMonthCf.income_cents
-              : null,
-          );
+            const hist = [
+              ...priorCashFlows.map((item) => item?.income_cents ?? 0),
+              cf.income_cents,
+            ];
+            setIncomeHistory(hist);
+            const prevMonthCf = priorCashFlows[priorCashFlows.length - 1];
+            setPrevMonthIncomeCents(
+              prevMonthCf && typeof prevMonthCf.income_cents === "number"
+                ? prevMonthCf.income_cents
+                : null,
+            );
+          }
         } else {
           setIncomeHistory([]);
           setPrevMonthIncomeCents(null);

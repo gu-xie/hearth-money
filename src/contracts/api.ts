@@ -602,6 +602,12 @@ export const api = {
       (demo) => demo.getConnectionPurgePreview(id),
     ),
 
+  getAllConnectionLinks: (): Promise<ConnectionAccountLinkInfo[]> =>
+    withFallback(
+      () => fetchJson<ConnectionAccountLinkInfo[]>("/connections/links"),
+      (demo) => demo.getAllConnectionLinks(),
+    ),
+
   getConnectionLinks: (id: string): Promise<ConnectionAccountLinkInfo[]> =>
     withFallback(
       () => fetchJson<ConnectionAccountLinkInfo[]>(`/connections/${id}/links`),
@@ -810,11 +816,21 @@ export const api = {
     );
   },
 
-  getCashFlow: (month?: string): Promise<CashFlowReport> =>
-    withFallback(
-      () => fetchJson<CashFlowReport>(`/analytics/cash-flow${month ? `?month=${month}` : ""}`),
-      (demo) => demo.getCashFlow(month),
-    ),
+  getCashFlow: (
+    month?: string,
+    opts?: { includeIncomeHistory?: number },
+  ): Promise<CashFlowReport> => {
+    const qs = new URLSearchParams();
+    if (month) qs.set("month", month);
+    if (opts?.includeIncomeHistory !== undefined) {
+      qs.set("include_income_history", String(opts.includeIncomeHistory));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return withFallback(
+      () => fetchJson<CashFlowReport>(`/analytics/cash-flow${suffix}`),
+      (demo) => demo.getCashFlow(month, opts),
+    );
+  },
 
   getRules: (): Promise<Rule[]> =>
     withFallback(() => fetchJson<Rule[]>("/rules"), (demo) => demo.getRules()),

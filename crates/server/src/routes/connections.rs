@@ -59,6 +59,7 @@ pub fn router() -> Router<AppState> {
         .route("/connections/plaid/exchange", post(exchange_plaid_token))
         .route("/connections/{id}", delete(delete_connection))
         .route("/connections/{id}/purge-preview", get(connection_purge_preview))
+        .route("/connections/links", get(list_all_connection_links))
         .route("/connections/{id}/links", get(list_connection_links))
         .route(
             "/connections/{id}/links/separate",
@@ -475,6 +476,50 @@ struct ConnectionAccountLinkInfo {
     linked_account_institution: Option<String>,
     linked_account_mask: Option<String>,
     updated_at: String,
+}
+
+async fn list_all_connection_links(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> ApiResult<Json<Vec<ConnectionAccountLinkInfo>>> {
+    let db = state.lock_db()?;
+    let is_admin = i32::from(user.role == UserRole::Admin);
+    // Enforce both connection access (admin or owner) and exact account-level visibility
+    // matching `list_connection_links` in a single query across all connections.
+    let mut stmt = db.conn().prepare_cached(
+        "SELECT l.connection_id, l.external_id, l.action, l.match_reason,
+                l.source_name, l.source_institution, l.source_mask,
+                a.id, a.name, a.institution_name, a.mask,
+                l.updated_at
+         FROM connection_account_links l
+         JOIN connections c ON c.id = l.connection_id
+         LEFT JOIN accounts a ON a.id = l.account_id
+         LEFT JOIN accounts mat ON mat.connection_id = l.connection_id AND mat.external_id = l.external_id
+         WHERE (?1 = 1 OR c.owner_user_id = ?2)
+           AND (a.id IS NULL OR a.visibility = 'shared' OR a.owner_user_id = ?2)
+           AND (mat.id IS NULL OR mat.visibility = 'shared' OR mat.owner_user_id = ?2)
+           AND NOT (l.match_reason IN ('user_separated_private', 'retained_private') AND c.owner_user_id != ?2)
+         ORDER BY l.updated_at DESC",
+    )?;
+    let links = stmt
+        .query_map(rusqlite::params![is_admin, &user.id], |r| {
+            Ok(ConnectionAccountLinkInfo {
+                connection_id: r.get(0)?,
+                external_id: r.get(1)?,
+                action: r.get(2)?,
+                match_reason: r.get(3)?,
+                source_name: r.get(4)?,
+                source_institution: r.get(5)?,
+                source_mask: r.get(6)?,
+                account_id: r.get(7)?,
+                linked_account_name: r.get(8)?,
+                linked_account_institution: r.get(9)?,
+                linked_account_mask: r.get(10)?,
+                updated_at: r.get(11)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Json(links))
 }
 
 async fn list_connection_links(

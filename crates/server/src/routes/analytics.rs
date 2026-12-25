@@ -80,6 +80,7 @@ async fn get_spend_pulse(
 #[derive(Debug, Deserialize)]
 struct CashFlowQuery {
     month: Option<String>,
+    include_income_history: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -99,6 +100,8 @@ pub struct CashFlowReport {
     pub savings_rate_pct: f64,
     pub income_sources: Vec<CashFlowNode>,
     pub expense_groups: Vec<CashFlowNode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub income_history_cents: Option<Vec<i64>>,
 }
 
 fn is_valid_year_month(s: &str) -> bool {
@@ -107,6 +110,18 @@ fn is_valid_year_month(s: &str) -> bool {
         && b[4] == b'-'
         && b[0..4].iter().all(u8::is_ascii_digit)
         && b[5..7].iter().all(u8::is_ascii_digit)
+}
+
+fn shift_year_month(ym: &str, delta_months: i32) -> Option<String> {
+    let year: i32 = ym.get(0..4)?.parse().ok()?;
+    let month: i32 = ym.get(5..7)?.parse().ok()?;
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let total = year * 12 + (month - 1) + delta_months;
+    let next_year = total.div_euclid(12);
+    let next_month = total.rem_euclid(12) + 1;
+    Some(format!("{next_year:04}-{next_month:02}"))
 }
 
 async fn get_cash_flow(
@@ -228,6 +243,54 @@ async fn get_cash_flow(
         .collect();
     expense_groups.sort_by_key(|a| std::cmp::Reverse(a.amount_cents));
 
+    let income_history_cents = if let Some(raw_n) = q.include_income_history {
+        let count = raw_n.clamp(1, 24) as usize;
+        if is_valid_year_month(&month) {
+            let mut months_vec = Vec::with_capacity(count);
+            for offset in (0..count).rev() {
+                if let Some(m) = shift_year_month(&month, -(offset as i32)) {
+                    months_vec.push(m);
+                }
+            }
+            if let (Some(first_m), Some(last_m)) = (months_vec.first(), months_vec.last()) {
+                let start_date = format!("{first_m}-01");
+                let end_date = format!("{last_m}-31");
+                let mut hist_stmt = conn.prepare_cached(
+                    "SELECT substr(t.posted_date, 1, 7) AS ym, SUM(t.amount_cents)
+                     FROM transactions t
+                     JOIN accounts a ON a.id = t.account_id
+                     LEFT JOIN categories c ON c.id = t.category_id
+                     WHERE a.is_hidden = 0
+                       AND (a.visibility = 'shared' OR a.owner_user_id = ?1)
+                       AND t.is_hidden = 0
+                       AND t.is_transfer = 0
+                       AND COALESCE(c.is_transfer, 0) = 0
+                       AND t.amount_cents > 0
+                       AND t.posted_date >= ?2
+                       AND t.posted_date <= ?3
+                     GROUP BY ym",
+                )?;
+                let by_ym: BTreeMap<String, i64> = hist_stmt
+                    .query_map(rusqlite::params![&user.id, &start_date, &end_date], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    })?
+                    .collect::<Result<BTreeMap<_, _>, _>>()?;
+                Some(
+                    months_vec
+                        .iter()
+                        .map(|m| by_ym.get(m).copied().unwrap_or(0))
+                        .collect(),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Ok(Json(CashFlowReport {
         month,
         income_cents,
@@ -236,6 +299,7 @@ async fn get_cash_flow(
         savings_rate_pct,
         income_sources,
         expense_groups,
+        income_history_cents,
     }))
 }
 

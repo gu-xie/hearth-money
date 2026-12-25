@@ -2607,6 +2607,10 @@ export const demoApi = {
     };
   },
 
+  async getAllConnectionLinks(): Promise<ConnectionAccountLinkInfo[]> {
+    return [];
+  },
+
   async getConnectionLinks(_id: string): Promise<ConnectionAccountLinkInfo[]> {
     return [];
   },
@@ -3045,10 +3049,14 @@ export const demoApi = {
     };
   },
 
-  async getCashFlow(month = CURRENT_MONTH): Promise<CashFlowReport> {
-    const hasMonthTxs = visibleTransactions().some((t) => t.posted_date.startsWith(month));
+  async getCashFlow(
+    month = CURRENT_MONTH,
+    opts?: { includeIncomeHistory?: number },
+  ): Promise<CashFlowReport> {
+    const visible = visibleTransactions();
+    const hasMonthTxs = visible.some((t) => t.posted_date.startsWith(month));
     const effectiveMonth = hasMonthTxs ? month : CURRENT_MONTH;
-    const txs = visibleTransactions().filter((t) => t.posted_date.startsWith(effectiveMonth) && !t.is_transfer);
+    const txs = visible.filter((t) => t.posted_date.startsWith(effectiveMonth) && !t.is_transfer);
     const catById = new Map(state.categories.map((c) => [c.id, c]));
 
     const incomeByCat = new Map<string, number>();
@@ -3075,6 +3083,30 @@ export const demoApi = {
     const netSavings = Math.max(0, incomeCents - expensesCents);
     const savingsRate = incomeCents > 0 ? Number(((netSavings / incomeCents) * 100).toFixed(1)) : 0;
 
+    let incomeHistoryCents: number[] | undefined;
+    if (opts?.includeIncomeHistory && opts.includeIncomeHistory > 0) {
+      const count = Math.min(24, Math.max(1, Math.floor(opts.includeIncomeHistory)));
+      const [yStr, mStr] = effectiveMonth.split("-");
+      const baseYear = Number(yStr);
+      const baseMonth = Number(mStr);
+      const months: string[] = [];
+      for (let offset = count - 1; offset >= 0; offset -= 1) {
+        const total = baseYear * 12 + (baseMonth - 1) - offset;
+        const y = Math.floor(total / 12);
+        const m = ((total % 12) + 12) % 12 + 1;
+        months.push(`${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}`);
+      }
+      const byMonth = new Map<string, number>();
+      for (const tx of visible) {
+        if (tx.is_transfer || tx.amount_cents <= 0) continue;
+        const cat = tx.category_id ? catById.get(tx.category_id) : undefined;
+        if (cat?.is_transfer) continue;
+        const ym = tx.posted_date.slice(0, 7);
+        byMonth.set(ym, (byMonth.get(ym) ?? 0) + tx.amount_cents);
+      }
+      incomeHistoryCents = months.map((m) => byMonth.get(m) ?? 0);
+    }
+
     return {
       month: effectiveMonth,
       income_cents: incomeCents,
@@ -3095,6 +3127,7 @@ export const demoApi = {
           amount_cents,
           kind: "expense",
         })),
+      ...(incomeHistoryCents ? { income_history_cents: incomeHistoryCents } : {}),
     };
   },
 
