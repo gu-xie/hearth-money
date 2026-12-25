@@ -3,7 +3,7 @@
 
 use crate::auth::AuthUser;
 use crate::db_helpers::{
-    load_visible_transactions, row_to_recurring, row_to_saved_report,
+    load_visible_transactions_without_tags, row_to_recurring, row_to_saved_report,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -265,7 +265,7 @@ async fn detect_recurring(
     AuthUser(user): AuthUser,
 ) -> ApiResult<Json<Vec<RecurringSeries>>> {
     let db = state.lock_db()?;
-    let txs = load_visible_transactions(db.conn(), &user.id)?;
+    let txs = load_visible_transactions_without_tags(db.conn(), &user.id)?;
     let detected = detect_recurring_series(&txs, Utc::now().date_naive());
 
     let tx_guard = db.conn().unchecked_transaction()?;

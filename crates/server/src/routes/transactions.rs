@@ -5,7 +5,7 @@ use crate::auth::AuthUser;
 use crate::categorize::{run_categorization_pipeline, CategorizeOptions, CategorizeSummary};
 use crate::db_helpers::{
     attach_tags_to_transactions, is_account_visible, load_visible_transaction_by_id,
-    record_op_log, row_to_transaction,
+    load_visible_transactions_by_ids, record_op_log, row_to_transaction,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -962,43 +962,54 @@ async fn bulk_update_transactions(
         None => None,
     };
 
+    // Deduplicate IDs while preserving caller order so duplicate IDs cannot corrupt `before_list`.
+    let mut seen_ids = std::collections::HashSet::with_capacity(req.ids.len());
+    let unique_ids: Vec<String> = req
+        .ids
+        .iter()
+        .filter(|id| seen_ids.insert((*id).clone()))
+        .cloned()
+        .collect();
+
     let tx_guard = db.conn().unchecked_transaction()?;
+    let mut visible_by_id = load_visible_transactions_by_ids(&tx_guard, &unique_ids, &user.id)?;
+    let mut updated_ids: Vec<String> = Vec::with_capacity(visible_by_id.len());
 
-    for id in &req.ids {
-        let Some(before) = load_visible_transaction_by_id(&tx_guard, id, &user.id)? else {
-            continue;
-        };
-        let mut after = before.clone();
-        if let Some(reviewed) = req.is_reviewed {
-            after.is_reviewed = reviewed;
-        }
-        if let Some(ref cat_opt) = req.category_id {
-            after.category_id = cat_opt.clone();
-            after.user_locked_category = after.category_id.is_some();
-            match cat_is_transfer {
-                Some(true) => after.is_transfer = true,
-                Some(false) if after.transfer_pair_id.is_none() => after.is_transfer = false,
-                None if after.category_id.is_none() && after.transfer_pair_id.is_none() => {
-                    after.is_transfer = false;
-                }
-                _ => {}
+    {
+        let mut update_stmt = tx_guard.prepare_cached(
+            "UPDATE transactions
+             SET is_reviewed = ?1, category_id = ?2, merchant_name = ?3,
+                 is_transfer = ?4, user_locked_category = ?5, updated_at = ?6
+             WHERE id = ?7",
+        )?;
+        for id in &unique_ids {
+            let Some(before) = visible_by_id.remove(id) else {
+                continue;
+            };
+            let mut after = before.clone();
+            if let Some(reviewed) = req.is_reviewed {
+                after.is_reviewed = reviewed;
             }
-        }
-        if let Some(ref merchant) = trimmed_merchant {
-            after.merchant_name = merchant.clone();
-        }
-        if let Some(ref tags) = req.tag_ids {
-            after.tag_ids = tags.clone();
-        }
+            if let Some(ref cat_opt) = req.category_id {
+                after.category_id = cat_opt.clone();
+                after.user_locked_category = after.category_id.is_some();
+                match cat_is_transfer {
+                    Some(true) => after.is_transfer = true,
+                    Some(false) if after.transfer_pair_id.is_none() => after.is_transfer = false,
+                    None if after.category_id.is_none() && after.transfer_pair_id.is_none() => {
+                        after.is_transfer = false;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ref merchant) = trimmed_merchant {
+                after.merchant_name = merchant.clone();
+            }
+            if let Some(ref tags) = req.tag_ids {
+                after.tag_ids = tags.clone();
+            }
 
-        tx_guard
-            .prepare_cached(
-                "UPDATE transactions
-                 SET is_reviewed = ?1, category_id = ?2, merchant_name = ?3,
-                     is_transfer = ?4, user_locked_category = ?5, updated_at = ?6
-                 WHERE id = ?7",
-            )?
-            .execute(rusqlite::params![
+            update_stmt.execute(rusqlite::params![
                 i32::from(after.is_reviewed),
                 after.category_id,
                 after.merchant_name,
@@ -1007,10 +1018,36 @@ async fn bulk_update_transactions(
                 now,
                 after.id,
             ])?;
-        if req.tag_ids.is_some() {
-            replace_transaction_tags(&tx_guard, &after.id, &after.tag_ids)?;
+            updated_ids.push(after.id);
+            before_list.push(before);
         }
-        before_list.push(before);
+    }
+
+    if let Some(ref tags) = req.tag_ids {
+        if !updated_ids.is_empty() {
+            for chunk in updated_ids.chunks(499) {
+                let placeholders = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "DELETE FROM transaction_tags WHERE transaction_id IN ({placeholders})"
+                );
+                tx_guard.execute(
+                    &sql,
+                    rusqlite::params_from_iter(chunk.iter().map(String::as_str)),
+                )?;
+            }
+            if !tags.is_empty() {
+                let mut ins_stmt = tx_guard.prepare_cached(
+                    "INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id) VALUES (?1, ?2)",
+                )?;
+                for tx_id in &updated_ids {
+                    for tag_id in tags {
+                        ins_stmt.execute(rusqlite::params![tx_id, tag_id])?;
+                    }
+                }
+            }
+        }
     }
 
     let count = before_list.len();
@@ -1084,7 +1121,8 @@ async fn undo_last_operation(
     AuthUser(user): AuthUser,
 ) -> ApiResult<Json<UndoResponse>> {
     let db = state.lock_db()?;
-    let conn = db.conn();
+    let tx_guard = db.conn().unchecked_transaction()?;
+    let conn: &Connection = &tx_guard;
 
     struct OpLogRow {
         id: String,
@@ -1151,9 +1189,8 @@ async fn undo_last_operation(
                 let prev_list: Vec<Transaction> = serde_json::from_str(&raw)?;
                 // H99: Revalidate current account visibility across all surviving rows BEFORE
                 // applying any mutation so a newly private account is never partially mutated.
-                for prev in &prev_list {
-                    ensure_transaction_undo_authorized(conn, &prev.id, &user.id)?;
-                }
+                let ids: Vec<&str> = prev_list.iter().map(|p| p.id.as_str()).collect();
+                ensure_transactions_undo_authorized_batch(conn, &ids, &user.id)?;
                 let mut n = 0;
                 for prev in &prev_list {
                     n += usize::from(restore_transaction_fields(conn, prev, &user.id)?);
@@ -1178,13 +1215,15 @@ async fn undo_last_operation(
                 .transpose()?;
             // H99: Revalidate current account visibility for parent and all split children
             // before deleting any child rows or restoring the parent.
-            ensure_transaction_undo_authorized(conn, &entity_id, &user.id)?;
+            let mut auth_ids: Vec<&str> = Vec::with_capacity(child_ids.len() + 2);
+            auth_ids.push(entity_id.as_str());
             if let Some(ref parent) = parent_opt {
-                ensure_transaction_undo_authorized(conn, &parent.id, &user.id)?;
+                auth_ids.push(parent.id.as_str());
             }
             for cid in &child_ids {
-                ensure_transaction_undo_authorized(conn, cid, &user.id)?;
+                auth_ids.push(cid.as_str());
             }
+            ensure_transactions_undo_authorized_batch(conn, &auth_ids, &user.id)?;
             for cid in &child_ids {
                 conn.execute(
                     "DELETE FROM transactions
@@ -1473,6 +1512,7 @@ async fn undo_last_operation(
         "UPDATE op_log SET undone_at = ?1 WHERE id = ?2",
         rusqlite::params![now, op_id],
     )?;
+    tx_guard.commit()?;
 
     Ok(Json(UndoResponse {
         undone: true,
@@ -1481,15 +1521,50 @@ async fn undo_last_operation(
 }
 
 fn replace_transaction_tags(conn: &Connection, tx_id: &str, tag_ids: &[String]) -> ApiResult<()> {
-    conn.execute(
-        "DELETE FROM transaction_tags WHERE transaction_id = ?1",
-        [tx_id],
-    )?;
-    for tag_id in tag_ids {
-        conn.execute(
+    conn.prepare_cached("DELETE FROM transaction_tags WHERE transaction_id = ?1")?
+        .execute([tx_id])?;
+    if !tag_ids.is_empty() {
+        let mut stmt = conn.prepare_cached(
             "INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id) VALUES (?1, ?2)",
-            rusqlite::params![tx_id, tag_id],
         )?;
+        for tag_id in tag_ids {
+            stmt.execute(rusqlite::params![tx_id, tag_id])?;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_transactions_undo_authorized_batch(
+    conn: &Connection,
+    tx_ids: &[&str],
+    user_id: &str,
+) -> ApiResult<()> {
+    if tx_ids.is_empty() {
+        return Ok(());
+    }
+    for chunk in tx_ids.chunks(499) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM transactions t
+                JOIN accounts a ON a.id = t.account_id
+                WHERE a.visibility = 'private' AND a.owner_user_id != ?
+                  AND t.id IN ({placeholders})
+             )"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let params = rusqlite::params_from_iter(
+            std::iter::once(user_id).chain(chunk.iter().copied()),
+        );
+        let forbidden: bool = stmt.query_row(params, |r| r.get(0))?;
+        if forbidden {
+            return Err(ApiError::forbidden(
+                "Cannot undo an operation on another household member's private account.",
+            ));
+        }
     }
     Ok(())
 }
@@ -1500,14 +1575,13 @@ fn ensure_transaction_undo_authorized(
     user_id: &str,
 ) -> ApiResult<()> {
     let owner_vis: Option<(String, String)> = conn
-        .query_row(
+        .prepare_cached(
             "SELECT a.visibility, a.owner_user_id
              FROM transactions t
              JOIN accounts a ON a.id = t.account_id
              WHERE t.id = ?1",
-            [tx_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        )?
+        .query_row([tx_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     if let Some((vis, owner_id)) = owner_vis {
         if vis == "private" && owner_id != user_id {
@@ -1528,22 +1602,24 @@ fn restore_transaction_fields(
     // newly split bank parents alone while still undoing the rest of the edit.
     // Restore manual `is_transfer` when the row is not currently linked via `transfer_pair_id` (M48).
     // H99: Always enforce current account visibility inside the UPDATE itself.
-    let changed = conn.execute(
-        "UPDATE transactions
-         SET category_id = ?1, merchant_name = ?2, notes = ?3,
-             is_reviewed = ?4, is_hidden = ?5, user_locked_category = ?6,
-             is_transfer = CASE WHEN transfer_pair_id IS NULL THEN ?7 ELSE is_transfer END,
-             updated_at = ?8
-         WHERE id = ?9
-           AND EXISTS (
-               SELECT 1 FROM accounts a
-               WHERE a.id = transactions.account_id
-                 AND (a.visibility = 'shared' OR a.owner_user_id = ?10)
-           )
-           AND (?5 OR NOT EXISTS (
-               SELECT 1 FROM transactions child WHERE child.parent_transaction_id = ?9
-           ))",
-        rusqlite::params![
+    let changed = conn
+        .prepare_cached(
+            "UPDATE transactions
+             SET category_id = ?1, merchant_name = ?2, notes = ?3,
+                 is_reviewed = ?4, is_hidden = ?5, user_locked_category = ?6,
+                 is_transfer = CASE WHEN transfer_pair_id IS NULL THEN ?7 ELSE is_transfer END,
+                 updated_at = ?8
+             WHERE id = ?9
+               AND EXISTS (
+                   SELECT 1 FROM accounts a
+                   WHERE a.id = transactions.account_id
+                     AND (a.visibility = 'shared' OR a.owner_user_id = ?10)
+               )
+               AND (?5 OR NOT EXISTS (
+                   SELECT 1 FROM transactions child WHERE child.parent_transaction_id = ?9
+               ))",
+        )?
+        .execute(rusqlite::params![
             tx.category_id,
             tx.merchant_name,
             tx.notes,
@@ -1554,8 +1630,7 @@ fn restore_transaction_fields(
             Utc::now().to_rfc3339(),
             tx.id,
             user_id,
-        ],
-    )?;
+        ])?;
     if changed > 0 {
         replace_transaction_tags(conn, &tx.id, &tx.tag_ids)?;
     }
@@ -1621,7 +1696,14 @@ pub(super) fn insert_transaction_row(conn: &Connection, tx: &Transaction) -> Api
             tx.payment_channel,
         ],
     )?;
-    replace_transaction_tags(conn, &tx.id, &tx.tag_ids)?;
+    if !tx.tag_ids.is_empty() {
+        let mut stmt = conn.prepare_cached(
+            "INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id) VALUES (?1, ?2)",
+        )?;
+        for tag_id in &tx.tag_ids {
+            stmt.execute(rusqlite::params![&tx.id, tag_id])?;
+        }
+    }
     Ok(())
 }
 

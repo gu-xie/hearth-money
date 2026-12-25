@@ -4,8 +4,9 @@
 use crate::auth::AuthUser;
 use crate::db_helpers::{
     load_all_categories, load_all_rules,
-    load_visible_transactions_including_hidden_accounts, require_admin, row_to_account,
-    row_to_recurring, row_to_tag, seed_default_categories_if_empty,
+    load_visible_transactions_including_hidden_accounts,
+    load_visible_transactions_including_hidden_accounts_without_tags, require_admin,
+    row_to_account, row_to_recurring, row_to_tag, seed_default_categories_if_empty,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -411,7 +412,8 @@ async fn export_csv(
             })?
             .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
 
-        let txs = load_visible_transactions_including_hidden_accounts(conn, &user.id)?;
+        let txs =
+            load_visible_transactions_including_hidden_accounts_without_tags(conn, &user.id)?;
         (cat_map, acct_map, txs)
     };
     let csv_body = {

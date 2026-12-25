@@ -353,20 +353,35 @@ pub fn load_visible_transactions(
     conn: &Connection,
     user_id: &str,
 ) -> ApiResult<Vec<Transaction>> {
-    load_visible_transactions_with_options(conn, user_id, false)
+    load_visible_transactions_with_options(conn, user_id, false, true)
+}
+
+pub fn load_visible_transactions_without_tags(
+    conn: &Connection,
+    user_id: &str,
+) -> ApiResult<Vec<Transaction>> {
+    load_visible_transactions_with_options(conn, user_id, false, false)
 }
 
 pub fn load_visible_transactions_including_hidden_accounts(
     conn: &Connection,
     user_id: &str,
 ) -> ApiResult<Vec<Transaction>> {
-    load_visible_transactions_with_options(conn, user_id, true)
+    load_visible_transactions_with_options(conn, user_id, true, true)
+}
+
+pub fn load_visible_transactions_including_hidden_accounts_without_tags(
+    conn: &Connection,
+    user_id: &str,
+) -> ApiResult<Vec<Transaction>> {
+    load_visible_transactions_with_options(conn, user_id, true, false)
 }
 
 fn load_visible_transactions_with_options(
     conn: &Connection,
     user_id: &str,
     include_hidden_accounts: bool,
+    include_tags: bool,
 ) -> ApiResult<Vec<Transaction>> {
     let sql = if include_hidden_accounts {
         "SELECT t.id, t.account_id, t.external_id, t.fingerprint, t.posted_date,
@@ -395,12 +410,86 @@ fn load_visible_transactions_with_options(
          WHERE a.is_hidden = 0 AND (a.visibility = 'shared' OR a.owner_user_id = ?1)
          ORDER BY t.posted_date DESC, t.created_at DESC"
     };
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let mut txs = stmt
         .query_map([user_id], row_to_transaction)?
         .collect::<Result<Vec<_>, _>>()?;
-    attach_tags_to_visible_transactions(conn, user_id, &mut txs)?;
+    if include_tags && !txs.is_empty() {
+        // Full-ledger loads use a single O(1) visibility-scoped tag query rather than
+        // ceil(N/499) chunked IN(...) queries.
+        let tag_sql = if include_hidden_accounts {
+            "SELECT tt.transaction_id, tt.tag_id
+             FROM transaction_tags tt
+             JOIN transactions t ON t.id = tt.transaction_id
+             JOIN accounts a ON a.id = t.account_id
+             WHERE a.visibility = 'shared' OR a.owner_user_id = ?1"
+        } else {
+            "SELECT tt.transaction_id, tt.tag_id
+             FROM transaction_tags tt
+             JOIN transactions t ON t.id = tt.transaction_id
+             JOIN accounts a ON a.id = t.account_id
+             WHERE a.is_hidden = 0 AND (a.visibility = 'shared' OR a.owner_user_id = ?1)"
+        };
+        let mut tag_stmt = conn.prepare_cached(tag_sql)?;
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        let pairs = tag_stmt
+            .query_map([user_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (tx_id, tag_id) in pairs {
+            map.entry(tx_id).or_default().push(tag_id);
+        }
+        for tx in &mut txs {
+            if let Some(tags) = map.remove(&tx.id) {
+                tx.tag_ids = tags;
+            }
+        }
+    }
     Ok(txs)
+}
+
+/// Batch-loads visible transactions by ID (preserving the same visibility rules as
+/// `load_visible_transaction_by_id`, including hidden accounts owned by or shared with `user_id`).
+pub fn load_visible_transactions_by_ids(
+    conn: &Connection,
+    tx_ids: &[String],
+    user_id: &str,
+) -> ApiResult<HashMap<String, Transaction>> {
+    if tx_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    const CHUNK_SIZE: usize = 499;
+    let mut txs: Vec<Transaction> = Vec::with_capacity(tx_ids.len());
+    for chunk in tx_ids.chunks(CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT t.id, t.account_id, t.external_id, t.fingerprint, t.posted_date,
+                    t.authorized_date, t.amount_cents, t.currency, t.raw_name, t.merchant_name,
+                    t.category_id, t.notes, t.is_pending, t.is_reviewed, t.is_hidden,
+                    t.is_transfer, t.transfer_pair_id, t.parent_transaction_id,
+                    t.ai_confidence, t.ai_provider_id, t.ai_suggested_category_id,
+                    t.user_locked_category, t.created_at, t.updated_at,
+                    t.ai_scores_json, t.ai_privacy_scope, t.ai_latency_ms,
+                    t.provider_category, t.payment_channel
+             FROM transactions t
+             JOIN accounts a ON a.id = t.account_id
+             WHERE (a.visibility = 'shared' OR a.owner_user_id = ?)
+               AND t.id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let params = rusqlite::params_from_iter(
+            std::iter::once(user_id).chain(chunk.iter().map(String::as_str)),
+        );
+        let rows = stmt
+            .query_map(params, row_to_transaction)?
+            .collect::<Result<Vec<_>, _>>()?;
+        txs.extend(rows);
+    }
+    attach_tags_to_transactions(conn, &mut txs)?;
+    Ok(txs.into_iter().map(|t| (t.id.clone(), t)).collect())
 }
 
 pub fn load_visible_transaction_by_id(

@@ -2,7 +2,8 @@
 
 use crate::auth::AuthUser;
 use crate::db_helpers::{
-    load_all_rules, load_visible_transactions, record_op_log, row_to_rule,
+    load_all_rules, load_visible_transactions, load_visible_transactions_without_tags,
+    record_op_log, row_to_rule,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -221,7 +222,7 @@ async fn dry_run_rule(
     Json(req): Json<DryRunRequest>,
 ) -> ApiResult<Json<RuleDryRunResult>> {
     let db = state.lock_db()?;
-    let txs = load_visible_transactions(db.conn(), &user.id)?;
+    let txs = load_visible_transactions_without_tags(db.conn(), &user.id)?;
     let now = Utc::now().to_rfc3339();
     let candidate = Rule {
         id: "dry-run".to_string(),
