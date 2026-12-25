@@ -471,10 +471,13 @@ export const AccountsPage: React.FC = () => {
     try {
       const updated = await api.updateAccount(acct.id, { name: cleaned });
       bumpDomainEpoch("accounts");
-      setAccounts((prev) => prev.map((a) => (a.id === acct.id ? updated : a)));
-      invalidateCache(["accounts", "transactions"]);
+      setAccounts((prev) => {
+        const next = prev.map((a) => (a.id === acct.id ? updated : a));
+        setCached(CACHE_KEYS.accounts, next);
+        return next;
+      });
+      invalidateCache(["transactions"]);
       setEditingNameId(null);
-      triggerRefresh();
       pushToast(`Renamed account to ${updated.name}`);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to rename account");
@@ -489,10 +492,13 @@ export const AccountsPage: React.FC = () => {
     try {
       const updated = await api.updateAccount(acct.id, { reset_name: true });
       bumpDomainEpoch("accounts");
-      setAccounts((prev) => prev.map((a) => (a.id === acct.id ? updated : a)));
-      invalidateCache(["accounts", "transactions"]);
+      setAccounts((prev) => {
+        const next = prev.map((a) => (a.id === acct.id ? updated : a));
+        setCached(CACHE_KEYS.accounts, next);
+        return next;
+      });
+      invalidateCache(["transactions"]);
       setEditingNameId(null);
-      triggerRefresh();
       pushToast(`Restored bank name: ${updated.name}`);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to restore bank name");
@@ -523,10 +529,15 @@ export const AccountsPage: React.FC = () => {
     const nextCents = Math.round(signed * 100);
     setSavingBalance(true);
     try {
-      await api.updateAccount(acct.id, { current_balance_cents: nextCents });
-      invalidateCache(["net-worth:", "accounts"]);
+      const updated = await api.updateAccount(acct.id, { current_balance_cents: nextCents });
+      bumpDomainEpoch("accounts");
+      setAccounts((prev) => {
+        const next = prev.map((a) => (a.id === acct.id ? updated : a));
+        setCached(CACHE_KEYS.accounts, next);
+        return next;
+      });
+      invalidateCache(["net-worth:"]);
       setEditingBalanceId(null);
-      triggerRefresh();
       pushToast(
         privacyBlur
           ? `Updated ${acct.name} balance`
@@ -543,10 +554,18 @@ export const AccountsPage: React.FC = () => {
     if (nextType === acct.account_type || savingTypeId === acct.id) return;
     setSavingTypeId(acct.id);
     try {
-      await api.updateAccount(acct.id, { account_type: nextType });
+      const updated = await api.updateAccount(acct.id, { account_type: nextType });
+      bumpDomainEpoch("accounts");
+      setAccounts((prev) => {
+        const next = prev.map((a) => (a.id === acct.id ? updated : a));
+        setCached(CACHE_KEYS.accounts, next);
+        return next;
+      });
       setTypeSuggestions((prev) => prev.filter((s) => s.account_id !== acct.id));
-      invalidateCache(["net-worth:", "accounts", "cash-flow:", "spend-pulse:"]);
-      triggerRefresh();
+      invalidateCache(["net-worth:", "cash-flow:", "spend-pulse:"]);
+      if (assetIndex?.assets.some((a) => a.loan_id === acct.id)) {
+        void api.getAssets().then(setAssetIndex).catch(() => {});
+      }
       pushToast(`Updated ${acct.name} to ${formatAccountTypeLabel(nextType)}`);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to update account type");
@@ -589,10 +608,18 @@ export const AccountsPage: React.FC = () => {
     if (savingTypeId === sug.account_id || acceptingAllTypes) return;
     setSavingTypeId(sug.account_id);
     try {
-      await api.updateAccount(sug.account_id, { account_type: sug.suggested_type });
+      const updated = await api.updateAccount(sug.account_id, { account_type: sug.suggested_type });
+      bumpDomainEpoch("accounts");
+      setAccounts((prev) => {
+        const next = prev.map((a) => (a.id === sug.account_id ? updated : a));
+        setCached(CACHE_KEYS.accounts, next);
+        return next;
+      });
       setTypeSuggestions((prev) => prev.filter((s) => s.account_id !== sug.account_id));
-      invalidateCache(["net-worth:", "accounts", "cash-flow:", "spend-pulse:"]);
-      triggerRefresh();
+      invalidateCache(["net-worth:", "cash-flow:", "spend-pulse:"]);
+      if (assetIndex?.assets.some((a) => a.loan_id === sug.account_id)) {
+        void api.getAssets().then(setAssetIndex).catch(() => {});
+      }
       pushToast(`Updated ${sug.account_name} to ${formatAccountTypeLabel(sug.suggested_type)}`);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to update account type");

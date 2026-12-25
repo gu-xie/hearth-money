@@ -150,7 +150,7 @@ function formatRangeSpan(startYm: string, endYm: string): string {
 }
 
 export const ReportsPage: React.FC = () => {
-  const { refreshTick, triggerRefresh, pushToast, navigateToTransactions, isWritable, pendingNetWorthHistory } = useApp();
+  const { refreshTick, pushToast, navigateToTransactions, isWritable, pendingNetWorthHistory } = useApp();
   const blurred = usePrivacyBlurOptional();
   const nwLayout = useChartLayout();
   const ieLayout = useChartLayout();
@@ -764,13 +764,17 @@ export const ReportsPage: React.FC = () => {
     };
     setSavingReport(true);
     try {
-      await api.createSavedReport({
+      const created = await api.createSavedReport({
         name: newReportName.trim(),
         report_type: "custom_cash_flow",
         query_json: JSON.stringify(query),
       });
+      setSavedReports((prev) => {
+        const next = [created, ...prev.filter((r) => r.id !== created.id)];
+        setCached(CACHE_KEYS.savedReports, next);
+        return next;
+      });
       setNewReportName("");
-      triggerRefresh();
       pushToast("Saved custom report");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to save report");
@@ -826,7 +830,11 @@ export const ReportsPage: React.FC = () => {
       await api.deleteSavedReport(rep.id);
       if (activeSavedId === rep.id) setActiveSavedId(null);
       setConfirmDeleteReportId(null);
-      triggerRefresh();
+      setSavedReports((prev) => {
+        const next = prev.filter((r) => r.id !== rep.id);
+        setCached(CACHE_KEYS.savedReports, next);
+        return next;
+      });
       pushToast(`Deleted saved report "${rep.name}"`);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to delete report");

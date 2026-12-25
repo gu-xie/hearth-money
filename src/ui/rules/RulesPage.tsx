@@ -321,17 +321,22 @@ export const RulesPage: React.FC = () => {
     setSaving(true);
     try {
       if (editingRuleId) {
-        await api.updateRule(editingRuleId, {
+        const updated = await api.updateRule(editingRuleId, {
           name: finalName,
           conditions: currentConditions,
           actions: actionsPayload,
         });
+        bumpDomainEpoch("rules");
+        setRules((prev) => {
+          const next = prev.map((r) => (r.id === updated.id ? updated : r));
+          setCached(CACHE_KEYS.rules, next);
+          return next;
+        });
         resetBuilder();
-        triggerRefresh();
         pushToast(`Updated rule "${finalName}"`);
       } else {
         const nextPriority = rules.reduce((max, r) => Math.max(max, r.priority), 0) + 10;
-        await api.createRule({
+        const created = await api.createRule({
           name: finalName,
           priority: nextPriority,
           is_enabled: true,
@@ -339,8 +344,13 @@ export const RulesPage: React.FC = () => {
           actions: actionsPayload,
           stop_processing: true,
         });
+        bumpDomainEpoch("rules");
+        setRules((prev) => {
+          const next = [...prev, created].sort((a, b) => a.priority - b.priority);
+          setCached(CACHE_KEYS.rules, next);
+          return next;
+        });
         resetBuilder();
-        triggerRefresh();
         pushToast(`Saved deterministic rule "${finalName}"`);
       }
     } catch (err) {
@@ -453,9 +463,14 @@ export const RulesPage: React.FC = () => {
     setDeletingId(id);
     try {
       await api.deleteRule(id);
+      bumpDomainEpoch("rules");
+      setRules((prev) => {
+        const next = prev.filter((r) => r.id !== id);
+        setCached(CACHE_KEYS.rules, next);
+        return next;
+      });
       if (editingRuleId === id) resetBuilder();
       setConfirmDeleteId(null);
-      triggerRefresh();
       pushToast("Deleted rule");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to delete rule");

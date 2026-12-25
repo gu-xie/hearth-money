@@ -64,7 +64,7 @@ function getTodayLocalIso(): string {
 }
 
 export const RecurringPage: React.FC = () => {
-  const { refreshTick, triggerRefresh, pushToast, navigateToTransactions, privacyBlur, demoMode, isWritable } = useApp();
+  const { refreshTick, pushToast, navigateToTransactions, privacyBlur, demoMode, isWritable } = useApp();
   const [series, setSeries] = useState<RecurringSeries[]>(
     () => getCached<RecurringSeries[]>(CACHE_KEYS.recurring) ?? [],
   );
@@ -101,8 +101,9 @@ export const RecurringPage: React.FC = () => {
     setDetecting(true);
     try {
       const detected = await api.detectRecurring();
-      setSeries(detected);
-      triggerRefresh();
+      const refreshed = await api.getRecurring().catch(() => detected);
+      setCached(CACHE_KEYS.recurring, refreshed);
+      setSeries(refreshed);
       pushToast(`Detected ${detected.length} recurring ${detected.length === 1 ? "bill" : "bills"}`);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Failed to re-detect recurring bills");
