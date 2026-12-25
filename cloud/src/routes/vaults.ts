@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { randomHex, sha256Hex } from "../crypto";
+import { releaseStoreDb } from "../db";
 import { CloudVaultPairingForbiddenError, ExistingPrimaryVaultError } from "../store";
 import { generatePairingCode, normalizePairingCode } from "../tunnelProtocol";
 import type { VaultAuthContext, VaultOs } from "../types";
@@ -203,6 +204,7 @@ export function createVaultsRouter(releaseFetch?: ReleaseFetch) {
 
     // Disconnect any previous primary vault tunnel cleanly.
     if (c.env?.VAULT_RELAY) {
+      await releaseStoreDb(c.get("store"));
       const stub = c.env.VAULT_RELAY.get(c.env.VAULT_RELAY.idFromName(session.household.id));
       await stub.fetch("https://vault-relay.internal/disconnect").catch(() => {});
     }
@@ -213,8 +215,9 @@ export function createVaultsRouter(releaseFetch?: ReleaseFetch) {
   router.get("/", requireSession, async (c) => {
     const session = c.get("session")!;
     const forceRefresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+    const store = c.get("store");
     const [vaults, relayStatus, latestRelease] = await Promise.all([
-      c.get("store").listHouseholdVaults(session.household.id),
+      store.listHouseholdVaults(session.household.id).finally(() => releaseStoreDb(store)),
       (async (): Promise<{
         connected: boolean;
         app_version: string | null;
@@ -297,6 +300,7 @@ export function createVaultsRouter(releaseFetch?: ReleaseFetch) {
       );
     }
 
+    await releaseStoreDb(c.get("store"));
     const stub = c.env.VAULT_RELAY.get(c.env.VAULT_RELAY.idFromName(session.household.id));
     let statusData: {
       connected?: boolean;
@@ -355,6 +359,7 @@ export function createVaultsRouter(releaseFetch?: ReleaseFetch) {
     }
     await c.get("store").revokeVault(auth.household.id, auth.vault.id);
     if (c.env?.VAULT_RELAY) {
+      await releaseStoreDb(c.get("store"));
       const stub = c.env.VAULT_RELAY.get(c.env.VAULT_RELAY.idFromName(auth.household.id));
       await stub.fetch("https://vault-relay.internal/disconnect").catch(() => {});
     }
@@ -372,6 +377,7 @@ export function createVaultsRouter(releaseFetch?: ReleaseFetch) {
       return c.json({ error: "active vault not found" }, 404);
     }
     if (c.env?.VAULT_RELAY) {
+      await releaseStoreDb(c.get("store"));
       const stub = c.env.VAULT_RELAY.get(c.env.VAULT_RELAY.idFromName(session.household.id));
       await stub.fetch("https://vault-relay.internal/disconnect").catch(() => {});
     }
@@ -395,6 +401,7 @@ export function createVaultTunnelRouter() {
     const vaultVersion =
       c.req.header("x-hearth-vault-version")?.trim().slice(0, 32) || undefined;
     await c.get("store").touchVaultLastSeen(auth.vault.id, vaultVersion);
+    await releaseStoreDb(c.get("store"));
     const stub = c.env.VAULT_RELAY.get(c.env.VAULT_RELAY.idFromName(auth.household.id));
     return stub.fetch(
       new Request("https://vault-relay.internal/tunnel/connect", {

@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { createApp } from "../app";
-import { resolveConnectionString } from "../db";
+import { resolveConnectionString, withDbClient, type ClosableDbClient } from "../db";
 import { STRICT_CSP, urlToOriginTriple } from "../security";
 import type { DbExecutor, Env } from "../types";
 
@@ -239,5 +239,58 @@ describe("Database connection resolution & control-plane schema", () => {
     const binding = hyperdrive.find((entry) => entry.binding === "HYPERDRIVE");
     expect(binding).toBeDefined();
     expect(binding?.id).toMatch(/^[a-f0-9]{32}$/);
+  });
+
+  it("defers Postgres connect on zero-query routes, deduplicates concurrent connects, and supports early release", async () => {
+    let connectCount = 0;
+    let endCount = 0;
+    let queryCount = 0;
+    const makeFakeClient = (): ClosableDbClient => {
+      let connected = false;
+      return {
+        async connect() {
+          if (connected) throw new Error("Client has already been connected");
+          connectCount += 1;
+          await new Promise((r) => setTimeout(r, 5));
+          connected = true;
+        },
+        async query() {
+          if (!connected) throw new Error("not connected");
+          queryCount += 1;
+          return { rows: [], rowCount: 0 };
+        },
+        async end() {
+          endCount += 1;
+          connected = false;
+        },
+      };
+    };
+
+    const env = makeEnv({ DATABASE_URL: "postgres://local/test" });
+
+    // 1. Zero queries -> never connects or closes.
+    await withDbClient(env, async () => "noop", makeFakeClient);
+    expect(connectCount).toBe(0);
+    expect(endCount).toBe(0);
+
+    // 2. Concurrent queries share a single connect(), early release closes before I/O, and later queries reconnect.
+    await withDbClient(
+      env,
+      async (db) => {
+        await Promise.all([db.query("SELECT 1"), db.query("SELECT 2")]);
+        expect(connectCount).toBe(1);
+        expect(queryCount).toBe(2);
+        expect(endCount).toBe(0);
+
+        await db.release();
+        expect(endCount).toBe(1);
+
+        await db.query("SELECT 3");
+        expect(connectCount).toBe(2);
+        expect(queryCount).toBe(3);
+      },
+      makeFakeClient,
+    );
+    expect(endCount).toBe(2);
   });
 });

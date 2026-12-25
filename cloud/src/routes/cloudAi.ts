@@ -1,4 +1,5 @@
 import { Hono, type Context } from "hono";
+import { releaseStoreDb } from "../db";
 import { computeEntitlement } from "../entitlements";
 import type { Env } from "../types";
 import type { AppEnv } from "./auth";
@@ -72,6 +73,8 @@ export function createCloudAiRouter(upstreamFetch: UpstreamFetch = fetch) {
         429,
       );
     }
+
+    await releaseStoreDb(c.get("store"));
 
     const bodyText = await c.req.text();
     const headers: Record<string, string> = {

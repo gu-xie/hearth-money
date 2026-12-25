@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { isValidEmail, normalizeEmail } from "../crypto";
+import { releaseStoreDb } from "../db";
 import { buildHouseholdInviteMessage } from "../email";
 import { enforceWritableEntitlement } from "../entitlements";
 import type { EmailSender, Env, HouseholdRole } from "../types";
@@ -96,6 +97,7 @@ export function createHouseholdRouter(getEmailSender: (env?: Env) => EmailSender
       throw err;
     }
 
+    await releaseStoreDb(store);
     const publicUrl = c.env?.PUBLIC_URL?.trim() || "https://hearthmoney.app";
     await getEmailSender(c.env).sendHouseholdInvite({
       to: email,

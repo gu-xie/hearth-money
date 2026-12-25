@@ -1,5 +1,6 @@
 import { Hono, type MiddlewareHandler } from "hono";
 import { isValidEmail, normalizeEmail } from "../crypto";
+import { releaseStoreDb } from "../db";
 import { buildPlatformInviteMessage } from "../email";
 import type { EmailSender, Env } from "../types";
 import type { AppEnv } from "./auth";
@@ -60,6 +61,7 @@ export function createAdminRouter(getEmailSender: (env?: Env) => EmailSender) {
       note,
     });
 
+    await releaseStoreDb(store);
     const publicUrl = c.env?.PUBLIC_URL?.trim() || "https://hearthmoney.app";
     await getEmailSender(c.env).sendPlatformInvite({
       to: invite.email,
@@ -127,6 +129,7 @@ export function createAdminRouter(getEmailSender: (env?: Env) => EmailSender) {
     });
     await store.markWaitlistApprovedByEmail(email);
 
+    await releaseStoreDb(store);
     const publicUrl = c.env?.PUBLIC_URL?.trim() || "https://hearthmoney.app";
     await getEmailSender(c.env).sendPlatformInvite({
       to: email,

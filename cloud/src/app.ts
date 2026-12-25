@@ -1,6 +1,11 @@
 import { Hono, type MiddlewareHandler } from "hono";
 import { defaultGoogleOAuthClient } from "./crypto";
-import { probeDatabase, resolveConnectionString, withDbClient } from "./db";
+import {
+  probeDatabase,
+  registerStoreReleaser,
+  resolveConnectionString,
+  withDbClient,
+} from "./db";
 import { resolveEmailSender } from "./email";
 import { enforceWritableEntitlement } from "./entitlements";
 import { createAdminRouter } from "./routes/admin";
@@ -129,7 +134,9 @@ export function createApp(options: CreateAppOptions = {}) {
       return c.json({ error: "control plane database is not configured" }, 503);
     }
     return withDbClient(c.env ?? {}, async (db) => {
-      c.set("store", new PostgresControlPlaneStore(db));
+      const store = new PostgresControlPlaneStore(db);
+      registerStoreReleaser(store, () => db.release());
+      c.set("store", store);
       await next();
     });
   };
