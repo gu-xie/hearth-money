@@ -13,6 +13,7 @@ import {
   METADATA_CACHE_TTL_MS,
   setCached,
   trackLocalMutation,
+  withSuppressedSseEcho,
 } from "../../state/dataCache";
 import { Icon } from "../shared/Icon";
 import { KeyboardHint } from "../shared/KeyboardHint";
@@ -941,10 +942,12 @@ export const TransactionsPage: React.FC = () => {
     if (categorizing) return;
     setCategorizing(true);
     try {
-      const res = await api.categorizeTransactions({
-        recategorize_suggested: retrySuggestions,
-        detect_transfers: true,
-      });
+      const res = await withSuppressedSseEcho("categorization_completed", () =>
+        api.categorizeTransactions({
+          recategorize_suggested: retrySuggestions,
+          detect_transfers: true,
+        }),
+      );
       invalidateCache(["transactions:", "accounts", "categories", ...ANALYTICS_CACHE_PREFIXES]);
       triggerRefresh();
       const autoApplied =

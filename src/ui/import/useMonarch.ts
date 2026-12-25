@@ -7,7 +7,7 @@ import { dict, proposedInput, reviewKey, setOwn, stripAutoFilledEvidence } from 
 import type { Connection, SyncSettings } from "../../contracts/types";
 import { SAMPLE_MONARCH_CSV } from "../../demo/sampleMonarchCsv";
 import { useApp } from "../../state/AppContext";
-import { clearDataCache } from "../../state/dataCache";
+import { invalidateCache, withSuppressedSseEcho } from "../../state/dataCache";
 import { readMonarchFiles, validateBatch } from "./files";
 
 export type Step = MonarchStep | "done";
@@ -593,11 +593,13 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
     onSaving(true);
     setError("");
     try {
-      const result = await api.commitMonarch(
-        input,
-        preview.revision,
-        draft.enabled ? draft.stamp : undefined,
-        draft.enabled ? draft.savedSource(input.files) : undefined,
+      const result = await withSuppressedSseEcho("import_completed", () =>
+        api.commitMonarch(
+          input,
+          preview.revision,
+          draft.enabled ? draft.stamp : undefined,
+          draft.enabled ? draft.savedSource(input.files) : undefined,
+        ),
       );
       if (!input.attach) draft.reset();
       setNotice("");
@@ -618,7 +620,7 @@ export function useMonarch({ sample, initialFiles, onSaving, onSelection }: Wiza
       setClearedAutoTxRowsSync([]);
       // Drop transaction details when the user has finished the review.
       setPreviewSync({ ...preview, rows: [], files: [], balance_conflicts: [], warnings: [] });
-      clearDataCache();
+      invalidateCache();
       triggerRefresh();
       void refreshOptions();
     } catch (err) {

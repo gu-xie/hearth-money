@@ -16,7 +16,9 @@ const ALL_DOMAINS: readonly CacheDomain[] = ["transactions", "accounts", "rules"
 const store = new Map<string, CacheEntry<unknown>>();
 const inFlight = new Map<string, Promise<unknown>>();
 const suppressedSseUntil = new Map<string, number>();
+const suppressedSseInFlight = new Map<string, number>();
 const pendingMutations = new Set<Promise<unknown>>();
+let sseSuppressionEpoch = 0;
 const domainEpochs: Record<CacheDomain, number> = {
   transactions: 0,
   accounts: 0,
@@ -127,9 +129,11 @@ export function invalidateCache(prefixes?: string | string[]): void {
 }
 
 export function clearDataCache(): void {
+  sseSuppressionEpoch += 1;
   bumpAllDomainEpochs();
   store.clear();
   inFlight.clear();
+  suppressedSseInFlight.clear();
   suppressedSseUntil.clear();
 }
 
@@ -150,6 +154,9 @@ export function markLocalMutation(
 }
 
 export function shouldSuppressSseEcho(eventName: string): boolean {
+  if ((suppressedSseInFlight.get(eventName) ?? 0) > 0) {
+    return true;
+  }
   const until = suppressedSseUntil.get(eventName);
   if (until === undefined) return false;
   if (Date.now() <= until) {
@@ -157,6 +164,43 @@ export function shouldSuppressSseEcho(eventName: string): boolean {
   }
   suppressedSseUntil.delete(eventName);
   return false;
+}
+
+/**
+ * Suppresses self-originated SSE echoes for the duration of an in-flight mutation
+ * and for `windowMs` after resolved success (never arming the post-settle window on
+ * rejection, and epoch-guarded against `clearDataCache()` session/test resets).
+ */
+export async function withSuppressedSseEcho<T>(
+  events: string | readonly string[],
+  fn: () => Promise<T>,
+  windowMs: number = DEFAULT_SSE_ECHO_WINDOW_MS,
+): Promise<T> {
+  const list = Array.isArray(events) ? events : [events];
+  const epoch = sseSuppressionEpoch;
+  for (const ev of list) {
+    suppressedSseInFlight.set(ev, (suppressedSseInFlight.get(ev) ?? 0) + 1);
+  }
+  try {
+    const result = await fn();
+    if (sseSuppressionEpoch === epoch) {
+      for (const ev of list) {
+        markLocalMutation(ev, windowMs);
+      }
+    }
+    return result;
+  } finally {
+    if (sseSuppressionEpoch === epoch) {
+      for (const ev of list) {
+        const next = (suppressedSseInFlight.get(ev) ?? 1) - 1;
+        if (next <= 0) {
+          suppressedSseInFlight.delete(ev);
+        } else {
+          suppressedSseInFlight.set(ev, next);
+        }
+      }
+    }
+  }
 }
 
 /**

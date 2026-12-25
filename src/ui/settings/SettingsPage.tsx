@@ -16,6 +16,7 @@ import {
   invalidateCache,
   METADATA_CACHE_TTL_MS,
   setCached,
+  withSuppressedSseEcho,
 } from "../../state/dataCache";
 import { Icon, type IconName } from "../shared/Icon";
 import { PrivacyBadge } from "../shared/PrivacyBadge";
@@ -231,7 +232,7 @@ export const SettingsPage: React.FC = () => {
     const next = !aiStatus.local_only_mode;
     setLocalOnlySaving(true);
     try {
-      await api.setLocalOnlyMode(next);
+      await withSuppressedSseEcho("privacy_updated", () => api.setLocalOnlyMode(next));
       const updatedStatus = { ...aiStatus, local_only_mode: next };
       setAiStatus(updatedStatus);
       setCached(CACHE_KEYS.aiStatus, updatedStatus);

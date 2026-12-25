@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../../contracts/api";
 import type { ImportHistoryItem, PurgePreview } from "../../contracts/monarch";
 import { useApp } from "../../state/AppContext";
-import { clearDataCache } from "../../state/dataCache";
+import { invalidateCache, withSuppressedSseEcho } from "../../state/dataCache";
 import { Icon } from "../shared/Icon";
 import { countLabel } from "./shared";
 import type { Wizard } from "./useMonarch";
@@ -187,7 +187,7 @@ export function SavedImports({ w }: { w: Wizard }) {
     {action && <HistoryDialog {...action} close={() => setAction(undefined)} done={(redo) => {
       setAction(undefined);
       if (action.mode === "purge") {
-        clearDataCache();
+        invalidateCache();
         triggerRefresh();
         if (!redo) void w.refreshOptions();
         pushToast(redo ? "Import reversed. Review your choices before importing again." : "Import reversed.");
@@ -237,8 +237,12 @@ function HistoryDialog({ item, mode, close, done }: Action & { close: () => void
     if (busy || error || (purge && (blocked || !confirmed))) return;
     setBusy(true);
     try {
-      if (purge && preview) done((await api.purgeMonarch(item, preview.revision, keep)).redo);
-      else { await api.forgetMonarchDraft(item); done(false); }
+      if (purge && preview) {
+        const res = await withSuppressedSseEcho("import_completed", () =>
+          api.purgeMonarch(item, preview.revision, keep),
+        );
+        done(res.redo);
+      } else { await api.forgetMonarchDraft(item); done(false); }
     } catch (err) { setBusy(false); setError(message(err)); }
   };
   return <dialog ref={dialog} className="migration-panel history-dialog" aria-labelledby="history-action-title"

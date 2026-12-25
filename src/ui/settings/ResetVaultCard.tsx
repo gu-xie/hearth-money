@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { api } from "../../contracts/api";
 import type { VaultResetSummary } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
-import { clearDataCache } from "../../state/dataCache";
+import { invalidateCache, withSuppressedSseEcho } from "../../state/dataCache";
 import { Icon } from "../shared/Icon";
 
 const REQUIRED_PHRASE = "RESET VAULT";
@@ -181,14 +181,16 @@ export const ResetVaultCard: React.FC<ResetVaultCardProps> = ({
     setResetting(true);
     setResetError(null);
     try {
-      const res = await api.resetVault({
-        confirm_phrase: confirmPhrase,
-        acknowledge_permanent: true,
-        clear_ai_keys: clearAiKeys,
-        expected_vault_instance_id: summary.vault_instance_id,
-        expected_vault_generation: summary.vault_generation,
-      });
-      clearDataCache();
+      const res = await withSuppressedSseEcho("vault_reset", () =>
+        api.resetVault({
+          confirm_phrase: confirmPhrase,
+          acknowledge_permanent: true,
+          clear_ai_keys: clearAiKeys,
+          expected_vault_instance_id: summary.vault_instance_id,
+          expected_vault_generation: summary.vault_generation,
+        }),
+      );
+      invalidateCache();
       setModalOpen(false);
       refreshHouseholdMeta();
       triggerRefresh();

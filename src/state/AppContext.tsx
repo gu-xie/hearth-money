@@ -20,6 +20,7 @@ import {
   setCached,
   shouldSuppressSseEcho,
   waitForPendingMutations,
+  withSuppressedSseEcho,
 } from "./dataCache";
 
 export type VaultConnectionPhase = "idle" | "connecting" | "online" | "offline";
@@ -1012,8 +1013,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
       if (coalesceTimer !== null) return;
       coalesceTimer = window.setTimeout(() => {
         coalesceTimer = null;
-        const events = Array.from(pendingEvents);
+        const events = Array.from(pendingEvents).filter((ev) => !shouldSuppressSseEcho(ev));
         pendingEvents.clear();
+        if (events.length === 0) return;
         const fullInvalidationEvents = new Set([
           "sync_completed",
           "categorization_completed",
@@ -1141,7 +1143,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
 
   const simulateSync = useCallback(async () => {
     try {
-      const res = await api.syncAllConnections();
+      const res = await withSuppressedSseEcho(["sync_completed", "sync_error"], () =>
+        api.syncAllConnections(),
+      );
       invalidateCache();
       triggerRefresh();
       if (
@@ -1165,6 +1169,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
         );
       }
     } catch (err) {
+      invalidateCache();
+      triggerRefresh();
       pushToast(err instanceof Error ? err.message : "Connection sync failed");
     }
   }, [pushToast, triggerRefresh]);
@@ -1172,7 +1178,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
   const simulateFlaky = useCallback(
     async (input?: { connection_id?: string; mode?: MockConnectorMode }) => {
       try {
-        const conn = await api.simulateFlakyConnection(input);
+        const conn = await withSuppressedSseEcho("connection_health", () =>
+          api.simulateFlakyConnection(input),
+        );
+        invalidateCache(["connections"]);
         triggerRefresh();
         pushToast(`Simulated ${conn.status} on ${conn.display_name}`);
       } catch (err) {
@@ -1184,8 +1193,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
 
   const resetDemo = useCallback(async () => {
     try {
-      await api.resetDemo();
-      clearDataCache();
+      await withSuppressedSseEcho("demo_reset", () => api.resetDemo());
+      invalidateCache();
       refreshHouseholdMeta();
       triggerRefresh();
       pushToast("Demo household dataset reset to initial state");
@@ -1197,14 +1206,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
   const loadSampleData = useCallback(async () => {
     setSandboxBusy(true);
     try {
-      const summary = await api.seedSampleData();
+      const summary = await withSuppressedSseEcho("sandbox_updated", () => api.seedSampleData());
       setSandboxStatus({
         has_sample_data: summary.accounts > 0 || summary.transactions > 0,
         sample_accounts: summary.accounts,
         sample_transactions: summary.transactions,
         sample_connections: summary.connections,
       });
-      clearDataCache();
+      invalidateCache();
       triggerRefresh();
       pushToast(
         `Loaded 12-month sample dataset (${summary.accounts} accounts, ${summary.transactions} transactions)`,
@@ -1219,14 +1228,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
   const clearSampleData = useCallback(async () => {
     setSandboxBusy(true);
     try {
-      await api.clearSampleData();
+      await withSuppressedSseEcho("sandbox_updated", () => api.clearSampleData());
       setSandboxStatus({
         has_sample_data: false,
         sample_accounts: 0,
         sample_transactions: 0,
         sample_connections: 0,
       });
-      clearDataCache();
+      invalidateCache();
       triggerRefresh();
       pushToast("Cleared sample dataset — real accounts untouched");
     } catch (err) {

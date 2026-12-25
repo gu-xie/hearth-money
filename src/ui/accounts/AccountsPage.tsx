@@ -22,6 +22,7 @@ import {
   getDomainEpoch,
   invalidateCache,
   setCached,
+  withSuppressedSseEcho,
 } from "../../state/dataCache";
 import {
   clearPendingPlaidOAuth,
@@ -685,7 +686,10 @@ export const AccountsPage: React.FC = () => {
   const handleSyncOne = async (conn: Connection) => {
     setBusyConnId(conn.id);
     try {
-      const res = await api.syncConnection(conn.id);
+      const res = await withSuppressedSseEcho(["sync_completed", "sync_error"], () =>
+        api.syncConnection(conn.id),
+      );
+      invalidateCache();
       triggerRefresh();
       const dedupText = res.deduplicated_accounts
         ? `, ${res.deduplicated_accounts} joint deduplicated`
@@ -695,6 +699,7 @@ export const AccountsPage: React.FC = () => {
         `Synced ${conn.display_name}: +${res.added} new, ${res.updated_accounts} updated${dedupText}${warningText}`,
       );
     } catch (err) {
+      invalidateCache(["connections"]);
       triggerRefresh();
       pushToast(err instanceof Error ? err.message : `Failed to sync ${conn.display_name}`);
     } finally {
@@ -883,10 +888,12 @@ export const AccountsPage: React.FC = () => {
     if (mergingDupId || mergingAllDups || dir.blockers.length > 0) return;
     setMergingDupId(dir.duplicateId);
     try {
-      const res = await api.mergeDuplicateAccount(
-        dir.primaryId,
-        dir.duplicateId,
-        dir.revision,
+      const res = await withSuppressedSseEcho("accounts_updated", () =>
+        api.mergeDuplicateAccount(
+          dir.primaryId,
+          dir.duplicateId,
+          dir.revision,
+        ),
       );
       invalidateCache(["net-worth:", "accounts", "connections", "cash-flow:", "spend-pulse:", "transactions"]);
       triggerRefresh();
@@ -926,11 +933,13 @@ export const AccountsPage: React.FC = () => {
     const target = keepPrimaryTarget;
     setMergingDupId(target.duplicateId);
     try {
-      const res = await api.mergeDuplicateAccount(
-        target.primaryId,
-        target.duplicateId,
-        target.revision,
-        "keep_primary",
+      const res = await withSuppressedSseEcho("accounts_updated", () =>
+        api.mergeDuplicateAccount(
+          target.primaryId,
+          target.duplicateId,
+          target.revision,
+          "keep_primary",
+        ),
       );
       setKeepPrimaryTarget(null);
       invalidateCache(["net-worth:", "accounts", "connections", "cash-flow:", "spend-pulse:", "transactions"]);
@@ -975,15 +984,17 @@ export const AccountsPage: React.FC = () => {
     let failedCount = 0;
     let lastErr: string | null = null;
     try {
-      for (const { dir } of ready) {
-        try {
-          await api.mergeDuplicateAccount(dir.primaryId, dir.duplicateId, dir.revision);
-          mergedCount += 1;
-        } catch (err) {
-          failedCount += 1;
-          lastErr = err instanceof Error ? err.message : "Could not merge duplicate accounts";
+      await withSuppressedSseEcho("accounts_updated", async () => {
+        for (const { dir } of ready) {
+          try {
+            await api.mergeDuplicateAccount(dir.primaryId, dir.duplicateId, dir.revision);
+            mergedCount += 1;
+          } catch (err) {
+            failedCount += 1;
+            lastErr = err instanceof Error ? err.message : "Could not merge duplicate accounts";
+          }
         }
-      }
+      });
       invalidateCache(["net-worth:", "accounts", "connections", "cash-flow:", "spend-pulse:", "transactions"]);
       triggerRefresh();
       if (mergedCount > 0 && failedCount > 0) {
