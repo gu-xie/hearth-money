@@ -2190,7 +2190,8 @@ async fn run_connection_sync(
     initial_record: &HearthConnection,
     requesting_user_id: Option<&str>,
 ) -> ApiResult<SyncResult> {
-    let (res, _) = run_connection_sync_inner(state, initial_record, requesting_user_id, true).await?;
+    let (res, _) =
+        run_connection_sync_inner(state, initial_record, requesting_user_id, true, true).await?;
     Ok(res)
 }
 
@@ -2199,6 +2200,7 @@ async fn run_connection_sync_inner(
     initial_record: &HearthConnection,
     requesting_user_id: Option<&str>,
     run_categorization: bool,
+    emit_completed_sse: bool,
 ) -> ApiResult<(SyncResult, Vec<String>)> {
     let mut final_result: Option<(SyncResult, Vec<String>, String)> = None;
 
@@ -3322,15 +3324,17 @@ async fn run_connection_sync_inner(
         .await;
     }
 
-    state.emit_event(
-        "sync_completed",
-        serde_json::json!({
-            "connection_id": conn_id,
-            "added": result.added,
-            "promoted_pending": result.promoted_pending,
-            "updated_accounts": result.updated_accounts,
-        }),
-    );
+    if emit_completed_sse {
+        state.emit_event(
+            "sync_completed",
+            serde_json::json!({
+                "connection_id": conn_id,
+                "added": result.added,
+                "promoted_pending": result.promoted_pending,
+                "updated_accounts": result.updated_accounts,
+            }),
+        );
+    }
 
     Ok((result, newly_synced_account_ids))
 }
@@ -4962,6 +4966,7 @@ async fn sync_all_connections(
         }
     };
 
+    let start_gen = state.vault_generation();
     let mut total = SyncResult::default();
     let mut synced_account_ids: Vec<String> = Vec::new();
     let mut seen_synced_accounts: HashSet<String> = HashSet::new();
@@ -4969,7 +4974,10 @@ async fn sync_all_connections(
         total.skipped_local_only = true;
     }
     for conn_rec in &connections {
-        match run_connection_sync_inner(&state, conn_rec, Some(&user.id), false).await {
+        if state.vault_generation() != start_gen {
+            break;
+        }
+        match run_connection_sync_inner(&state, conn_rec, Some(&user.id), false, false).await {
             Ok((res, acct_ids)) => {
                 total.added += res.added;
                 total.promoted_pending += res.promoted_pending;
@@ -4977,9 +4985,11 @@ async fn sync_all_connections(
                 total.deduplicated_accounts += res.deduplicated_accounts;
                 total.deduplicated_details.extend(res.deduplicated_details);
                 total.synced_connections += 1;
-                for acct_id in acct_ids {
-                    if seen_synced_accounts.insert(acct_id.clone()) {
-                        synced_account_ids.push(acct_id);
+                if res.added > 0 || res.promoted_pending > 0 {
+                    for acct_id in acct_ids {
+                        if seen_synced_accounts.insert(acct_id.clone()) {
+                            synced_account_ids.push(acct_id);
+                        }
                     }
                 }
             }
@@ -4991,8 +5001,9 @@ async fn sync_all_connections(
 
     // Run categorization once across all newly synced accounts instead of N times
     // (one per connection), reducing full-ledger passes and improving cross-bank transfer pairing.
-    if total.added > 0 || total.promoted_pending > 0 {
-        let _ = run_categorization_pipeline(
+    let mut categorization_cancelled = false;
+    if state.vault_generation() == start_gen && (total.added > 0 || total.promoted_pending > 0) {
+        if let Ok(summary) = run_categorization_pipeline(
             &state,
             CategorizeOptions {
                 account_ids: if synced_account_ids.is_empty() {
@@ -5006,7 +5017,25 @@ async fn sync_all_connections(
                 max_inline_ai_groups: Some(40),
             },
         )
-        .await;
+        .await
+        {
+            categorization_cancelled = summary.cancelled;
+        }
+    }
+
+    if total.synced_connections > 0
+        && state.vault_generation() == start_gen
+        && !categorization_cancelled
+    {
+        state.emit_event(
+            "sync_completed",
+            serde_json::json!({
+                "synced_connections": total.synced_connections,
+                "added": total.added,
+                "promoted_pending": total.promoted_pending,
+                "updated_accounts": total.updated_accounts,
+            }),
+        );
     }
 
     Ok(Json(total))
@@ -5854,8 +5883,19 @@ pub fn spawn_background_sync(state: AppState) -> tokio::task::JoinHandle<()> {
             };
 
             let due = find_due_connections(&all_remote, sync_cfg.interval_minutes, Utc::now());
+            if due.is_empty() {
+                continue;
+            }
+            let start_gen = state.vault_generation();
+            let mut synced_connections = 0usize;
+            let mut total_added = 0usize;
+            let mut total_promoted = 0usize;
+            let mut total_updated_accounts = 0usize;
+            let mut synced_account_ids: Vec<String> = Vec::new();
+            let mut seen_synced_accounts: HashSet<String> = HashSet::new();
+
             for conn_rec in due {
-                if state.local_only_mode() {
+                if state.local_only_mode() || state.vault_generation() != start_gen {
                     break;
                 }
                 tracing::info!(
@@ -5863,13 +5903,65 @@ pub fn spawn_background_sync(state: AppState) -> tokio::task::JoinHandle<()> {
                     display_name = %conn_rec.display_name,
                     "running scheduled background bank sync"
                 );
-                if let Err(err) = run_connection_sync(&state, &conn_rec, None).await {
-                    tracing::warn!(
-                        connection_id = %conn_rec.id,
-                        error = %err.message(),
-                        "scheduled background bank sync failed"
-                    );
+                match run_connection_sync_inner(&state, &conn_rec, None, false, false).await {
+                    Ok((res, acct_ids)) => {
+                        synced_connections += 1;
+                        total_added += res.added;
+                        total_promoted += res.promoted_pending;
+                        total_updated_accounts += res.updated_accounts;
+                        if res.added > 0 || res.promoted_pending > 0 {
+                            for acct_id in acct_ids {
+                                if seen_synced_accounts.insert(acct_id.clone()) {
+                                    synced_account_ids.push(acct_id);
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            connection_id = %conn_rec.id,
+                            error = %err.message(),
+                            "scheduled background bank sync failed"
+                        );
+                    }
                 }
+            }
+
+            let mut categorization_cancelled = false;
+            if state.vault_generation() == start_gen && (total_added > 0 || total_promoted > 0) {
+                if let Ok(summary) = run_categorization_pipeline(
+                    &state,
+                    CategorizeOptions {
+                        account_ids: if synced_account_ids.is_empty() {
+                            None
+                        } else {
+                            Some(synced_account_ids)
+                        },
+                        user_id: None,
+                        recategorize_suggested: false,
+                        detect_transfers: true,
+                        max_inline_ai_groups: Some(40),
+                    },
+                )
+                .await
+                {
+                    categorization_cancelled = summary.cancelled;
+                }
+            }
+
+            if synced_connections > 0
+                && state.vault_generation() == start_gen
+                && !categorization_cancelled
+            {
+                state.emit_event(
+                    "sync_completed",
+                    serde_json::json!({
+                        "synced_connections": synced_connections,
+                        "added": total_added,
+                        "promoted_pending": total_promoted,
+                        "updated_accounts": total_updated_accounts,
+                    }),
+                );
             }
         }
     })
