@@ -175,6 +175,26 @@ pub fn seed_demo_data_as_of(
     conn: &Connection,
     as_of: NaiveDate,
 ) -> Result<DemoSeedSummary, DemoError> {
+    conn.execute_batch("SAVEPOINT hearth_seed_demo_data;")?;
+    match seed_demo_data_as_of_inner(conn, as_of) {
+        Ok(summary) => {
+            conn.execute_batch("RELEASE SAVEPOINT hearth_seed_demo_data;")?;
+            Ok(summary)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT hearth_seed_demo_data;
+                 RELEASE SAVEPOINT hearth_seed_demo_data;",
+            );
+            Err(err)
+        }
+    }
+}
+
+fn seed_demo_data_as_of_inner(
+    conn: &Connection,
+    as_of: NaiveDate,
+) -> Result<DemoSeedSummary, DemoError> {
     let mut rng = DetRng::new(0x4845_4152_5448_2026);
     let ts = format!("{}T12:00:00Z", as_of.format("%Y-%m-%d"));
     let pw_hash = demo_password_hash()?;

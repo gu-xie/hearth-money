@@ -224,8 +224,9 @@ async fn detect_recurring(
     let txs = load_visible_transactions(db.conn(), &user.id)?;
     let detected = detect_recurring_series(&txs, Utc::now().date_naive());
 
-    for s in &detected {
-        db.conn().execute(
+    let tx_guard = db.conn().unchecked_transaction()?;
+    {
+        let mut stmt = tx_guard.prepare_cached(
             "INSERT INTO recurring_series (
                 id, merchant_name, category_id, account_id, cadence,
                 expected_amount_cents, last_amount_cents, next_expected_date,
@@ -238,7 +239,9 @@ async fn detect_recurring(
                 status = excluded.status,
                 price_change_pct = excluded.price_change_pct,
                 updated_at = excluded.updated_at",
-            rusqlite::params![
+        )?;
+        for s in &detected {
+            stmt.execute(rusqlite::params![
                 s.id,
                 s.merchant_name,
                 s.category_id,
@@ -251,9 +254,10 @@ async fn detect_recurring(
                 s.price_change_pct,
                 s.created_at,
                 s.updated_at,
-            ],
-        )?;
+            ])?;
+        }
     }
+    tx_guard.commit()?;
 
     Ok(Json(detected))
 }

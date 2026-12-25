@@ -696,18 +696,22 @@ async fn update_transaction(
         if let Some(hidden) = req.is_hidden {
             after.is_hidden = hidden;
         }
+        let tags_updated = req.tag_ids.is_some();
         if let Some(tags) = req.tag_ids {
             after.tag_ids = tags;
         }
         after.updated_at = Utc::now().to_rfc3339();
 
-        db.conn().execute(
-            "UPDATE transactions
-             SET category_id = ?1, merchant_name = ?2, notes = ?3,
-                 is_reviewed = ?4, is_hidden = ?5, is_transfer = ?6,
-                 user_locked_category = ?7, updated_at = ?8
-             WHERE id = ?9",
-            rusqlite::params![
+        let tx_guard = db.conn().unchecked_transaction()?;
+        tx_guard
+            .prepare_cached(
+                "UPDATE transactions
+                 SET category_id = ?1, merchant_name = ?2, notes = ?3,
+                     is_reviewed = ?4, is_hidden = ?5, is_transfer = ?6,
+                     user_locked_category = ?7, updated_at = ?8
+                 WHERE id = ?9",
+            )?
+            .execute(rusqlite::params![
                 after.category_id,
                 after.merchant_name,
                 after.notes,
@@ -717,13 +721,14 @@ async fn update_transaction(
                 i32::from(after.user_locked_category),
                 after.updated_at,
                 after.id,
-            ],
-        )?;
+            ])?;
 
-        replace_transaction_tags(db.conn(), &after.id, &after.tag_ids)?;
+        if tags_updated {
+            replace_transaction_tags(&tx_guard, &after.id, &after.tag_ids)?;
+        }
 
         record_op_log(
-            db.conn(),
+            &tx_guard,
             &user.id,
             "transaction",
             &after.id,
@@ -731,6 +736,7 @@ async fn update_transaction(
             Some(serde_json::to_string(&before)?),
             Some(serde_json::to_string(&after)?),
         )?;
+        tx_guard.commit()?;
 
         after
     };
@@ -846,9 +852,10 @@ async fn split_transaction(
 
     let now = Utc::now().to_rfc3339();
     let mut children = Vec::with_capacity(req.splits.len());
+    let tx_guard = db.conn().unchecked_transaction()?;
 
     // Hide & mark parent reviewed; insert child splits.
-    db.conn().execute(
+    tx_guard.execute(
         "UPDATE transactions SET is_hidden = 1, is_reviewed = 1, updated_at = ?1 WHERE id = ?2",
         rusqlite::params![now, parent.id],
     )?;
@@ -891,13 +898,13 @@ async fn split_transaction(
             created_at: now.clone(),
             updated_at: now.clone(),
         };
-        insert_transaction_row(db.conn(), &child)?;
+        insert_transaction_row(&tx_guard, &child)?;
         children.push(child);
     }
 
     let child_ids: Vec<String> = children.iter().map(|c| c.id.clone()).collect();
     record_op_log(
-        db.conn(),
+        &tx_guard,
         &user.id,
         "transaction",
         &parent.id,
@@ -905,6 +912,7 @@ async fn split_transaction(
         Some(serde_json::to_string(&parent)?),
         Some(serde_json::to_string(&child_ids)?),
     )?;
+    tx_guard.commit()?;
 
     Ok(Json(children))
 }
@@ -952,8 +960,10 @@ async fn bulk_update_transactions(
         None => None,
     };
 
+    let tx_guard = db.conn().unchecked_transaction()?;
+
     for id in &req.ids {
-        let Some(before) = load_visible_transaction_by_id(db.conn(), id, &user.id)? else {
+        let Some(before) = load_visible_transaction_by_id(&tx_guard, id, &user.id)? else {
             continue;
         };
         let mut after = before.clone();
@@ -979,12 +989,14 @@ async fn bulk_update_transactions(
             after.tag_ids = tags.clone();
         }
 
-        db.conn().execute(
-            "UPDATE transactions
-             SET is_reviewed = ?1, category_id = ?2, merchant_name = ?3,
-                 is_transfer = ?4, user_locked_category = ?5, updated_at = ?6
-             WHERE id = ?7",
-            rusqlite::params![
+        tx_guard
+            .prepare_cached(
+                "UPDATE transactions
+                 SET is_reviewed = ?1, category_id = ?2, merchant_name = ?3,
+                     is_transfer = ?4, user_locked_category = ?5, updated_at = ?6
+                 WHERE id = ?7",
+            )?
+            .execute(rusqlite::params![
                 i32::from(after.is_reviewed),
                 after.category_id,
                 after.merchant_name,
@@ -992,10 +1004,9 @@ async fn bulk_update_transactions(
                 i32::from(after.user_locked_category),
                 now,
                 after.id,
-            ],
-        )?;
+            ])?;
         if req.tag_ids.is_some() {
-            replace_transaction_tags(db.conn(), &after.id, &after.tag_ids)?;
+            replace_transaction_tags(&tx_guard, &after.id, &after.tag_ids)?;
         }
         before_list.push(before);
     }
@@ -1003,7 +1014,7 @@ async fn bulk_update_transactions(
     let count = before_list.len();
     if count > 0 {
         record_op_log(
-            db.conn(),
+            &tx_guard,
             &user.id,
             "transaction",
             "bulk",
@@ -1012,6 +1023,7 @@ async fn bulk_update_transactions(
             None,
         )?;
     }
+    tx_guard.commit()?;
 
     Ok(Json(count))
 }
