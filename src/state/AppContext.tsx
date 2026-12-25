@@ -1,6 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
-import { api, ApiError, isUsingDemoAdapter, setDemoAdapterMode } from "../contracts/api";
-import { demoApi } from "../demo/demoApi";
+import { api, ApiError, isUsingDemoAdapter, requestDemoReset, setDemoAdapterMode } from "../contracts/api";
 import type {
   CloudHouseholdSummary,
   EntitlementSummary,
@@ -404,7 +403,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode; initialRoute?: R
 
   const enterInteractiveDemo = useCallback(() => {
     clearDataCache();
-    demoApi.reset();
+    requestDemoReset();
     try {
       window.sessionStorage.setItem(INTERACTIVE_DEMO_STORAGE_KEY, "1");
     } catch {

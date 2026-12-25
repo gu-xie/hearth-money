@@ -5,7 +5,7 @@ import type { AutoFillAccountEntry, AutoMappedCategoryEntry, ClearedField, Impor
 import { useImportDraft } from "./useImportDraft";
 import { dict, proposedInput, reviewKey, setOwn, stripAutoFilledEvidence } from "./accountReview";
 import type { Connection, SyncSettings } from "../../contracts/types";
-import { SAMPLE_MONARCH_CSV } from "../../demo/demoApi";
+import { SAMPLE_MONARCH_CSV } from "../../demo/sampleMonarchCsv";
 import { useApp } from "../../state/AppContext";
 import { clearDataCache } from "../../state/dataCache";
 import { readMonarchFiles, validateBatch } from "./files";

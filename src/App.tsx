@@ -1,20 +1,54 @@
-import React, { useEffect, useState } from "react";
+import React, { Suspense, lazy, useEffect, useState } from "react";
 import type { RouteId } from "./contracts/types";
 import { AppProvider, useApp } from "./state/AppContext";
-import { AccountsPage } from "./ui/accounts/AccountsPage";
-import { AdminPage } from "./ui/admin/AdminPage";
-import { AuthPage } from "./ui/auth/AuthPage";
 import { DashboardPage } from "./ui/dashboard/DashboardPage";
-import { ImportPage } from "./ui/import/ImportPage";
 import { AppShell } from "./ui/layout/AppShell";
-import { LandingPage } from "./ui/public/LandingPage";
-import { PrivacyPolicyPage, TermsOfServicePage } from "./ui/public/LegalPages";
-import { RecurringPage } from "./ui/recurring/RecurringPage";
-import { ReportsPage } from "./ui/reports/ReportsPage";
-import { RulesPage } from "./ui/rules/RulesPage";
-import { SettingsPage } from "./ui/settings/SettingsPage";
-import { SpendPulsePage } from "./ui/spend-pulse/SpendPulsePage";
 import { TransactionsPage } from "./ui/transactions/TransactionsPage";
+
+const AccountsPage = lazy(() =>
+  import("./ui/accounts/AccountsPage").then((m) => ({ default: m.AccountsPage })),
+);
+const AdminPage = lazy(() =>
+  import("./ui/admin/AdminPage").then((m) => ({ default: m.AdminPage })),
+);
+const AuthPage = lazy(() =>
+  import("./ui/auth/AuthPage").then((m) => ({ default: m.AuthPage })),
+);
+const ImportPage = lazy(() =>
+  import("./ui/import/ImportPage").then((m) => ({ default: m.ImportPage })),
+);
+const LandingPage = lazy(() =>
+  import("./ui/public/LandingPage").then((m) => ({ default: m.LandingPage })),
+);
+const PrivacyPolicyPage = lazy(() =>
+  import("./ui/public/LegalPages").then((m) => ({ default: m.PrivacyPolicyPage })),
+);
+const TermsOfServicePage = lazy(() =>
+  import("./ui/public/LegalPages").then((m) => ({ default: m.TermsOfServicePage })),
+);
+const RecurringPage = lazy(() =>
+  import("./ui/recurring/RecurringPage").then((m) => ({ default: m.RecurringPage })),
+);
+const ReportsPage = lazy(() =>
+  import("./ui/reports/ReportsPage").then((m) => ({ default: m.ReportsPage })),
+);
+const RulesPage = lazy(() =>
+  import("./ui/rules/RulesPage").then((m) => ({ default: m.RulesPage })),
+);
+const SettingsPage = lazy(() =>
+  import("./ui/settings/SettingsPage").then((m) => ({ default: m.SettingsPage })),
+);
+const SpendPulsePage = lazy(() =>
+  import("./ui/spend-pulse/SpendPulsePage").then((m) => ({ default: m.SpendPulsePage })),
+);
+
+const RouteFallback: React.FC = () => (
+  <div className="auth-shell">
+    <div className="card auth-card" style={{ textAlign: "center", color: "var(--text-muted)" }}>
+      Loading Hearth Money...
+    </div>
+  </div>
+);
 
 type PublicLegalPage = "privacy" | "terms" | null;
 
@@ -87,18 +121,22 @@ const AppContent: React.FC = () => {
 
   if (legalPage === "privacy") {
     return (
-      <PrivacyPolicyPage
-        onBack={() => navigateLegal(null)}
-        onNavigateTerms={() => navigateLegal("terms")}
-      />
+      <Suspense fallback={<RouteFallback />}>
+        <PrivacyPolicyPage
+          onBack={() => navigateLegal(null)}
+          onNavigateTerms={() => navigateLegal("terms")}
+        />
+      </Suspense>
     );
   }
   if (legalPage === "terms") {
     return (
-      <TermsOfServicePage
-        onBack={() => navigateLegal(null)}
-        onNavigatePrivacy={() => navigateLegal("privacy")}
-      />
+      <Suspense fallback={<RouteFallback />}>
+        <TermsOfServicePage
+          onBack={() => navigateLegal(null)}
+          onNavigatePrivacy={() => navigateLegal("privacy")}
+        />
+      </Suspense>
     );
   }
 
@@ -134,14 +172,24 @@ const AppContent: React.FC = () => {
 
   if (!demoMode && (setupRequired || !currentUser)) {
     if (edition === "saas") {
-      return <LandingPage onNavigateLegal={(p) => navigateLegal(p)} />;
+      return (
+        <Suspense fallback={<RouteFallback />}>
+          <LandingPage onNavigateLegal={(p) => navigateLegal(p)} />
+        </Suspense>
+      );
     }
-    return <AuthPage />;
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <AuthPage />
+      </Suspense>
+    );
   }
 
   return (
     <AppShell>
-      <ActiveView />
+      <Suspense fallback={null}>
+        <ActiveView />
+      </Suspense>
     </AppShell>
   );
 };

@@ -2,7 +2,6 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import "./styles/tokens.css";
 import "./styles/components.css";
-import "./styles/landing.css";
 import "./styles/finance.css";
 import { App } from "./App";
 

@@ -1,13 +1,16 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../contracts/api";
 import type { Account, RouteId } from "../../contracts/types";
 import { useApp } from "../../state/AppContext";
-import { AskHearthModal } from "../shared/AskHearthModal";
 import { AccountTypeTile } from "../shared/BoardPrimitives";
 import { HearthEmblem } from "../shared/HearthEmblem";
 import { Icon, type IconName } from "../shared/Icon";
 import { KeyboardHint } from "../shared/KeyboardHint";
 import { NewTransactionModal } from "../shared/NewTransactionModal";
+
+const AskHearthModal = lazy(() =>
+  import("../shared/AskHearthModal").then((m) => ({ default: m.AskHearthModal })),
+);
 
 interface NavDef {
   id: RouteId;
@@ -105,6 +108,10 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   } = useApp();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [askHearthMounted, setAskHearthMounted] = useState(false);
+  useEffect(() => {
+    if (askHearthOpen) setAskHearthMounted(true);
+  }, [askHearthOpen]);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
     try {
       return window.localStorage.getItem("hearth_sidebar_collapsed") === "1";
@@ -1111,8 +1118,12 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       {/* New Manual Transaction Modal (N) */}
       <NewTransactionModal />
 
-      {/* Ask Hearth AI Dialog */}
-      <AskHearthModal open={askHearthOpen} onClose={closeAskHearth} />
+      {/* Ask Hearth AI Dialog (lazy-loaded on first open, kept mounted for multi-turn state) */}
+      {(askHearthOpen || askHearthMounted) && (
+        <Suspense fallback={null}>
+          <AskHearthModal open={askHearthOpen} onClose={closeAskHearth} />
+        </Suspense>
+      )}
 
       {/* Keyboard Shortcuts HUD (?) */}
       {shortcutsOpen && (
