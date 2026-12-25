@@ -3362,35 +3362,32 @@ struct DuplicateAccountSuggestion {
     swap_keep_primary_blockers: Vec<String>,
 }
 
-fn count_account_tx_overlap(
-    conn: &rusqlite::Connection,
-    acct_a: &str,
-    acct_b: &str,
-) -> usize {
-    let load = |id: &str| -> Vec<(String, String, i64, String, String, String)> {
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT id, posted_date, amount_cents, merchant_name, raw_name, currency
-             FROM transactions WHERE account_id = ?1 AND is_hidden = 0 AND parent_transaction_id IS NULL",
-        ) else {
-            return Vec::new();
-        };
-        let res = match stmt.query_map([id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-            ))
-        }) {
-            Ok(rows) => rows.flatten().collect(),
-            Err(_) => Vec::new(),
-        };
-        res
+type OverlapTxRow = (String, String, i64, String, String, String);
+
+fn load_overlap_txs(conn: &rusqlite::Connection, id: &str) -> Vec<OverlapTxRow> {
+    let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT id, posted_date, amount_cents, merchant_name, raw_name, currency
+         FROM transactions WHERE account_id = ?1 AND is_hidden = 0 AND parent_transaction_id IS NULL",
+    ) else {
+        return Vec::new();
     };
-    let a_txs = load(acct_a);
-    let b_txs = load(acct_b);
+    let res = match stmt.query_map([id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+        ))
+    }) {
+        Ok(rows) => rows.flatten().collect(),
+        Err(_) => Vec::new(),
+    };
+    res
+}
+
+fn count_overlap_from_rows(a_txs: &[OverlapTxRow], b_txs: &[OverlapTxRow]) -> usize {
     // H72: Use order-independent maximum-cardinality bipartite matching for manual duplicate suggestions too.
     let mut b_by_bucket: HashMap<(&str, i64, String), Vec<usize>> = HashMap::new();
     for (r_idx, (_, date_b, amt_b, _, _, curr_b)) in b_txs.iter().enumerate() {
@@ -3419,6 +3416,33 @@ fn count_account_tx_overlap(
         }
     }
     max_bipartite_matching(a_txs.len(), b_txs.len(), &adj)
+}
+
+fn count_account_tx_overlap(
+    conn: &rusqlite::Connection,
+    acct_a: &str,
+    acct_b: &str,
+) -> usize {
+    let a_txs = load_overlap_txs(conn, acct_a);
+    let b_txs = load_overlap_txs(conn, acct_b);
+    count_overlap_from_rows(&a_txs, &b_txs)
+}
+
+fn count_account_tx_overlap_cached(
+    conn: &rusqlite::Connection,
+    acct_a: &str,
+    acct_b: &str,
+    cache: &mut HashMap<String, Vec<OverlapTxRow>>,
+) -> usize {
+    if !cache.contains_key(acct_a) {
+        cache.insert(acct_a.to_string(), load_overlap_txs(conn, acct_a));
+    }
+    if !cache.contains_key(acct_b) {
+        cache.insert(acct_b.to_string(), load_overlap_txs(conn, acct_b));
+    }
+    let a_txs = &cache[acct_a];
+    let b_txs = &cache[acct_b];
+    count_overlap_from_rows(a_txs, b_txs)
 }
 
 #[derive(Debug)]
@@ -3672,6 +3696,80 @@ fn compute_merge_revision_pair(
     ))
 }
 
+struct SymmetricPairMergeChecks {
+    has_asset_link_collision: bool,
+    has_balance_conflict: bool,
+    has_monarch_acct_collision: bool,
+    has_monarch_tx_collision: bool,
+    pending_hist_by_tx: HashMap<String, (String, i64)>,
+}
+
+fn load_symmetric_pair_merge_checks(
+    conn: &rusqlite::Connection,
+    acct_a: &str,
+    acct_b: &str,
+) -> ApiResult<SymmetricPairMergeChecks> {
+    let pending_hist_by_tx: HashMap<String, (String, i64)> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT mph.transaction_id, mph.posted_date, mph.amount_cents
+             FROM monarch_pending_history mph
+             JOIN transactions t ON t.id = mph.transaction_id
+             WHERE t.account_id IN (?1, ?2)",
+        )?;
+        let out = stmt
+            .query_map(rusqlite::params![acct_a, acct_b], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (r.get::<_, String>(1)?, r.get::<_, i64>(2)?),
+                ))
+            })?
+            .collect::<Result<HashMap<_, _>, _>>()?;
+        out
+    };
+    let has_asset_link_collision: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM asset_links WHERE loan_id = ?1)
+                    AND EXISTS(SELECT 1 FROM asset_links WHERE loan_id = ?2)",
+        )?
+        .query_row(rusqlite::params![acct_a, acct_b], |r| r.get(0))?;
+    let has_balance_conflict: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(
+                SELECT 1 FROM account_balances d
+                JOIN account_balances p ON p.account_id = ?1 AND p.as_of_date = d.as_of_date
+                WHERE d.account_id = ?2 AND d.balance_cents != p.balance_cents
+            )",
+        )?
+        .query_row(rusqlite::params![acct_a, acct_b], |r| r.get(0))?;
+    let has_monarch_acct_collision: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(
+                SELECT 1 FROM monarch_account_links d
+                JOIN monarch_account_links p
+                  ON p.user_id = d.user_id AND p.source_name = d.source_name
+                WHERE d.account_id = ?2 AND p.account_id = ?1
+            )",
+        )?
+        .query_row(rusqlite::params![acct_a, acct_b], |r| r.get(0))?;
+    let has_monarch_tx_collision: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(
+                SELECT 1 FROM monarch_transaction_links d
+                JOIN monarch_transaction_links p
+                  ON p.account_id = ?1 AND p.source_key = d.source_key
+                WHERE d.account_id = ?2
+            )",
+        )?
+        .query_row(rusqlite::params![acct_a, acct_b], |r| r.get(0))?;
+    Ok(SymmetricPairMergeChecks {
+        has_asset_link_collision,
+        has_balance_conflict,
+        has_monarch_acct_collision,
+        has_monarch_tx_collision,
+        pending_hist_by_tx,
+    })
+}
+
 fn plan_duplicate_merge(
     conn: &rusqlite::Connection,
     primary_id: &str,
@@ -3680,10 +3778,74 @@ fn plan_duplicate_merge(
     dup_conn_id: &str,
     dup_external_id: Option<&str>,
 ) -> ApiResult<DuplicateMergePlan> {
-    let mut blockers: Vec<String> = Vec::new();
-    let mut keep_primary_blockers: Vec<String> = Vec::new();
     let prim_txs = load_merge_tx_rows(conn, primary_id)?;
     let dup_txs = load_merge_tx_rows(conn, dup_id)?;
+    let shared = load_symmetric_pair_merge_checks(conn, primary_id, dup_id)?;
+    plan_duplicate_merge_with_shared(
+        conn,
+        primary_id,
+        dup_id,
+        prim_conn_id,
+        dup_conn_id,
+        dup_external_id,
+        &prim_txs,
+        &dup_txs,
+        &shared,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_duplicate_merge_pair(
+    conn: &rusqlite::Connection,
+    primary_id: &str,
+    dup_id: &str,
+    prim_conn_id: &str,
+    dup_conn_id: &str,
+    prim_external_id: Option<&str>,
+    dup_external_id: Option<&str>,
+) -> ApiResult<(DuplicateMergePlan, DuplicateMergePlan)> {
+    let prim_txs = load_merge_tx_rows(conn, primary_id)?;
+    let dup_txs = load_merge_tx_rows(conn, dup_id)?;
+    let shared = load_symmetric_pair_merge_checks(conn, primary_id, dup_id)?;
+    let fwd = plan_duplicate_merge_with_shared(
+        conn,
+        primary_id,
+        dup_id,
+        prim_conn_id,
+        dup_conn_id,
+        dup_external_id,
+        &prim_txs,
+        &dup_txs,
+        &shared,
+    )?;
+    let swap = plan_duplicate_merge_with_shared(
+        conn,
+        dup_id,
+        primary_id,
+        dup_conn_id,
+        prim_conn_id,
+        prim_external_id,
+        &dup_txs,
+        &prim_txs,
+        &shared,
+    )?;
+    Ok((fwd, swap))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_duplicate_merge_with_shared(
+    conn: &rusqlite::Connection,
+    primary_id: &str,
+    dup_id: &str,
+    prim_conn_id: &str,
+    dup_conn_id: &str,
+    dup_external_id: Option<&str>,
+    prim_txs: &[MergeTxRow],
+    dup_txs: &[MergeTxRow],
+    shared: &SymmetricPairMergeChecks,
+) -> ApiResult<DuplicateMergePlan> {
+    let mut blockers: Vec<String> = Vec::new();
+    let mut keep_primary_blockers: Vec<String> = Vec::new();
     let primary_tx_count = prim_txs.len();
     let dup_tx_count = dup_txs.len();
 
@@ -3765,24 +3927,7 @@ fn plan_duplicate_merge(
         dup_candidates.insert(d.id.as_str(), edges);
     }
 
-    // Preload Monarch pending-history snapshots once for both accounts (eliminates 2*M N+1 queries).
-    let pending_hist_by_tx: HashMap<String, (String, i64)> = {
-        let mut stmt = conn.prepare_cached(
-            "SELECT mph.transaction_id, mph.posted_date, mph.amount_cents
-             FROM monarch_pending_history mph
-             JOIN transactions t ON t.id = mph.transaction_id
-             WHERE t.account_id IN (?1, ?2)",
-        )?;
-        let out = stmt
-            .query_map(rusqlite::params![primary_id, dup_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    (r.get::<_, String>(1)?, r.get::<_, i64>(2)?),
-                ))
-            })?
-            .collect::<Result<HashMap<_, _>, _>>()?;
-        out
-    };
+    let pending_hist_by_tx = &shared.pending_hist_by_tx;
 
     for d in &dup_roots {
         let edges = dup_candidates
@@ -3890,7 +4035,7 @@ fn plan_duplicate_merge(
         }
     }
     // Also check split descendants of moved roots for external_id collisions against primary.
-    for d in &dup_txs {
+    for d in dup_txs {
         if d.parent_transaction_id.is_some()
             && d.external_id.as_ref().is_some_and(|e| prim_ext_ids.contains(e))
         {
@@ -3936,55 +4081,22 @@ fn plan_duplicate_merge(
     }
 
     // M23b: Check asset_links loan_id uniqueness collision (both loans linked to assets).
-    let has_asset_link_collision: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM asset_links WHERE loan_id = ?1)
-                AND EXISTS(SELECT 1 FROM asset_links WHERE loan_id = ?2)",
-        rusqlite::params![primary_id, dup_id],
-        |r| r.get(0),
-    )?;
-    if has_asset_link_collision {
+    if shared.has_asset_link_collision {
         let msg = "Both loan accounts are linked to tracked assets; unlink one asset before merging."
             .to_string();
         blockers.push(msg.clone());
         keep_primary_blockers.push(msg);
     }
 
-    let has_balance_conflict: bool = conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM account_balances d
-            JOIN account_balances p ON p.account_id = ?1 AND p.as_of_date = d.as_of_date
-            WHERE d.account_id = ?2 AND d.balance_cents != p.balance_cents
-        )",
-        rusqlite::params![primary_id, dup_id],
-        |r| r.get(0),
-    )?;
-    if has_balance_conflict {
+    if shared.has_balance_conflict {
         blockers.push(
             "Conflicting balance snapshots exist on the same date; reconcile balances before merging."
                 .to_string(),
         );
     }
 
-    let has_monarch_acct_collision: bool = conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM monarch_account_links d
-            JOIN monarch_account_links p
-              ON p.user_id = d.user_id AND p.source_name = d.source_name
-            WHERE d.account_id = ?2 AND p.account_id = ?1
-        )",
-        rusqlite::params![primary_id, dup_id],
-        |r| r.get(0),
-    )?;
-    let has_monarch_tx_collision: bool = conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM monarch_transaction_links d
-            JOIN monarch_transaction_links p
-              ON p.account_id = ?1 AND p.source_key = d.source_key
-            WHERE d.account_id = ?2
-        )",
-        rusqlite::params![primary_id, dup_id],
-        |r| r.get(0),
-    )?;
+    let has_monarch_acct_collision = shared.has_monarch_acct_collision;
+    let has_monarch_tx_collision = shared.has_monarch_tx_collision;
     let has_monarch_journal: bool = conn.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM monarch_import_changes
@@ -4080,6 +4192,15 @@ fn evaluate_duplicate_pair_evidence(
     primary: &DedupCandidate,
     dup: &DedupCandidate,
 ) -> Option<(&'static str, Option<String>, usize)> {
+    evaluate_duplicate_pair_evidence_with_cache(conn, primary, dup, None)
+}
+
+fn evaluate_duplicate_pair_evidence_with_cache(
+    conn: &rusqlite::Connection,
+    primary: &DedupCandidate,
+    dup: &DedupCandidate,
+    overlap_cache: Option<&mut HashMap<String, Vec<OverlapTxRow>>>,
+) -> Option<(&'static str, Option<String>, usize)> {
     if primary.id == dup.id
         || primary.connection_id.is_none()
         || dup.connection_id.is_none()
@@ -4103,7 +4224,10 @@ fn evaluate_duplicate_pair_evidence(
         && dup_provider_label.chars().count() >= 4
         && dup_provider_label == prim_provider_label;
     let bal_close = balances_close(primary.current_balance_cents, dup.current_balance_cents);
-    let tx_overlap = count_account_tx_overlap(conn, &primary.id, &dup.id);
+    let tx_overlap = match overlap_cache {
+        Some(cache) => count_account_tx_overlap_cached(conn, &primary.id, &dup.id, cache),
+        None => count_account_tx_overlap(conn, &primary.id, &dup.id),
+    };
     let reason = if same_conn {
         same_connection_duplicate_reason(
             &primary.institution_name,
@@ -4185,6 +4309,7 @@ async fn list_duplicate_accounts(
 
     let mut suggestions: Vec<DuplicateAccountSuggestion> = Vec::new();
     let mut claimed: HashSet<String> = HashSet::new();
+    let mut overlap_cache: HashMap<String, Vec<OverlapTxRow>> = HashMap::new();
 
     for i in 0..rows.len() {
         let (ref primary, _) = rows[i];
@@ -4200,9 +4325,12 @@ async fn list_duplicate_accounts(
             if claimed.contains(&dup.id) || !user_can_merge_pair(&user, primary, dup) {
                 continue;
             }
-            if let Some((reason, mask, tx_overlap)) =
-                evaluate_duplicate_pair_evidence(conn, primary, dup)
-            {
+            if let Some((reason, mask, tx_overlap)) = evaluate_duplicate_pair_evidence_with_cache(
+                conn,
+                primary,
+                dup,
+                Some(&mut overlap_cache),
+            ) {
                 matches_for_primary.push((j, reason, mask, tx_overlap));
             }
         }
@@ -4211,24 +4339,17 @@ async fn list_duplicate_accounts(
             let (ref dup, ref dup_ext) = rows[j];
             let (_, ref prim_ext) = rows[i];
             let dup_conn = dup.connection_id.as_deref().unwrap_or("");
-            let plan = plan_duplicate_merge(
+            let (plan, swap_plan) = plan_duplicate_merge_pair(
                 conn,
                 &primary.id,
                 &dup.id,
                 prim_conn,
                 dup_conn,
+                prim_ext.as_deref(),
                 dup_ext.as_deref(),
             )?;
             let (merge_revision, swap_merge_revision) =
                 compute_merge_revision_pair(conn, &primary.id, &dup.id)?;
-            let swap_plan = plan_duplicate_merge(
-                conn,
-                &dup.id,
-                &primary.id,
-                dup_conn,
-                prim_conn,
-                prim_ext.as_deref(),
-            )?;
             claimed.insert(primary.id.clone());
             claimed.insert(dup.id.clone());
             suggestions.push(DuplicateAccountSuggestion {
