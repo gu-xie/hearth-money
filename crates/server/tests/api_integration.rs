@@ -2411,3 +2411,143 @@ async fn simplefin_claim_verifies_connectivity_and_syncs_in_background() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn list_transactions_uses_date_indexes_and_negotiates_gzip_for_large_ledgers() {
+    use std::io::Read;
+
+    let state = AppState::new_in_memory_demo().unwrap();
+    {
+        let db = state.lock_db().unwrap();
+        let conn = db.conn();
+
+        // Seed 1,500 additional transactions across 150 dates so response exceeds gzip threshold.
+        let acct_id: String = conn
+            .query_row("SELECT id FROM accounts LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO transactions (
+                        id, account_id, fingerprint, posted_date, amount_cents, currency,
+                        raw_name, merchant_name, notes, is_pending, is_reviewed, is_hidden,
+                        is_transfer, user_locked_category, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, 'USD', ?6, ?7, '', 0, ?8, 0, 0, 0, ?9, ?9)",
+                )
+                .unwrap();
+            for i in 0..1500_i64 {
+                let day = 1 + (i % 28);
+                let month = 1 + ((i / 28) % 12);
+                let date = format!("2025-{month:02}-{day:02}");
+                let reviewed = if i < 750 { 0 } else { 1 };
+                let ts = format!("{date}T12:{:02}:00Z", i % 60);
+                stmt.execute(rusqlite::params![
+                    format!("tx-perf-test-{i}"),
+                    acct_id,
+                    format!("fp-perf-test-{i}"),
+                    date,
+                    -(500 + (i % 5000)),
+                    format!("RAW MERCHANT #{i} SAN FRANCISCO CA"),
+                    format!("Perf Merchant {}", i % 40),
+                    reviewed,
+                    ts,
+                ])
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        // Verify EXPLAIN QUERY PLAN avoids temp B-tree sorting on both All and Triage queries.
+        let explain = |sql: &str| -> Vec<String> {
+            let mut s = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            s.query_map([DEMO_ALEX_ID], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+
+        let all_plan = explain(
+            "SELECT t.id FROM transactions t
+             JOIN accounts a ON a.id = t.account_id
+             WHERE (a.visibility = 'shared' OR a.owner_user_id = ?)
+               AND t.is_hidden = 0 AND a.is_hidden = 0
+             ORDER BY t.posted_date DESC, t.created_at DESC",
+        );
+        let all_plan_joined = all_plan.join(" | ");
+        assert!(
+            all_plan_joined.contains("idx_transactions_visible_date"),
+            "expected idx_transactions_visible_date in plan: {all_plan_joined}"
+        );
+        assert!(
+            !all_plan_joined.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "unexpected temp B-tree sort in all-transactions plan: {all_plan_joined}"
+        );
+
+        let triage_plan = explain(
+            "SELECT t.id FROM transactions t
+             JOIN accounts a ON a.id = t.account_id
+             WHERE (a.visibility = 'shared' OR a.owner_user_id = ?)
+               AND t.is_reviewed = 0 AND t.is_hidden = 0 AND a.is_hidden = 0
+             ORDER BY t.posted_date DESC, t.created_at DESC",
+        );
+        let triage_plan_joined = triage_plan.join(" | ");
+        assert!(
+            triage_plan_joined.contains("idx_transactions_triage_date"),
+            "expected idx_transactions_triage_date in plan: {triage_plan_joined}"
+        );
+        assert!(
+            !triage_plan_joined.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "unexpected temp B-tree sort in triage plan: {triage_plan_joined}"
+        );
+    }
+
+    let app = build_router(state);
+
+    // 1. Plain JSON request (no Accept: application/gzip) returns application/json
+    let req_plain = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/transactions")
+        .body(Body::empty())
+        .unwrap();
+    let resp_plain = app.clone().oneshot(req_plain).await.unwrap();
+    assert_eq!(resp_plain.status(), StatusCode::OK);
+    assert_eq!(
+        resp_plain.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    let plain_bytes = axum::body::to_bytes(resp_plain.into_body(), 10 * 1024 * 1024)
+        .await
+        .unwrap();
+    let plain_json: Vec<Value> = serde_json::from_slice(&plain_bytes).unwrap();
+    assert!(plain_json.len() >= 1500);
+
+    // 2. Gzip-negotiated request returns application/gzip, drastically smaller, identical payload
+    let req_gz = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/transactions")
+        .header(header::ACCEPT, "application/gzip, application/json")
+        .body(Body::empty())
+        .unwrap();
+    let resp_gz = app.clone().oneshot(req_gz).await.unwrap();
+    assert_eq!(resp_gz.status(), StatusCode::OK);
+    assert_eq!(
+        resp_gz.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/gzip"
+    );
+    assert_eq!(resp_gz.headers().get(header::VARY).unwrap(), "Accept");
+    let gz_bytes = axum::body::to_bytes(resp_gz.into_body(), 10 * 1024 * 1024)
+        .await
+        .unwrap();
+    assert!(
+        gz_bytes.len() * 4 < plain_bytes.len(),
+        "expected >=4x gzip reduction (raw={}B, gz={}B)",
+        plain_bytes.len(),
+        gz_bytes.len()
+    );
+
+    let mut decoder = flate2::read::GzDecoder::new(gz_bytes.as_ref());
+    let mut decompressed = Vec::new();
+    decoder.read_to_end(&mut decompressed).unwrap();
+    assert_eq!(decompressed, plain_bytes.as_ref());
+}

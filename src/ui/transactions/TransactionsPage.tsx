@@ -13,42 +13,163 @@ import {
   METADATA_CACHE_TTL_MS,
   setCached,
   trackLocalMutation,
+  TRANSACTIONS_CACHE_TTL_MS,
   withSuppressedSseEcho,
 } from "../../state/dataCache";
 import { Icon } from "../shared/Icon";
 import { KeyboardHint } from "../shared/KeyboardHint";
 import { MoneyCell } from "../shared/MoneyCell";
-import { PrivacyBadge } from "../shared/PrivacyBadge";
 import { LedgerFilterBar } from "./LedgerFilterBar";
+import { DateGroupHeader, formatTxDateGroup, TransactionRow } from "./TransactionRow";
 import {
   parseLedgerFilterQuery,
   sortTransactions,
   type FilterFacetId,
   type LedgerSortOrder,
 } from "./filterQuery";
+import { useVirtualRows, type VirtualLedgerItem } from "./useVirtualRows";
 
-function formatTxDateGroup(isoDate: string): string {
-  const parts = isoDate.split("-");
-  if (parts.length !== 3) return isoDate;
-  const year = Number(parts[0]);
-  const month = Number(parts[1]);
-  const day = Number(parts[2]);
-  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return isoDate;
-  const d = new Date(year, month - 1, day);
-  if (Number.isNaN(d.getTime())) return isoDate;
-  const now = new Date();
-  const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-  const yest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
-  const yestIso = `${yest.getFullYear()}-${String(yest.getMonth() + 1).padStart(2, "0")}-${String(yest.getDate()).padStart(2, "0")}`;
-  if (isoDate === todayIso) return "Today";
-  if (isoDate === yestIso) return "Yesterday";
-  return d.toLocaleDateString("en-US", {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-    year: year !== now.getFullYear() ? "numeric" : undefined,
-  });
+interface VirtualTransactionListProps {
+  items: VirtualLedgerItem[];
+  txCount: number;
+  focusedIndex: number;
+  selectedIds: Set<string>;
+  expandedId: string | null;
+  catById: Map<string, Category>;
+  acctById: Map<string, Account>;
+  tagById: Map<string, Tag>;
+  categories: Category[];
+  tags: Tag[];
+  tagPickerOpen: boolean;
+  creatingRuleId: string | null;
+  categorySelectRef: React.RefObject<HTMLSelectElement | null>;
+  listRef: React.RefObject<HTMLDivElement | null>;
+  onRowClick: (tx: Transaction, idx: number, shiftKey: boolean) => void;
+  onCheckboxClick: (shiftKey: boolean) => void;
+  onCheckboxChange: (txId: string, idx: number) => void;
+  onMarkReviewed: (tx: Transaction) => void;
+  onCommitMerchant: (tx: Transaction, nextMerchant: string) => Promise<boolean>;
+  onCommitNotes: (tx: Transaction, nextNotes: string) => Promise<boolean>;
+  onAssignCategory: (tx: Transaction, categoryId: string | null) => void;
+  onOpenSplit: (tx: Transaction) => void;
+  onToggleTagPicker: () => void;
+  onToggleTag: (tx: Transaction, tagId: string) => void;
+  onCreateTagInline: (tx: Transaction, name: string) => Promise<boolean>;
+  onCreateRule: (tx: Transaction) => void;
+  onDeleteTx: (tx: Transaction) => void;
+  scrollToTxIndexRef: React.MutableRefObject<(txIndex: number) => void>;
 }
+
+const VirtualTransactionList: React.FC<VirtualTransactionListProps> = React.memo(
+  ({
+    items,
+    txCount,
+    focusedIndex,
+    selectedIds,
+    expandedId,
+    catById,
+    acctById,
+    tagById,
+    categories,
+    tags,
+    tagPickerOpen,
+    creatingRuleId,
+    categorySelectRef,
+    listRef,
+    onRowClick,
+    onCheckboxClick,
+    onCheckboxChange,
+    onMarkReviewed,
+    onCommitMerchant,
+    onCommitNotes,
+    onAssignCategory,
+    onOpenSplit,
+    onToggleTagPicker,
+    onToggleTag,
+    onCreateTagInline,
+    onCreateRule,
+    onDeleteTx,
+    scrollToTxIndexRef,
+  }) => {
+    const {
+      visibleItems,
+      topSpacerHeight,
+      bottomSpacerHeight,
+      setExpandedNode,
+      scrollToTxIndex,
+    } = useVirtualRows({
+      items,
+      txCount,
+      expandedTxId: expandedId,
+      listRef,
+    });
+
+    scrollToTxIndexRef.current = scrollToTxIndex;
+
+    return (
+      <>
+        {topSpacerHeight > 0 && (
+          <div aria-hidden="true" style={{ height: topSpacerHeight }} />
+        )}
+        {visibleItems.map((item) => {
+          if (item.kind === "date") {
+            return (
+              <DateGroupHeader
+                key={item.key}
+                label={item.label}
+                dayTotalCents={item.dayTotalCents}
+              />
+            );
+          }
+          const { tx, txIndex } = item;
+          const isFocused = txIndex === focusedIndex;
+          const isChecked = selectedIds.has(tx.id);
+          const isExpanded = expandedId === tx.id;
+          const cat = catById.get(tx.category_id ?? "") ?? null;
+          const suggested = catById.get(tx.ai_suggested_category_id ?? "") ?? null;
+          const acct = acctById.get(tx.account_id);
+
+          return (
+            <TransactionRow
+              key={item.key}
+              tx={tx}
+              idx={txIndex}
+              isFocused={isFocused}
+              isChecked={isChecked}
+              isExpanded={isExpanded}
+              cat={cat}
+              suggested={suggested}
+              acct={acct}
+              tagById={tagById}
+              onRowClick={onRowClick}
+              onCheckboxClick={onCheckboxClick}
+              onCheckboxChange={onCheckboxChange}
+              onMarkReviewed={onMarkReviewed}
+              expandedNodeRef={isExpanded ? setExpandedNode : undefined}
+              categories={isExpanded ? categories : undefined}
+              tags={isExpanded ? tags : undefined}
+              tagPickerOpen={isExpanded ? tagPickerOpen : undefined}
+              creatingRule={isExpanded ? creatingRuleId === tx.id : undefined}
+              categorySelectRef={isExpanded ? categorySelectRef : undefined}
+              onCommitMerchant={isExpanded ? onCommitMerchant : undefined}
+              onCommitNotes={isExpanded ? onCommitNotes : undefined}
+              onAssignCategory={isExpanded ? onAssignCategory : undefined}
+              onOpenSplit={isExpanded ? onOpenSplit : undefined}
+              onToggleTagPicker={isExpanded ? onToggleTagPicker : undefined}
+              onToggleTag={isExpanded ? onToggleTag : undefined}
+              onCreateTagInline={isExpanded ? onCreateTagInline : undefined}
+              onCreateRule={isExpanded ? onCreateRule : undefined}
+              onDeleteTx={isExpanded ? onDeleteTx : undefined}
+            />
+          );
+        })}
+        {bottomSpacerHeight > 0 && (
+          <div aria-hidden="true" style={{ height: bottomSpacerHeight }} />
+        )}
+      </>
+    );
+  },
+);
 
 type SimilarPrompt =
   | {
@@ -112,6 +233,8 @@ export const TransactionsPage: React.FC = () => {
   const focusedIndexRef = useRef(0);
   focusedIndexRef.current = focusedIndex;
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const selectedIdsRef = useRef(selectedIds);
+  selectedIdsRef.current = selectedIds;
   const selectionAnchorIdRef = useRef<string | null>(null);
   const lastCheckboxShiftRef = useRef(false);
   const selectAllCheckboxRef = useRef<HTMLInputElement | null>(null);
@@ -122,8 +245,6 @@ export const TransactionsPage: React.FC = () => {
 
   // Inline drawer pickers / modals
   const [tagPickerOpen, setTagPickerOpen] = useState(false);
-  const [newTagName, setNewTagName] = useState("");
-  const [creatingTag, setCreatingTag] = useState(false);
   const [splitModalOpen, setSplitModalOpen] = useState(false);
   const [splitTargetTx, setSplitTargetTx] = useState<Transaction | null>(null);
   const [splitAmounts, setSplitAmounts] = useState<
@@ -131,18 +252,13 @@ export const TransactionsPage: React.FC = () => {
   >([]);
   const [creatingRuleId, setCreatingRuleId] = useState<string | null>(null);
 
-  // Inline accordion edit field buffers
-  const [editMerchant, setEditMerchant] = useState("");
-  const [editNotes, setEditNotes] = useState("");
-
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const categorySelectRef = useRef<HTMLSelectElement | null>(null);
-  const rowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const scrollToTxIndexRef = useRef<(txIndex: number) => void>(() => {});
   const txFetchSeqRef = useRef(0);
   const similarLookupSeqRef = useRef(0);
   const inFlightReviewIdsRef = useRef<Set<string>>(new Set());
-  const cancelMerchantEditRef = useRef(false);
-  const cancelNotesEditRef = useRef(false);
   const prevExpandedIdRef = useRef<string | null>(null);
   const pendingOpenTagsRef = useRef(false);
   const activeViewKey = `${filterMode}::${effectiveSearch.trim().toLowerCase()}`;
@@ -216,6 +332,9 @@ export const TransactionsPage: React.FC = () => {
         const freshCats = !isRefresh
           ? getFreshCached<Category[]>(CACHE_KEYS.categories, METADATA_CACHE_TTL_MS)
           : undefined;
+        const freshAccts = !isRefresh
+          ? getFreshCached<Account[]>(CACHE_KEYS.accounts, METADATA_CACHE_TTL_MS)
+          : undefined;
         const freshTags = !isRefresh
           ? getFreshCached<Tag[]>(CACHE_KEYS.tags, METADATA_CACHE_TTL_MS)
           : undefined;
@@ -223,14 +342,16 @@ export const TransactionsPage: React.FC = () => {
           freshCats
             ? Promise.resolve(freshCats)
             : dedupeFetch(CACHE_KEYS.categories, () => api.getCategories()),
-          dedupeFetch(CACHE_KEYS.accounts, () => api.getAccounts()),
+          freshAccts
+            ? Promise.resolve(freshAccts)
+            : dedupeFetch(CACHE_KEYS.accounts, () => api.getAccounts()),
           freshTags
             ? Promise.resolve(freshTags)
             : dedupeFetch(CACHE_KEYS.tags, () => api.getTags()),
         ]);
         if (cancelled) return;
         if (!freshCats) setCached(CACHE_KEYS.categories, cats);
-        setCached(CACHE_KEYS.accounts, accts);
+        if (!freshAccts) setCached(CACHE_KEYS.accounts, accts);
         if (!freshTags) setCached(CACHE_KEYS.tags, tgs);
         setCategories(cats);
         setAccounts(accts);
@@ -246,17 +367,32 @@ export const TransactionsPage: React.FC = () => {
     };
   }, [refreshTick, pushToast]);
 
-  // Sequence-guarded, mutation-epoch-guarded, cache-backed transaction list loader.
-  const loadTransactions = useCallback(async () => {
+  // Sequence-guarded, mutation-epoch-guarded, freshness-aware cache-backed transaction loader.
+  const lastTxRefreshTickRef = useRef(refreshTick);
+  const loadTransactions = useCallback(async (forceRevalidate: boolean) => {
     const seq = ++txFetchSeqRef.current;
     const startEpoch = getDomainEpoch("transactions");
     const isFullLedgerView = filterMode === "all" && !effectiveSearch.trim();
     const cacheKey = CACHE_KEYS.transactions(filterMode, effectiveSearch);
+    const fresh = !forceRevalidate
+      ? getFreshCached<Transaction[]>(cacheKey, TRANSACTIONS_CACHE_TTL_MS)
+      : undefined;
+    if (fresh !== undefined) {
+      transactionsRef.current = fresh;
+      fullLedgerLoadedRef.current = isFullLedgerView;
+      setTransactions((cur) => (cur === fresh ? cur : fresh));
+      setFocusedIndex((idx) => (fresh.length === 0 ? 0 : Math.min(idx, fresh.length - 1)));
+      if (filterMode === "triage" && !effectiveSearch.trim()) {
+        setUnreviewedCountExact(fresh.length);
+      }
+      setLoaded(true);
+      return;
+    }
     const cached = getCached<Transaction[]>(cacheKey);
     fullLedgerLoadedRef.current = false;
     if (cached !== undefined) {
       transactionsRef.current = cached;
-      setTransactions(cached);
+      setTransactions((cur) => (cur === cached ? cur : cached));
       setFocusedIndex((idx) => (cached.length === 0 ? 0 : Math.min(idx, cached.length - 1)));
       setLoaded(true);
     }
@@ -286,7 +422,9 @@ export const TransactionsPage: React.FC = () => {
   }, [effectiveSearch, filterMode, pushToast, setUnreviewedCountExact]);
 
   useEffect(() => {
-    void loadTransactions();
+    const isRefresh = lastTxRefreshTickRef.current !== refreshTick;
+    lastTxRefreshTickRef.current = refreshTick;
+    void loadTransactions(isRefresh);
   }, [loadTransactions, refreshTick]);
 
   const catById = useMemo(() => new Map(categories.map((c) => [c.id, c])), [categories]);
@@ -309,6 +447,27 @@ export const TransactionsPage: React.FC = () => {
     return totals;
   }, [displayedTransactions, showDateGroups]);
 
+  const virtualItems = useMemo<VirtualLedgerItem[]>(() => {
+    const out: VirtualLedgerItem[] = [];
+    for (let idx = 0; idx < displayedTransactions.length; idx += 1) {
+      const tx = displayedTransactions[idx];
+      if (
+        showDateGroups &&
+        (idx === 0 || displayedTransactions[idx - 1].posted_date !== tx.posted_date)
+      ) {
+        out.push({
+          kind: "date",
+          key: `date:${tx.posted_date}`,
+          date: tx.posted_date,
+          label: formatTxDateGroup(tx.posted_date),
+          dayTotalCents: dailyTotals.get(tx.posted_date) ?? 0,
+        });
+      }
+      out.push({ kind: "tx", key: tx.id, tx, txIndex: idx });
+    }
+    return out;
+  }, [displayedTransactions, showDateGroups, dailyTotals]);
+
   const handleSortOrderChange = useCallback(
     (nextOrder: LedgerSortOrder) => {
       setSortOrder(nextOrder);
@@ -325,17 +484,6 @@ export const TransactionsPage: React.FC = () => {
   );
 
   const focusedTx = displayedTransactions[focusedIndex] ?? null;
-
-  // Sync inline accordion buffers when expanded transaction changes
-  const expandedTx = useMemo(
-    () => (expandedId ? transactions.find((t) => t.id === expandedId) ?? null : null),
-    [expandedId, transactions],
-  );
-
-  useEffect(() => {
-    setEditMerchant(expandedTx?.merchant_name ?? "");
-    setEditNotes(expandedTx?.notes ?? "");
-  }, [expandedTx?.id, expandedTx?.merchant_name, expandedTx?.notes]);
 
   useEffect(() => {
     if (prevExpandedIdRef.current !== expandedId) {
@@ -358,12 +506,9 @@ export const TransactionsPage: React.FC = () => {
     }
   }, [expandedId, focusedTx]);
 
-  // Smooth scroll-into-view on keyboard focus navigation
+  // Scroll focused row into view on keyboard navigation (works across virtualized rows)
   useEffect(() => {
-    const el = rowRefs.current.get(focusedIndex);
-    if (el && typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ block: "nearest" });
-    }
+    scrollToTxIndexRef.current(focusedIndex);
   }, [focusedIndex]);
 
   const mutateVisibleList = useCallback(
@@ -378,7 +523,7 @@ export const TransactionsPage: React.FC = () => {
       setTransactions((cur) => {
         const next = updater(cur);
         transactionsRef.current = next;
-        setCached(currentKey, next);
+        setCached(currentKey, next, { stale: true });
         setFocusedIndex((idx) => (next.length === 0 ? 0 : Math.min(idx, next.length - 1)));
         return next;
       });
@@ -629,21 +774,13 @@ export const TransactionsPage: React.FC = () => {
   );
 
   const commitInlineMerchant = useCallback(
-    async (tx: Transaction) => {
-      if (cancelMerchantEditRef.current) {
-        cancelMerchantEditRef.current = false;
-        setEditMerchant(tx.merchant_name);
-        return;
-      }
+    async (tx: Transaction, trimmed: string): Promise<boolean> => {
       if (!isWritable) {
-        setEditMerchant(tx.merchant_name);
         pushToast("Read-only mode: trial expired. Export stays unlocked.");
-        return;
+        return false;
       }
-      const trimmed = editMerchant.trim();
       if (!trimmed || trimmed === tx.merchant_name) {
-        setEditMerchant(tx.merchant_name);
-        return;
+        return true;
       }
       const viewKey = activeViewKeyRef.current;
 
@@ -660,6 +797,7 @@ export const TransactionsPage: React.FC = () => {
           fromMerchant: tx.merchant_name,
           toMerchant: trimmed,
         });
+        return true;
       } catch (err) {
         mutateVisibleList(
           (cur) =>
@@ -668,46 +806,41 @@ export const TransactionsPage: React.FC = () => {
             ),
           viewKey,
         );
-        setEditMerchant(tx.merchant_name);
         pushToast(err instanceof Error ? err.message : "Failed to update merchant name");
+        return false;
       }
     },
-    [editMerchant, isWritable, mutateVisibleList, probeSimilarTransactions, pushToast],
+    [isWritable, mutateVisibleList, probeSimilarTransactions, pushToast],
   );
 
   const commitInlineNotes = useCallback(
-    async (tx: Transaction) => {
-      if (cancelNotesEditRef.current) {
-        cancelNotesEditRef.current = false;
-        setEditNotes(tx.notes);
-        return;
-      }
+    async (tx: Transaction, nextNotes: string): Promise<boolean> => {
       if (!isWritable) {
-        setEditNotes(tx.notes);
         pushToast("Read-only mode: trial expired. Export stays unlocked.");
-        return;
+        return false;
       }
-      if (editNotes === tx.notes) return;
+      if (nextNotes === tx.notes) return true;
       const viewKey = activeViewKeyRef.current;
 
       mutateVisibleList(
-        (cur) => cur.map((item) => (item.id === tx.id ? { ...item, notes: editNotes } : item)),
+        (cur) => cur.map((item) => (item.id === tx.id ? { ...item, notes: nextNotes } : item)),
         viewKey,
       );
       pushToast(`Saved notes on ${tx.merchant_name}`, true);
 
       try {
-        await trackLocalMutation(api.updateTransaction(tx.id, { notes: editNotes }));
+        await trackLocalMutation(api.updateTransaction(tx.id, { notes: nextNotes }));
+        return true;
       } catch (err) {
         mutateVisibleList(
           (cur) => cur.map((item) => (item.id === tx.id ? { ...item, notes: tx.notes } : item)),
           viewKey,
         );
-        setEditNotes(tx.notes);
         pushToast(err instanceof Error ? err.message : "Failed to save notes");
+        return false;
       }
     },
-    [editNotes, isWritable, mutateVisibleList, pushToast],
+    [isWritable, mutateVisibleList, pushToast],
   );
 
   const handleDeleteTx = useCallback(
@@ -824,29 +957,29 @@ export const TransactionsPage: React.FC = () => {
     }
   };
 
-  const handleCreateTagInline = async (tx: Transaction) => {
-    if (!isWritable) {
-      pushToast("Read-only mode: trial expired. Export stays unlocked.");
-      return;
-    }
-    const trimmed = newTagName.trim();
-    if (!trimmed || creatingTag) return;
-    setCreatingTag(true);
-    try {
-      const created = await api.createTag(trimmed);
-      setTags((prev) => {
-        const next = [...prev, created];
-        setCached(CACHE_KEYS.tags, next);
-        return next;
-      });
-      setNewTagName("");
-      await toggleTag(tx, created.id);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Failed to create tag");
-    } finally {
-      setCreatingTag(false);
-    }
-  };
+  const handleCreateTagInline = useCallback(
+    async (tx: Transaction, trimmed: string): Promise<boolean> => {
+      if (!isWritable) {
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return false;
+      }
+      if (!trimmed) return false;
+      try {
+        const created = await api.createTag(trimmed);
+        setTags((prev) => {
+          const next = [...prev, created];
+          setCached(CACHE_KEYS.tags, next);
+          return next;
+        });
+        await toggleTag(tx, created.id);
+        return true;
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : "Failed to create tag");
+        return false;
+      }
+    },
+    [isWritable, pushToast, toggleTag],
+  );
 
   const autoCategorizedIds = useMemo(
     () => transactions.filter((t) => !t.is_reviewed && Boolean(t.category_id)).map((t) => t.id),
@@ -859,46 +992,53 @@ export const TransactionsPage: React.FC = () => {
   const needsCategoryCount = transactions.length - autoCategorizedIds.length - suggestionCount;
   const retrySuggestions = needsCategoryCount === 0 && suggestionCount > 0;
 
-  const handleBulkCategorize = async (categoryId: string | null) => {
+  const handleBulkCategorize = useCallback(
+    async (categoryId: string | null) => {
+      if (!isWritable) {
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return;
+      }
+      const curSelected = selectedIdsRef.current;
+      if (curSelected.size === 0) return;
+      const ids = Array.from(curSelected);
+      const idSet = new Set(ids);
+      const viewKey = activeViewKeyRef.current;
+      const catName = categoryId ? (catById.get(categoryId)?.name ?? "Category") : "Uncategorized";
+
+      mutateVisibleList(
+        (cur) =>
+          cur.map((t) =>
+            idSet.has(t.id)
+              ? { ...t, category_id: categoryId, user_locked_category: Boolean(categoryId) }
+              : t,
+          ),
+        viewKey,
+      );
+      pushToast(`Categorized ${ids.length} transactions as "${catName}"`, true);
+      try {
+        await trackLocalMutation(api.bulkUpdateTransactions(ids, { category_id: categoryId }));
+      } catch (err) {
+        invalidateCache(["transactions:", ...ANALYTICS_CACHE_PREFIXES]);
+        triggerRefresh();
+        pushToast(err instanceof Error ? err.message : "Failed to categorize selected transactions");
+      }
+    },
+    [catById, isWritable, mutateVisibleList, pushToast, triggerRefresh],
+  );
+
+  const handleBulkReview = useCallback(async () => {
     if (!isWritable) {
       pushToast("Read-only mode: trial expired. Export stays unlocked.");
       return;
     }
-    if (selectedIds.size === 0) return;
-    const ids = Array.from(selectedIds);
+    const curSelected = selectedIdsRef.current;
+    if (curSelected.size === 0) return;
+    const ids = Array.from(curSelected);
     const idSet = new Set(ids);
     const viewKey = activeViewKeyRef.current;
-    const catName = categoryId ? (catById.get(categoryId)?.name ?? "Category") : "Uncategorized";
-
-    mutateVisibleList(
-      (cur) =>
-        cur.map((t) =>
-          idSet.has(t.id)
-            ? { ...t, category_id: categoryId, user_locked_category: Boolean(categoryId) }
-            : t,
-        ),
-      viewKey,
-    );
-    pushToast(`Categorized ${ids.length} transactions as "${catName}"`, true);
-    try {
-      await trackLocalMutation(api.bulkUpdateTransactions(ids, { category_id: categoryId }));
-    } catch (err) {
-      invalidateCache(["transactions:", ...ANALYTICS_CACHE_PREFIXES]);
-      triggerRefresh();
-      pushToast(err instanceof Error ? err.message : "Failed to categorize selected transactions");
-    }
-  };
-
-  const handleBulkReview = async () => {
-    if (!isWritable) {
-      pushToast("Read-only mode: trial expired. Export stays unlocked.");
-      return;
-    }
-    if (selectedIds.size === 0) return;
-    const ids = Array.from(selectedIds);
-    const idSet = new Set(ids);
-    const viewKey = activeViewKeyRef.current;
-    const unreviewedAffected = transactions.filter((t) => idSet.has(t.id) && !t.is_reviewed).length;
+    const unreviewedAffected = transactionsRef.current.filter(
+      (t) => idSet.has(t.id) && !t.is_reviewed,
+    ).length;
 
     setSelectedIds(new Set());
     mutateVisibleList(
@@ -918,7 +1058,7 @@ export const TransactionsPage: React.FC = () => {
       triggerRefresh();
       pushToast(err instanceof Error ? err.message : "Failed to review selected transactions");
     }
-  };
+  }, [adjustUnreviewedCount, filterMode, isWritable, mutateVisibleList, pushToast, triggerRefresh]);
 
   const handleApproveCategorized = async () => {
     if (!isWritable) {
@@ -1101,49 +1241,52 @@ export const TransactionsPage: React.FC = () => {
     }
   };
 
-  const createRuleFor = async (tx: Transaction) => {
-    if (!isWritable) {
-      pushToast("Read-only mode: trial expired. Export stays unlocked.");
-      return;
-    }
-    if (creatingRuleId) return;
-    const catId = tx.category_id ?? tx.ai_suggested_category_id;
-    if (!catId) {
-      pushToast("Assign a category first before creating a rule for this merchant");
-      return;
-    }
-    setCreatingRuleId(tx.id);
-    try {
-      await api.createRule({
-        name: `${tx.merchant_name} -> ${catById.get(catId)?.name ?? "Category"}`,
-        priority: 5,
-        is_enabled: true,
-        conditions: {
-          merchant_contains: tx.merchant_name,
-          direction: tx.amount_cents < 0 ? "outflow" : "inflow",
-        },
-        actions: {
-          set_category_id: catId,
-          mark_reviewed: true,
-        },
-        stop_processing: true,
-      });
-      const applied = await api.applyRules();
-      invalidateCache(["transactions:", CACHE_KEYS.rules, ...ANALYTICS_CACHE_PREFIXES]);
-      setSimilarPrompt(null);
-      triggerRefresh();
-      pushToast(
-        applied.updated_count > 0
-          ? `Saved rule for "${tx.merchant_name}" · updated ${applied.updated_count} matching ${applied.updated_count === 1 ? "transaction" : "transactions"}`
-          : `Saved deterministic rule for "${tx.merchant_name}"`,
-        applied.updated_count > 0,
-      );
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Failed to create rule");
-    } finally {
-      setCreatingRuleId(null);
-    }
-  };
+  const createRuleFor = useCallback(
+    async (tx: Transaction) => {
+      if (!isWritable) {
+        pushToast("Read-only mode: trial expired. Export stays unlocked.");
+        return;
+      }
+      if (creatingRuleId) return;
+      const catId = tx.category_id ?? tx.ai_suggested_category_id;
+      if (!catId) {
+        pushToast("Assign a category first before creating a rule for this merchant");
+        return;
+      }
+      setCreatingRuleId(tx.id);
+      try {
+        await api.createRule({
+          name: `${tx.merchant_name} -> ${catById.get(catId)?.name ?? "Category"}`,
+          priority: 5,
+          is_enabled: true,
+          conditions: {
+            merchant_contains: tx.merchant_name,
+            direction: tx.amount_cents < 0 ? "outflow" : "inflow",
+          },
+          actions: {
+            set_category_id: catId,
+            mark_reviewed: true,
+          },
+          stop_processing: true,
+        });
+        const applied = await api.applyRules();
+        invalidateCache(["transactions:", CACHE_KEYS.rules, ...ANALYTICS_CACHE_PREFIXES]);
+        setSimilarPrompt(null);
+        triggerRefresh();
+        pushToast(
+          applied.updated_count > 0
+            ? `Saved rule for "${tx.merchant_name}" · updated ${applied.updated_count} matching ${applied.updated_count === 1 ? "transaction" : "transactions"}`
+            : `Saved deterministic rule for "${tx.merchant_name}"`,
+          applied.updated_count > 0,
+        );
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : "Failed to create rule");
+      } finally {
+        setCreatingRuleId(null);
+      }
+    },
+    [catById, creatingRuleId, isWritable, pushToast, triggerRefresh],
+  );
 
   const handleSearchChange = useCallback(
     (next: string, immediate?: boolean) => {
@@ -1394,6 +1537,98 @@ export const TransactionsPage: React.FC = () => {
     selectRangeTo,
   ]);
 
+  const handleRowClick = useCallback(
+    (tx: Transaction, idx: number, shiftKey: boolean) => {
+      if (shiftKey) {
+        selectRangeTo(idx);
+        focusedIndexRef.current = idx;
+        setFocusedIndex(idx);
+        return;
+      }
+      focusedIndexRef.current = idx;
+      setFocusedIndex(idx);
+      if (selectedIdsRef.current.size === 0 || !selectionAnchorIdRef.current) {
+        selectionAnchorIdRef.current = tx.id;
+      }
+      setExpandedId((cur) => (cur === tx.id ? null : tx.id));
+    },
+    [selectRangeTo],
+  );
+
+  const handleCheckboxClick = useCallback((shiftKey: boolean) => {
+    lastCheckboxShiftRef.current = shiftKey;
+  }, []);
+
+  const handleCheckboxChange = useCallback(
+    (txId: string, idx: number) => {
+      const isShift = lastCheckboxShiftRef.current;
+      lastCheckboxShiftRef.current = false;
+      if (isShift) {
+        selectRangeTo(idx);
+        focusedIndexRef.current = idx;
+        setFocusedIndex(idx);
+      } else {
+        toggleSingleSelection(txId, idx);
+      }
+    },
+    [selectRangeTo, toggleSingleSelection],
+  );
+
+  const handleClearSelection = useCallback(() => {
+    setSelectedIds(new Set());
+    selectionAnchorIdRef.current = null;
+  }, []);
+
+  const handleBulkReviewClick = useCallback(() => {
+    void handleBulkReview();
+  }, [handleBulkReview]);
+
+  const handleBulkCategorizeClick = useCallback(
+    (catId: string | null) => {
+      void handleBulkCategorize(catId);
+    },
+    [handleBulkCategorize],
+  );
+
+  const handleMarkReviewedClick = useCallback(
+    (tx: Transaction) => {
+      void markReviewed(tx);
+    },
+    [markReviewed],
+  );
+
+  const handleAssignCategoryClick = useCallback(
+    (tx: Transaction, catId: string | null) => {
+      void assignCategory(tx, catId);
+    },
+    [assignCategory],
+  );
+
+  const handleToggleTagPicker = useCallback(() => {
+    setTagPickerOpen((o) => !o);
+  }, []);
+
+  const handleToggleTagClick = useCallback(
+    (tx: Transaction, tagId: string) => {
+      void toggleTag(tx, tagId);
+    },
+    [toggleTag],
+  );
+
+  const handleCreateRuleClick = useCallback(
+    (tx: Transaction) => {
+      void createRuleFor(tx);
+    },
+    [createRuleFor],
+  );
+
+  const handleDeleteTxClick = useCallback(
+    (tx: Transaction) => {
+      void handleDeleteTx(tx);
+    },
+    [handleDeleteTx],
+  );
+
   const isEmptyVault = loaded && accounts.length === 0 && !search.trim();
   const canSeedSample = demoMode || currentUser?.role === "admin";
 
@@ -1416,13 +1651,10 @@ export const TransactionsPage: React.FC = () => {
             transactions={displayedTransactions}
             selectedIds={selectedIds}
             isWritable={isWritable}
-            onBulkReview={() => void handleBulkReview()}
-            onBulkCategorize={(catId) => void handleBulkCategorize(catId)}
+            onBulkReview={handleBulkReviewClick}
+            onBulkCategorize={handleBulkCategorizeClick}
             onSelectAll={toggleSelectAll}
-            onClearSelection={() => {
-              setSelectedIds(new Set());
-              selectionAnchorIdRef.current = null;
-            }}
+            onClearSelection={handleClearSelection}
             openPopover={openFilterPopover}
             onOpenPopoverChange={setOpenFilterPopover}
           />
@@ -1534,8 +1766,8 @@ export const TransactionsPage: React.FC = () => {
           )}
         </div>
 
-        {/* Transaction Rows with Sticky Column Header */}
-        <div className="triage-list" role="listbox" aria-label="Transactions list">
+        {/* Transaction Rows with Sticky Column Header (Virtualized for large ledgers) */}
+        <div ref={listRef} className="triage-list" role="listbox" aria-label="Transactions list">
           {transactions.length > 0 && (
             <div className="tx-header-row">
               <input
@@ -1556,388 +1788,36 @@ export const TransactionsPage: React.FC = () => {
             </div>
           )}
 
-          {displayedTransactions.map((tx, idx) => {
-              const showDateHeader =
-                showDateGroups &&
-                (idx === 0 || displayedTransactions[idx - 1].posted_date !== tx.posted_date);
-              const dayTotalCents = showDateGroups ? dailyTotals.get(tx.posted_date) ?? 0 : 0;
-              const isFocused = idx === focusedIndex;
-              const isChecked = selectedIds.has(tx.id);
-              const isExpanded = expandedId === tx.id;
-              const cat = catById.get(tx.category_id ?? "") ?? null;
-              const suggested = catById.get(tx.ai_suggested_category_id ?? "") ?? null;
-              const acct = acctById.get(tx.account_id);
-              const txAiScores =
-                isExpanded && tx.ai_scores
-                  ? Object.entries(tx.ai_scores).sort((a, b) => b[1] - a[1])
-                  : [];
-              const scoreByName = isExpanded && txAiScores.length > 0 ? new Map(txAiScores) : null;
-
-              return (
-                <React.Fragment key={tx.id}>
-                  {showDateHeader && (
-                    <div className="tx-date-header" aria-hidden="true">
-                      <span>{formatTxDateGroup(tx.posted_date)}</span>
-                      {dayTotalCents !== 0 && (
-                        <span className="tabular-nums tx-date-subtotal">
-                          <MoneyCell cents={dayTotalCents} showSign={dayTotalCents > 0} />
-                        </span>
-                      )}
-                    </div>
-                  )}
-                  <div className={`tx-item ${isExpanded ? "expanded" : ""}`}>
-                <div
-                  ref={(el) => {
-                    if (el) rowRefs.current.set(idx, el);
-                    else rowRefs.current.delete(idx);
-                  }}
-                  role="option"
-                  aria-selected={isFocused}
-                  aria-expanded={isExpanded}
-                  data-testid={`tx-row-${idx}`}
-                  data-focused={isFocused ? "true" : "false"}
-                  className={`tx-row ${isFocused ? "focused" : ""} ${!tx.is_reviewed ? "unreviewed" : ""}`}
-                  onClick={(e) => {
-                    if (e.shiftKey) {
-                      e.preventDefault();
-                      window.getSelection?.()?.removeAllRanges?.();
-                      selectRangeTo(idx);
-                      focusedIndexRef.current = idx;
-                      setFocusedIndex(idx);
-                      return;
-                    }
-                    focusedIndexRef.current = idx;
-                    setFocusedIndex(idx);
-                    if (selectedIds.size === 0 || !selectionAnchorIdRef.current) {
-                      selectionAnchorIdRef.current = tx.id;
-                    }
-                    setExpandedId((cur) => (cur === tx.id ? null : tx.id));
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={isChecked}
-                    onChange={() => {
-                      const isShift = lastCheckboxShiftRef.current;
-                      lastCheckboxShiftRef.current = false;
-                      if (isShift) {
-                        selectRangeTo(idx);
-                        focusedIndexRef.current = idx;
-                        setFocusedIndex(idx);
-                      } else {
-                        toggleSingleSelection(tx.id, idx);
-                      }
-                    }}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      lastCheckboxShiftRef.current = e.shiftKey;
-                      if (e.shiftKey) {
-                        window.getSelection?.()?.removeAllRanges?.();
-                      }
-                    }}
-                    aria-label={`Select ${tx.merchant_name}`}
-                  />
-
-                  <span className="tabular-nums tx-row-hide-sm" style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                    {tx.posted_date}
-                  </span>
-
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                      <span className="tx-merchant-text">{tx.merchant_name}</span>
-                      {tx.is_pending && (
-                        <span className="badge badge-cloud" style={{ fontSize: 10, padding: "0 5px" }}>
-                          Pending
-                        </span>
-                      )}
-                      {tx.notes && !isExpanded && (
-                        <span className="tx-note-dot" title={tx.notes} aria-label="Has note" />
-                      )}
-                      {!isExpanded &&
-                        tx.tag_ids.slice(0, 2).map((tid) => {
-                          const tg = tagById.get(tid);
-                          return tg ? (
-                            <span key={tid} className="badge chip-shared" style={{ fontSize: 10, padding: "0 5px" }}>
-                              {tg.name}
-                            </span>
-                          ) : null;
-                        })}
-                    </div>
-                    <div className="mono tx-raw-sub">{tx.raw_name}</div>
-                  </div>
-
-                  <div className="tx-cell-cat tx-row-hide-sm">
-                    {cat ? (
-                      <span className="badge chip-shared">
-                        <span
-                          className="tx-cat-dot"
-                          style={{ background: cat.color || "var(--green)" }}
-                          aria-hidden="true"
-                        />
-                        {cat.name}
-                      </span>
-                    ) : suggested ? (
-                      <span className="badge badge-local tx-suggestion" title={`Suggested category: ${suggested.name}`}>
-                        <Icon name="sparkles" size={10} /> Suggested · {suggested.name}
-                      </span>
-                    ) : (
-                      <span className="badge" style={{ color: "var(--text-muted)" }}>
-                        Uncategorized
-                      </span>
-                    )}
-                    {tx.ai_confidence != null && !tx.user_locked_category && (
-                      <span className="tabular-nums" style={{ fontSize: 10, color: "var(--text-muted)" }}>
-                        {Math.round(tx.ai_confidence * 100)}%
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="tx-cell-acct tx-row-hide-sm">
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {acct?.name ?? "Account"}
-                    </span>
-                    {acct?.visibility === "private" && (
-                      <span className="badge chip-private" style={{ fontSize: 9, padding: "0 4px" }}>
-                        Private
-                      </span>
-                    )}
-                  </div>
-
-                  <div style={{ textAlign: "right", fontWeight: 500 }}>
-                    <MoneyCell cents={tx.amount_cents} colorize showSign={tx.amount_cents > 0} />
-                  </div>
-
-                  <button
-                    type="button"
-                    className={`btn btn-icon tx-row-hide-sm ${tx.is_reviewed ? "btn-ghost" : ""}`}
-                    title={tx.is_reviewed ? "Reviewed" : !cat && suggested
-                      ? `Confirm ${suggested.name} and mark reviewed (V)`
-                      : "Review & Lock (V)"}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void markReviewed(tx);
-                    }}
-                  >
-                    <Icon name="check" size={13} />
-                  </button>
-                </div>
-
-                {/* Inline Accordion Pop-Down Drawer */}
-                {isExpanded && (
-                  <div className="tx-drawer" onClick={(e) => e.stopPropagation()}>
-                    <div className="tx-drawer-grid">
-                      <label className="tx-drawer-field">
-                        <span className="section-label">Merchant</span>
-                        <input
-                          type="text"
-                          className="input tx-drawer-input"
-                          value={editMerchant}
-                          onChange={(e) => setEditMerchant(e.target.value)}
-                          onBlur={() => void commitInlineMerchant(tx)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.currentTarget.blur();
-                            } else if (e.key === "Escape") {
-                              cancelMerchantEditRef.current = true;
-                              setEditMerchant(tx.merchant_name);
-                              e.currentTarget.blur();
-                            }
-                          }}
-                          aria-label="Edit merchant name"
-                        />
-                      </label>
-
-                      <label className="tx-drawer-field">
-                        <span className="section-label">Category</span>
-                        <select
-                          ref={isFocused ? categorySelectRef : undefined}
-                          className="select tx-drawer-input"
-                          value={tx.category_id ?? ""}
-                          aria-label="Category"
-                          onChange={(e) => {
-                            void assignCategory(tx, e.target.value || null);
-                            e.currentTarget.blur();
-                          }}
-                        >
-                          <option value="">
-                            {suggested
-                              ? `Suggested: ${suggested.name}${tx.ai_confidence != null ? ` (${Math.round(tx.ai_confidence * 100)}%)` : ""}`
-                              : "Uncategorized"}
-                          </option>
-                          {categories.map((c) => {
-                            const score = scoreByName?.get(c.name);
-                            return (
-                              <option key={c.id} value={c.id}>
-                                {c.name}
-                                {score != null ? ` (AI ${Math.round(score * 100)}%)` : ""}
-                              </option>
-                            );
-                          })}
-                        </select>
-                      </label>
-
-                      <label className="tx-drawer-field">
-                        <span className="section-label">Notes</span>
-                        <input
-                          type="text"
-                          className="input tx-drawer-input"
-                          placeholder="Add memo…"
-                          value={editNotes}
-                          onChange={(e) => setEditNotes(e.target.value)}
-                          onBlur={() => void commitInlineNotes(tx)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.currentTarget.blur();
-                            } else if (e.key === "Escape") {
-                              cancelNotesEditRef.current = true;
-                              setEditNotes(tx.notes);
-                              e.currentTarget.blur();
-                            }
-                          }}
-                          aria-label="Transaction note"
-                        />
-                      </label>
-                    </div>
-
-                    {(txAiScores.length > 0 || suggested) && (
-                      <div className="tx-ai-bars" data-testid="ai-breakdown">
-                        <div className="tx-ai-bars-head">
-                          <span className="section-label">AI Classification</span>
-                          <PrivacyBadge scope={tx.ai_privacy_scope ?? "on_this_host"} />
-                        </div>
-                        {txAiScores.slice(0, 3).map(([label, score], i) => (
-                          <div key={label} className="tx-ai-bar-row">
-                            <span className="tx-ai-bar-label">{label}</span>
-                            <div className="prob-bar-track">
-                              <div
-                                className="prob-bar-fill"
-                                style={{
-                                  width: `${Math.round(score * 100)}%`,
-                                  opacity: i === 0 ? 1 : 0.45,
-                                }}
-                              />
-                            </div>
-                            <span className="tabular-nums tx-ai-bar-pct">{Math.round(score * 100)}%</span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    <div className="tx-drawer-actions">
-                      <div className="tx-drawer-left">
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-sm"
-                          onClick={() => void markReviewed(tx)}
-                        >
-                          <Icon name="check" size={12} /> {tx.is_reviewed ? "Unreview" : !cat && suggested ? `Confirm ${suggested.name}` : "Review"}{" "}
-                          <KeyboardHint keys="V" />
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() => openSplitFor(tx)}
-                        >
-                          <Icon name="split" size={12} /> Split <KeyboardHint keys="S" />
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() => setTagPickerOpen((o) => !o)}
-                        >
-                          <Icon name="tag" size={12} /> + Tag <KeyboardHint keys="T" />
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          disabled={creatingRuleId === tx.id}
-                          onClick={() => void createRuleFor(tx)}
-                        >
-                          {creatingRuleId === tx.id ? "Saving…" : "Create Rule"}
-                        </button>
-                        {tx.tag_ids.map((tid) => {
-                          const tg = tagById.get(tid);
-                          return tg ? (
-                            <button
-                              key={tid}
-                              type="button"
-                              className="badge chip-shared tx-tag-pill"
-                              title={`Remove ${tg.name}`}
-                              onClick={() => void toggleTag(tx, tid)}
-                            >
-                              {tg.name} ×
-                            </button>
-                          ) : null;
-                        })}
-                      </div>
-
-                      <div className="tx-drawer-right">
-                        {tx.ai_provider_id && (
-                          <span className="mono tabular-nums tx-ai-meta">
-                            {tx.ai_provider_id}
-                            {tx.ai_latency_ms != null ? ` · ${tx.ai_latency_ms}ms` : ""}
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-danger"
-                          onClick={() => void handleDeleteTx(tx)}
-                        >
-                          <Icon name="trash" size={12} /> Delete Transaction
-                        </button>
-                      </div>
-                    </div>
-
-                    {tagPickerOpen && (
-                      <div className="tx-tag-picker">
-                        {tags.map((tg) => {
-                          const active = tx.tag_ids.includes(tg.id);
-                          return (
-                            <button
-                              key={tg.id}
-                              type="button"
-                              className={`filter-chip ${active ? "active" : ""}`}
-                              onClick={() => void toggleTag(tx, tg.id)}
-                            >
-                              {active ? "✓ " : "+ "}
-                              {tg.name}
-                            </button>
-                          );
-                        })}
-                        <form
-                          style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            void handleCreateTagInline(tx);
-                          }}
-                        >
-                          <input
-                            type="text"
-                            className="input"
-                            style={{ height: 26, width: 120, fontSize: 11.5, padding: "2px 7px" }}
-                            placeholder="New tag…"
-                            aria-label="Create new tag"
-                            value={newTagName}
-                            onChange={(e) => setNewTagName(e.target.value)}
-                            disabled={creatingTag}
-                          />
-                          <button
-                            type="submit"
-                            className="btn btn-sm"
-                            style={{ height: 26, padding: "0 8px", fontSize: 11 }}
-                            disabled={creatingTag || !newTagName.trim()}
-                          >
-                            Add
-                          </button>
-                        </form>
-                      </div>
-                    )}
-                  </div>
-                )}
-                  </div>
-                </React.Fragment>
-              );
-            })}
+          <VirtualTransactionList
+            items={virtualItems}
+            txCount={displayedTransactions.length}
+            focusedIndex={focusedIndex}
+            selectedIds={selectedIds}
+            expandedId={expandedId}
+            catById={catById}
+            acctById={acctById}
+            tagById={tagById}
+            categories={categories}
+            tags={tags}
+            tagPickerOpen={tagPickerOpen}
+            creatingRuleId={creatingRuleId}
+            categorySelectRef={categorySelectRef}
+            listRef={listRef}
+            onRowClick={handleRowClick}
+            onCheckboxClick={handleCheckboxClick}
+            onCheckboxChange={handleCheckboxChange}
+            onMarkReviewed={handleMarkReviewedClick}
+            onCommitMerchant={commitInlineMerchant}
+            onCommitNotes={commitInlineNotes}
+            onAssignCategory={handleAssignCategoryClick}
+            onOpenSplit={openSplitFor}
+            onToggleTagPicker={handleToggleTagPicker}
+            onToggleTag={handleToggleTagClick}
+            onCreateTagInline={handleCreateTagInline}
+            onCreateRule={handleCreateRuleClick}
+            onDeleteTx={handleDeleteTxClick}
+            scrollToTxIndexRef={scrollToTxIndexRef}
+          />
 
           {loaded && transactions.length === 0 && (
             <div style={{ padding: 24 }}>

@@ -360,7 +360,11 @@ impl Database {
              );
              CREATE TABLE IF NOT EXISTS account_type_locks (
                  account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE
-             );",
+             );
+             CREATE INDEX IF NOT EXISTS idx_transactions_visible_date
+                 ON transactions(is_hidden, posted_date DESC, created_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_transactions_triage_date
+                 ON transactions(is_hidden, is_reviewed, posted_date DESC, created_at DESC);",
         )?;
 
         Ok(())

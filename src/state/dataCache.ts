@@ -7,6 +7,7 @@
 interface CacheEntry<T> {
   value: T;
   updatedAt: number;
+  stale?: boolean;
 }
 
 export type CacheDomain = "transactions" | "accounts" | "rules";
@@ -27,6 +28,7 @@ const domainEpochs: Record<CacheDomain, number> = {
 
 export const DEFAULT_SSE_ECHO_WINDOW_MS = 2000;
 export const METADATA_CACHE_TTL_MS = 60_000;
+export const TRANSACTIONS_CACHE_TTL_MS = 30_000;
 
 export function getDomainEpoch(domain: CacheDomain): number {
   return domainEpochs[domain];
@@ -90,7 +92,7 @@ export function getCached<T>(key: string): T | undefined {
 
 export function getFreshCached<T>(key: string, maxAgeMs: number): T | undefined {
   const entry = store.get(key);
-  if (!entry) return undefined;
+  if (!entry || entry.stale) return undefined;
   return Date.now() - entry.updatedAt <= maxAgeMs ? (entry.value as T) : undefined;
 }
 
@@ -98,8 +100,8 @@ export function hasCached(key: string): boolean {
   return store.has(key);
 }
 
-export function setCached<T>(key: string, value: T): T {
-  store.set(key, { value, updatedAt: Date.now() });
+export function setCached<T>(key: string, value: T, opts?: { stale?: boolean }): T {
+  store.set(key, { value, updatedAt: Date.now(), stale: opts?.stale });
   return value;
 }
 
