@@ -780,7 +780,7 @@ mod tests {
             ),
             (
                 serde_json::json!({
-                    "product": "hunters run dr", "institution": "", "type": "", "subtype": "",
+                    "product": "example dr", "institution": "", "type": "", "subtype": "",
                     "balance_sign": "positive", "has_transactions": false, "has_balances": true,
                     "starts_with_year": false, "starts_with_street_number": true
                 }),
@@ -830,7 +830,7 @@ mod tests {
             ),
             (
                 serde_json::json!({
-                    "product": "hunters run dr", "institution": "", "type": "", "subtype": "",
+                    "product": "example dr", "institution": "", "type": "", "subtype": "",
                     "balance_sign": "negative", "has_transactions": false, "has_balances": true,
                     "starts_with_year": false, "starts_with_street_number": true
                 }),

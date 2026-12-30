@@ -36,3 +36,8 @@ Thumbs.db
 .idea/
 *.swp
 *~
+
+# Agent instruction files (never commit)
+AGENTS.md
+CLAUDE.md
+GEMINI.md
