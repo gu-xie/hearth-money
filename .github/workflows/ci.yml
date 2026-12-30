@@ -93,12 +93,19 @@ jobs:
 
       - name: Verify no agent instruction files are tracked
         run: |
-          forbidden_files=$(git ls-files | grep -iE '(^|/)(agents|claude|gemini)\.md$' || true)
+          set -euo pipefail
+          forbidden_files=$(git ls-files -z | tr '\0' '\n' | grep -iE '(^|/)(agents|claude|gemini)\.md$' || true)
           if [ -n "$forbidden_files" ]; then
             echo "ERROR: Forbidden agent instruction files are tracked:"
             echo "$forbidden_files"
             exit 1
           fi
+          for f in AGENTS.md CLAUDE.md GEMINI.md nested/AGENTS.md nested/CLAUDE.md nested/GEMINI.md; do
+            if ! git check-ignore -q --no-index "$f"; then
+              echo "ERROR: .gitignore does not ignore $f"
+              exit 1
+            fi
+          done
 
       - name: Verify no external CDN or webfont links in index.html or src/styles/
         run: |

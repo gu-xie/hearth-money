@@ -955,8 +955,8 @@ mod tests {
             ("2024 Lexus GX Luxury", AccountType::Other),
             ("2021 Tesla Model Y Long Range", AccountType::Other),
             ("2024 Ford Way", AccountType::Other),
-            ("10206 Hunters Run Dr", AccountType::Other),
-            ("307 Ringtail Stream", AccountType::Other),
+            ("12345 Example Dr", AccountType::Other),
+            ("789 Pine Stream", AccountType::Other),
             ("456 Lincoln Ave", AccountType::Other),
         ] {
             assert_eq!(monarch_type_hint(name), Some(expected), "{name}");
@@ -967,8 +967,8 @@ mod tests {
             ("2021 Tesla Model Y Long Range", Some(AssetKind::Vehicle)),
             ("2023 Rivian R1S", Some(AssetKind::Vehicle)),
             ("2024 Ford Way", Some(AssetKind::Vehicle)),
-            ("10206 Hunters Run Dr", Some(AssetKind::RealEstate)),
-            ("307 Ringtail Stream", Some(AssetKind::RealEstate)),
+            ("12345 Example Dr", Some(AssetKind::RealEstate)),
+            ("789 Pine Stream", Some(AssetKind::RealEstate)),
             ("456 Lincoln Ave", Some(AssetKind::RealEstate)),
             ("123 Main St", Some(AssetKind::RealEstate)),
             ("2024 Tesla Lease", None),
@@ -994,8 +994,8 @@ mod tests {
         assert_eq!(monarch_asset_kind("Tesla Motors"), None);
         assert_eq!(monarch_asset_kind("2024 Lexus GX Luxury"), Some(AssetKind::Vehicle));
         assert_eq!(monarch_asset_kind("2021 Tesla Model Y Long Range"), Some(AssetKind::Vehicle));
-        assert_eq!(monarch_asset_kind("10206 Hunters Run Dr"), Some(AssetKind::RealEstate));
-        assert_eq!(monarch_asset_kind("307 Ringtail Stream"), Some(AssetKind::RealEstate));
+        assert_eq!(monarch_asset_kind("12345 Example Dr"), Some(AssetKind::RealEstate));
+        assert_eq!(monarch_asset_kind("789 Pine Stream"), Some(AssetKind::RealEstate));
         assert_eq!(monarch_asset_kind("Home Mortgage"), None);
         assert_eq!(monarch_asset_kind("Auto Loan"), None);
 

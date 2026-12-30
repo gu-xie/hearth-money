@@ -2144,7 +2144,7 @@ async fn decision_account_structural_clues_send_booleans_without_digits_or_pii()
                 },
                 {
                     "kind": "account",
-                    "name": "10206 Hunters Run Dr",
+                    "name": "12345 Example Dr",
                     "institution": "Private #8811",
                     "declared_type": "",
                     "subtype": "",
@@ -2174,7 +2174,7 @@ async fn decision_account_structural_clues_send_booleans_without_digits_or_pii()
         let prompt = body["prompt"].as_str().unwrap();
         assert!(!prompt.chars().any(char::is_numeric), "digit leaked: {prompt}");
         let serialized = ctx.to_string();
-        for forbidden in ["2024", "10206", "8811"] {
+        for forbidden in ["2024", "12345", "8811"] {
             assert!(!serialized.contains(forbidden), "PII leaked: {serialized}");
         }
     }
@@ -2488,7 +2488,7 @@ async fn astra_m2_m6_street_addresses_are_stripped_and_capability_flags_exposed(
                 },
                 {
                     "kind": "account",
-                    "name": "307 Ringtail Stream",
+                    "name": "789 Pine Stream",
                     "institution": "",
                     "declared_type": "",
                     "subtype": "",
@@ -2518,7 +2518,7 @@ async fn astra_m2_m6_street_addresses_are_stripped_and_capability_flags_exposed(
     for body in bodies.iter() {
         let prompt_lc = body["prompt"].as_str().unwrap().to_lowercase();
         let ctx_lc = body["context"].to_string().to_lowercase();
-        for forbidden in ["maple", "ringtail", "123", "307"] {
+        for forbidden in ["maple", "pine", "123", "789"] {
             assert!(!prompt_lc.contains(forbidden), "leaked {forbidden} in prompt: {prompt_lc}");
             assert!(!ctx_lc.contains(forbidden), "leaked {forbidden} in ctx: {ctx_lc}");
         }
