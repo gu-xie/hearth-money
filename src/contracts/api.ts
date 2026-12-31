@@ -176,8 +176,10 @@ async function parseErrorBody(res: Response): Promise<{ message: string; code?: 
 
 function acceptsGzip(path: string, method?: string): boolean {
   if (typeof DecompressionStream === "undefined") return false;
+  const isGet = !method || method.toUpperCase() === "GET";
   if (path === "/import/monarch/preview") return true;
-  if ((!method || method.toUpperCase() === "GET") && /^\/import\/monarch\/history\/[^/]+$/.test(path)) return true;
+  if (isGet && /^\/import\/monarch\/history\/[^/]+$/.test(path)) return true;
+  if (isGet && /^\/transactions(?:\?|$)/.test(path)) return true;
   return false;
 }
 

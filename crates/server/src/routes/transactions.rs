@@ -10,6 +10,8 @@ use crate::db_helpers::{
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use chrono::Utc;
@@ -17,7 +19,10 @@ use hearth_connectors::reconcile::compute_fingerprint;
 use hearth_core::types::{Transaction, TransactionSplitInput};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use uuid::Uuid;
+
+const GZIP_MIN_BYTES: usize = 32 * 1024;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -255,13 +260,18 @@ fn parse_search_query(raw: &str) -> ParsedSearch {
 async fn list_transactions(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
+    headers: HeaderMap,
     Query(q): Query<ListTransactionsQuery>,
-) -> ApiResult<Json<Vec<Transaction>>> {
+) -> ApiResult<Response> {
     let parsed = q
         .q
         .as_deref()
         .map(parse_search_query)
         .unwrap_or_default();
+
+    let needs_category_join = parsed.is_transfer.is_some()
+        || !parsed.category_filters.is_empty()
+        || !parsed.exclude_categories.is_empty();
 
     let mut sql = String::from(
         "SELECT t.id, t.account_id, t.external_id, t.fingerprint, t.posted_date,
@@ -273,9 +283,12 @@ async fn list_transactions(
                 t.ai_scores_json, t.ai_privacy_scope, t.ai_latency_ms,
                 t.provider_category, t.payment_channel
          FROM transactions t
-         JOIN accounts a ON a.id = t.account_id
-         LEFT JOIN categories c ON c.id = t.category_id",
+         JOIN accounts a ON a.id = t.account_id",
     );
+
+    if needs_category_join {
+        sql.push_str(" LEFT JOIN categories c ON c.id = t.category_id");
+    }
 
     if !parsed.fts_terms.is_empty() {
         sql.push_str(" JOIN transactions_fts f ON t.rowid = f.rowid");
@@ -514,14 +527,37 @@ async fn list_transactions(
         }
     }
 
-    let db = state.lock_db()?;
-    let mut stmt = db.conn().prepare(&sql)?;
-    let mut txs = stmt
-        .query_map(rusqlite::params_from_iter(params.iter()), row_to_transaction)?
-        .collect::<Result<Vec<_>, _>>()?;
-    attach_tags_to_transactions(db.conn(), &mut txs)?;
+    let txs = {
+        let db = state.lock_db()?;
+        let mut stmt = db.conn().prepare_cached(&sql)?;
+        let mut txs = stmt
+            .query_map(rusqlite::params_from_iter(params.iter()), row_to_transaction)?
+            .collect::<Result<Vec<_>, _>>()?;
+        attach_tags_to_transactions(db.conn(), &mut txs)?;
+        txs
+    };
 
-    Ok(Json(txs))
+    let accepts_gzip = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|mime| mime.trim() == "application/gzip"));
+    let mut body = serde_json::to_vec(&txs)?;
+    let mime = if accepts_gzip && body.len() > GZIP_MIN_BYTES {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        body = encoder
+            .write_all(&body)
+            .and_then(|_| encoder.finish())
+            .map_err(|_| ApiError::internal("Could not compress transactions response"))?;
+        "application/gzip"
+    } else {
+        "application/json"
+    };
+
+    Ok((
+        [(header::CONTENT_TYPE, mime), (header::VARY, "Accept")],
+        body,
+    )
+        .into_response())
 }
 
 #[derive(Debug, Deserialize)]

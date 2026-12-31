@@ -960,6 +960,8 @@ button.mobile-menu-btn,
   overflow-y: auto;
   min-height: 0;
   padding-bottom: 64px;
+  overflow-anchor: none;
+  contain: layout style;
 }
 
 .tx-header-row {
@@ -988,7 +990,7 @@ button.mobile-menu-btn,
   padding: 8px 16px;
   border-bottom: 1px solid var(--border-hairline);
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-snappy);
+  contain: layout style paint;
 }
 
 .tx-cell-cat {
@@ -1696,10 +1698,8 @@ button.mobile-menu-btn,
   gap: 10px;
   padding: 6px 14px;
   border-radius: var(--radius-pill);
-  background: var(--bg-glass);
-  backdrop-filter: var(--glass-backdrop);
-  -webkit-backdrop-filter: var(--glass-backdrop);
-  border: 1px solid var(--border-specular);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-popover);
   font-size: var(--text-sm);
   color: var(--text-secondary);

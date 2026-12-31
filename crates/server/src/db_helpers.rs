@@ -279,23 +279,42 @@ pub fn attach_tags_to_transactions(
     if txs.is_empty() {
         return Ok(());
     }
+    let has_any_tags = conn
+        .prepare_cached("SELECT 1 FROM transaction_tags LIMIT 1")?
+        .query_row([], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if !has_any_tags {
+        return Ok(());
+    }
+
     const CHUNK_SIZE: usize = 500;
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
-    for chunk in txs.chunks(CHUNK_SIZE) {
-        let placeholders = std::iter::repeat_n("?", chunk.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT transaction_id, tag_id FROM transaction_tags
-             WHERE transaction_id IN ({placeholders})"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let params = rusqlite::params_from_iter(chunk.iter().map(|t| t.id.as_str()));
+    if txs.len() > CHUNK_SIZE {
+        let mut stmt = conn.prepare_cached("SELECT transaction_id, tag_id FROM transaction_tags")?;
         let pairs = stmt
-            .query_map(params, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         for (tx_id, tag_id) in pairs {
             map.entry(tx_id).or_default().push(tag_id);
+        }
+    } else {
+        for chunk in txs.chunks(CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT transaction_id, tag_id FROM transaction_tags
+                 WHERE transaction_id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params = rusqlite::params_from_iter(chunk.iter().map(|t| t.id.as_str()));
+            let pairs = stmt
+                .query_map(params, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (tx_id, tag_id) in pairs {
+                map.entry(tx_id).or_default().push(tag_id);
+            }
         }
     }
     for tx in txs {

@@ -60,7 +60,7 @@ interface IconProps {
   className?: string;
 }
 
-export const Icon: React.FC<IconProps> = ({ name, size = 15, className }) => {
+export const Icon: React.FC<IconProps> = React.memo(({ name, size = 15, className }) => {
   const common = {
     width: size,
     height: size,
@@ -457,4 +457,4 @@ export const Icon: React.FC<IconProps> = ({ name, size = 15, className }) => {
         </svg>
       );
   }
-};
+});

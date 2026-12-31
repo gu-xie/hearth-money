@@ -1173,7 +1173,7 @@
   }
   .chart-visible .flow-ribbon:nth-of-type(even) .flow-stream { animation-delay: .72s; }
   .chart-visible .flow-ribbon:hover .flow-stream { animation: flow-travel .9s linear infinite; }
-  .app-shell .tx-row, .app-shell .data-table tr { transition: background-color .18s; }
+  .app-shell .data-table tr { transition: background-color .18s; }
   .ask-hearth-backdrop { animation: ask-backdrop-in .2s ease-out backwards; }
   .ask-hearth-panel { animation: ask-panel-in .32s cubic-bezier(.16, 1, .3, 1) backwards; }
   .ask-hearth-drawer { animation: ask-drawer-in .28s cubic-bezier(.16, 1, .3, 1) backwards; }
@@ -1806,7 +1806,7 @@
 
 /* Inline Accordion Pop-Down Triage (Full-Width List) */
 .app-shell .tx-row { padding-block: 10px; }
-.tx-item { position: relative; }
+.tx-item { position: relative; contain: layout style; }
 .tx-item.expanded .tx-row {
   border-bottom-color: transparent;
   background: color-mix(in srgb, var(--green-soft) 55%, var(--bg-surface));
@@ -2689,9 +2689,6 @@
 
 /* Triage Date Group Headers & Category Dots */
 .tx-date-header {
-  position: sticky;
-  top: 28px;
-  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2703,6 +2700,7 @@
   letter-spacing: 0.04em;
   text-transform: uppercase;
   color: var(--text-muted);
+  contain: layout style paint;
 }
 .tx-date-subtotal {
   font-weight: 500;
